@@ -495,6 +495,8 @@ struct WgrScopedTimer
 
 // ------------------------------------------------------------------------------------ texture
 
+static uint64 s_viewGeneration = 0; // bumped when texture views die: cached bind groups may reference reused pointers
+
 class WebGPUTexture : public LatteTexture
 {
   public:
@@ -520,6 +522,7 @@ class WebGPUTextureView : public LatteTextureView
 		: LatteTextureView(texture, firstMip, mipCount, firstSlice, sliceCount, dim, format) {}
 	~WebGPUTextureView() override
 	{
+		s_viewGeneration++;
 		for (auto& it : m_views)
 			wgpuTextureViewRelease(it.second);
 		if (m_rtView)
@@ -645,6 +648,103 @@ class WebGPURenderer : public Renderer
 	WGPUCommandEncoder m_encoder = nullptr;
 	uint64 m_submitSerial = 1; // incremented on each submit of m_encoder
 	WGPURenderPassEncoder m_pass = nullptr;
+	uint64 m_passSerial = 0;
+	struct PassStateCache
+	{
+		uint64 serial = ~0ull;
+		WGPURenderPipeline pipeline;
+		WGPUBindGroup bg[2];
+		uint32 dynCount[2];
+		uint32 dyn[2][16];
+		WGPUBuffer vb[16];
+		uint64 vbOff[16], vbSize[16];
+		WGPUBuffer ib;
+		WGPUIndexFormat ibFmt;
+		uint64 ibOff;
+		float vp[6];
+		sint32 sc[4];
+		uint32 stencil;
+		WGPUColor blend;
+	} m_ps;
+	uint32 m_stateSkipped = 0;
+	void PSCheck()
+	{
+		if (m_ps.serial == m_passSerial)
+			return;
+		memset(&m_ps, 0, sizeof(m_ps));
+		m_ps.serial = m_passSerial;
+		m_ps.stencil = 0xFFFFFFFF;
+		m_ps.vp[2] = -1.0f;
+		m_ps.sc[2] = -1;
+		m_ps.blend.r = -12345.0;
+	}
+	void PSSetPipeline(WGPURenderPipeline p)
+	{
+		PSCheck();
+		if (m_ps.pipeline == p) { m_stateSkipped++; return; }
+		m_ps.pipeline = p;
+		wgpuRenderPassEncoderSetPipeline(m_pass, p);
+	}
+	void PSSetBindGroup(uint32 i, WGPUBindGroup bg, uint32 n, const uint32* offs)
+	{
+		PSCheck();
+		if (m_ps.bg[i] == bg && m_ps.dynCount[i] == n && memcmp(m_ps.dyn[i], offs, n * 4) == 0) { m_stateSkipped++; return; }
+		m_ps.bg[i] = bg;
+		m_ps.dynCount[i] = n;
+		memcpy(m_ps.dyn[i], offs, n * 4);
+		wgpuRenderPassEncoderSetBindGroup(m_pass, i, bg, n, offs);
+	}
+	void PSSetVertexBuffer(uint32 slot, WGPUBuffer b, uint64 off, uint64 size)
+	{
+		PSCheck();
+		if (slot < 16 && m_ps.vb[slot] == b && m_ps.vbOff[slot] == off && m_ps.vbSize[slot] == size) { m_stateSkipped++; return; }
+		if (slot < 16)
+		{
+			m_ps.vb[slot] = b;
+			m_ps.vbOff[slot] = off;
+			m_ps.vbSize[slot] = size;
+		}
+		wgpuRenderPassEncoderSetVertexBuffer(m_pass, slot, b, off, size);
+	}
+	void PSSetIndexBuffer(WGPUBuffer b, WGPUIndexFormat f, uint64 off)
+	{
+		PSCheck();
+		if (m_ps.ib == b && m_ps.ibFmt == f && m_ps.ibOff == off) { m_stateSkipped++; return; }
+		m_ps.ib = b;
+		m_ps.ibFmt = f;
+		m_ps.ibOff = off;
+		wgpuRenderPassEncoderSetIndexBuffer(m_pass, b, f, off, WGPU_WHOLE_SIZE);
+	}
+	void PSSetViewport(float x, float y, float w, float h, float mn, float mx)
+	{
+		PSCheck();
+		float v[6] = {x, y, w, h, mn, mx};
+		if (memcmp(v, m_ps.vp, sizeof(v)) == 0) { m_stateSkipped++; return; }
+		memcpy(m_ps.vp, v, sizeof(v));
+		wgpuRenderPassEncoderSetViewport(m_pass, x, y, w, h, mn, mx);
+	}
+	void PSSetScissor(sint32 x, sint32 y, sint32 w, sint32 h)
+	{
+		PSCheck();
+		sint32 v[4] = {x, y, w, h};
+		if (memcmp(v, m_ps.sc, sizeof(v)) == 0) { m_stateSkipped++; return; }
+		memcpy(m_ps.sc, v, sizeof(v));
+		wgpuRenderPassEncoderSetScissorRect(m_pass, x, y, w, h);
+	}
+	void PSSetStencilRef(uint32 r)
+	{
+		PSCheck();
+		if (m_ps.stencil == r) { m_stateSkipped++; return; }
+		m_ps.stencil = r;
+		wgpuRenderPassEncoderSetStencilReference(m_pass, r);
+	}
+	void PSSetBlend(const WGPUColor& c)
+	{
+		PSCheck();
+		if (memcmp(&c, &m_ps.blend, sizeof(c)) == 0) { m_stateSkipped++; return; }
+		m_ps.blend = c;
+		wgpuRenderPassEncoderSetBlendConstant(m_pass, &c);
+	}
 	WebGPUFBO* m_boundFBO = nullptr;
 	WebGPUFBO* m_passFBO = nullptr;
 
@@ -1059,6 +1159,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (!m_encoder)
 			return;
 		WGPUCommandBuffer cb = wgpuCommandEncoderFinish(m_encoder, nullptr);
+		FlushUniforms();
 		wgpuQueueSubmit(m_queue, 1, &cb);
 		m_submitSerial++;
 		wgpuCommandBufferRelease(cb);
@@ -1067,6 +1168,53 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	}
 
 	// reserve space in a ring buffer; submits pending work when wrapping so that queue-ordered writes stay safe
+	// uniform data is staged in a CPU mirror of the ring and written with one writeBuffer before each submit
+	std::vector<uint8> m_uniformMirror;
+	uint32 m_uniformDirtyBegin = 0xFFFFFFFF, m_uniformDirtyEnd = 0;
+	uint32 m_uniformGen = 1; // bumped whenever the ring wraps (old offsets become invalid)
+	struct UniformDedup { uint32 off, size, gen; };
+	std::unordered_map<uint64, UniformDedup> m_uniformDedup;
+	uint32 m_uniformReused = 0, m_uniformUploaded = 0;
+
+	void FlushUniforms()
+	{
+		if (m_uniformDirtyBegin >= m_uniformDirtyEnd)
+			return;
+		uint32 b = m_uniformDirtyBegin & ~3u, e = AlignUp(m_uniformDirtyEnd, 4);
+		wgpuQueueWriteBuffer(m_queue, m_uniformRing, b, m_uniformMirror.data() + b, e - b);
+		m_uniformDirtyBegin = 0xFFFFFFFF;
+		m_uniformDirtyEnd = 0;
+	}
+
+	// returns ring offset of the data, reusing an identical earlier upload of the same source when possible
+	uint32 StageUniform(uint64 dedupKey, const void* data, uint32 size, bool allowReuse)
+	{
+		if (m_uniformMirror.empty())
+			m_uniformMirror.resize(UNIFORM_RING_SIZE + UBO_BINDING_SIZE, 0);
+		if (allowReuse)
+		{
+			auto it = m_uniformDedup.find(dedupKey);
+			if (it != m_uniformDedup.end() && it->second.gen == m_uniformGen && it->second.size == size && memcmp(m_uniformMirror.data() + it->second.off, data, size) == 0)
+			{
+				m_uniformReused++;
+				return it->second.off;
+			}
+		}
+		uint32 before = m_uniformRingPos;
+		uint32 off = RingAlloc(m_uniformRingPos, UNIFORM_RING_SIZE, size, m_uniformAlign);
+		if (off < before || off == 0)
+		{
+			m_uniformGen++;
+			m_uniformDedup.clear();
+		}
+		memcpy(m_uniformMirror.data() + off, data, size);
+		m_uniformDirtyBegin = std::min(m_uniformDirtyBegin, off);
+		m_uniformDirtyEnd = std::max(m_uniformDirtyEnd, off + size);
+		m_uniformDedup[dedupKey] = {off, size, m_uniformGen};
+		m_uniformUploaded++;
+		return off;
+	}
+
 	uint32 RingAlloc(uint32& pos, uint32 ringSize, uint32 size, uint32 align)
 	{
 		uint32 p = AlignUp(pos, align);
@@ -1233,7 +1381,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (now - m_tLastReport >= 1000.0)
 		{
 			printf("[WebGPU] ms/s: beginSeq %.0f draw %.0f (pipelines %.0f, %u new, %u waited) shaders %.0f (%u new) yield %.0f uploads %.1f MB draws %u\n", m_tBegin, m_tDraw, m_tPipeline, m_newPipelines, m_pipelineWaits, m_tShader, m_newShaders, m_tYield, m_uploadBytes / 1e6, m_reportDraws);
+			printf("[WebGPU] draw breakdown ms/s: sync %.0f getPipeline %.0f bindGroups %.0f vertex+draw %.0f | bg cache hits %u misses %u | uniforms reused %u uploaded %u | state calls skipped %u\n", m_tSync, m_tGetPipe, m_tBind, m_tVtx, m_bgHits, m_bgMisses, m_uniformReused, m_uniformUploaded, m_stateSkipped);
+			m_bgHits = m_bgMisses = m_uniformReused = m_uniformUploaded = m_stateSkipped = 0;
 			m_tBegin = m_tDraw = m_tPipeline = m_tShader = m_tYield = 0;
+			m_tSync = m_tGetPipe = m_tBind = m_tVtx = 0;
 			m_newPipelines = m_newShaders = 0;
 			m_uploadBytes = 0;
 			m_reportDraws = 0;
@@ -1369,6 +1520,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			rpd.depthStencilAttachment = &da;
 		}
 		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
+		m_passSerial++;
 		m_passFBO = fbo;
 	}
 
@@ -1683,6 +1835,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	// ---------------------------------------------------------------- shaders
 	// profiling (ms per second, printed from SwapBuffers)
 	double m_tShader = 0, m_tPipeline = 0, m_tDraw = 0, m_tBegin = 0, m_tYield = 0, m_tLastReport = 0;
+	double m_tSync = 0, m_tGetPipe = 0, m_tBind = 0, m_tVtx = 0;
 	uint32 m_newPipelines = 0, m_newShaders = 0, m_reportDraws = 0;
 	bool m_rtStatsEnabled = getenv("CEMU_WEB_RTSTATS") != nullptr;
 	bool m_xfbActive = false;
@@ -1734,6 +1887,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		rp.colorAttachmentCount = 1;
 		rp.colorAttachments = &ca;
 		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rp);
+		m_passSerial++;
 		m_passFBO = nullptr;
 		m_passW = XFB_TEX_WIDTH;
 		m_passH = 128;
@@ -1949,8 +2103,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (shader->uniform.loc_fragCoordScale >= 0)
 			LatteMRT::GetCurrentFragCoordScale(GET(shader->uniform.loc_fragCoordScale));
 		uint32 size = (uint32)m_uniformScratch.size();
-		uint32 off = RingAlloc(m_uniformRingPos, UNIFORM_RING_SIZE, size, m_uniformAlign);
-		wgpuQueueWriteBuffer(m_queue, m_uniformRing, off, m_uniformScratch.data(), size);
+		uint32 off = StageUniform((uint64)(uintptr_t)shader, m_uniformScratch.data(), size, true);
 		return (sint32)off;
 	}
 
@@ -1961,10 +2114,18 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		MPTR physAddr = LatteGPUState.contextRegister[regBase + index * 7 + 0];
 		uint32 size = LatteGPUState.contextRegister[regBase + index * 7 + 1] + 1;
 		size = std::min<uint32>(AlignUp(size, 16), UBO_BINDING_SIZE);
-		uint32 off = RingAlloc(m_uniformRingPos, UNIFORM_RING_SIZE, size, m_uniformAlign);
-		if (physAddr != MPTR_NULL)
+		if (physAddr == MPTR_NULL)
 		{
-			wgpuQueueWriteBuffer(m_queue, m_uniformRing, off, memory_getPointerFromPhysicalOffset(physAddr), size);
+			static const std::vector<uint8> zeros(UBO_BINDING_SIZE, 0);
+			return (sint32)StageUniform(0xFFFFFFFFull << 32, zeros.data(), size, true);
+		}
+		bool xfbOverlap = false;
+		for (auto& r : s_xfbRanges)
+			if (std::max<uint32>(physAddr, r.phys) < std::min<uint32>(physAddr + size, r.phys + r.size))
+				xfbOverlap = true;
+		uint32 off = StageUniform(((uint64)1 << 63) | physAddr, memory_getPointerFromPhysicalOffset(physAddr), size, !xfbOverlap);
+		if (xfbOverlap)
+		{
 			// constants produced by streamout only exist in the GPU buffer cache: copy those bytes over
 			for (auto& r : s_xfbRanges)
 			{
@@ -2059,9 +2220,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			{
 			case BindKind::Uniform:
 				e.buffer.type = WGPUBufferBindingType_Uniform;
+				e.buffer.hasDynamicOffset = true;
 				break;
 			case BindKind::Storage:
 				e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+				e.buffer.hasDynamicOffset = true;
 				break;
 			case BindKind::Texture:
 				e.texture.sampleType = b.sampleType;
@@ -2120,8 +2283,34 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return mask;
 	}
 
-	WGPUBindGroup CreateStageBindGroup(LatteDecompilerShader* shader, WebGPUShader* sh, uint32 group, WGPUShaderStage visibility, uint32 depthMask = 0)
+	struct DynOffsets
 	{
+		uint32 count = 0;
+		uint32 binding[16];
+		uint32 offset[16];
+		void add(uint32 b, uint32 o)
+		{
+			if (count >= 16)
+				return;
+			uint32 i = count++;
+			while (i > 0 && binding[i - 1] > b)
+			{
+				binding[i] = binding[i - 1];
+				offset[i] = offset[i - 1];
+				i--;
+			}
+			binding[i] = b;
+			offset[i] = o;
+		}
+	};
+	std::unordered_map<uint64, WGPUBindGroup> m_bgCache;
+	uint64 m_bgCacheGeneration = 0;
+	uint32 m_bgHits = 0, m_bgMisses = 0;
+	WGPUBindGroup m_emptyBG = nullptr;
+
+	WGPUBindGroup CreateStageBindGroup(LatteDecompilerShader* shader, WebGPUShader* sh, uint32 group, WGPUShaderStage visibility, uint32 depthMask, DynOffsets& dyn)
+	{
+		dyn.count = 0;
 		if (!sh)
 			return nullptr;
 		std::vector<WGPUBindGroupEntry> entries;
@@ -2150,8 +2339,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				}
 				if (off < 0)
 					off = 0;
-				e.offset = (uint64)off;
+				e.offset = 0;
 				e.size = UBO_BINDING_SIZE;
+				dyn.add(b.binding, (uint32)off);
 			}
 			else
 			{
@@ -2244,7 +2434,35 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		d.layout = GetBGL(sh, group, visibility, depthMask);
 		d.entryCount = entries.size();
 		d.entries = entries.data();
-		return wgpuDeviceCreateBindGroup(m_device, &d);
+		// bind groups only differ by the resources: uniform data moves through dynamic offsets
+		if (m_bgCacheGeneration != s_viewGeneration || m_bgCache.size() > 8192)
+		{
+			for (auto& it : m_bgCache)
+				wgpuBindGroupRelease(it.second);
+			m_bgCache.clear();
+			m_bgCacheGeneration = s_viewGeneration;
+		}
+		uint64 key = 0xcbf29ce484222325ull ^ (uint64)(uintptr_t)d.layout;
+		auto mixk = [&](uint64 v) { key = (key ^ v) * 0x100000001b3ull; key ^= key >> 29; };
+		for (auto& e : entries)
+		{
+			mixk(e.binding);
+			mixk((uint64)(uintptr_t)e.buffer);
+			mixk((uint64)(uintptr_t)e.textureView);
+			mixk((uint64)(uintptr_t)e.sampler);
+		}
+		auto it = m_bgCache.find(key);
+		if (it != m_bgCache.end())
+		{
+			m_bgHits++;
+			wgpuBindGroupAddRef(it->second);
+			return it->second;
+		}
+		m_bgMisses++;
+		WGPUBindGroup bg = wgpuDeviceCreateBindGroup(m_device, &d);
+		m_bgCache[key] = bg;
+		wgpuBindGroupAddRef(bg);
+		return bg;
 	}
 
 	static WGPUVertexFormat GetVertexFormat(Latte::E_HWFMT format, uint32& byteSize)
@@ -2889,10 +3107,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		uint32 hostIndexCount;
 		uint32 indexMax = 0;
 		Renderer::IndexAllocation indexAllocation{};
+		double tSync0 = emscripten_get_now();
 		LatteIndices_decode(memory_getPointerFromVirtualOffset(indexDataMPTR), indexType, count, primitiveMode, indexMax, hostIndexType, hostIndexCount, indexAllocation);
 
 		uint8 stageUniformModifiedMask = 0;
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
+		m_tSync += emscripten_get_now() - tSync0;
 
 		WGPUPrimitiveTopology topology;
 		bool needsFanConversion = false;
@@ -3003,7 +3223,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				}
 			m_waitPipeline = small && !large;
 		}
+		double tP0 = emscripten_get_now();
 		WGPURenderPipeline pipeline = GetPipeline(fetchShader, vs, ps, wvs, wps, topology, stripFormat, slots, isRects, depthMaskVS, depthMaskPS);
+		m_tGetPipe += emscripten_get_now() - tP0;
 		m_waitPipeline = false;
 		if (!pipeline)
 		{
@@ -3016,8 +3238,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (m_trace)
 			m_traceTex.clear();
 
-		WGPUBindGroup bgVS = CreateStageBindGroup(vs, wvs, 0, WGPUShaderStage_Vertex, depthMaskVS);
-		WGPUBindGroup bgPS = ps ? CreateStageBindGroup(ps, wps, 1, WGPUShaderStage_Fragment, depthMaskPS) : nullptr;
+		double tB0 = emscripten_get_now();
+		DynOffsets dynVS, dynPS;
+		WGPUBindGroup bgVS = CreateStageBindGroup(vs, wvs, 0, WGPUShaderStage_Vertex, depthMaskVS, dynVS);
+		WGPUBindGroup bgPS = ps ? CreateStageBindGroup(ps, wps, 1, WGPUShaderStage_Fragment, depthMaskPS, dynPS) : nullptr;
+		m_tBind += emscripten_get_now() - tB0;
+		WgrScopedTimer _tv(m_tVtx);
 
 		auto beginPass = [&]() {
 			if (isXfb)
@@ -3028,18 +3254,21 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (isXfb)
 			LatteStreamout_PrepareDrawcall(count, instanceCount);
 		beginPass();
-		wgpuRenderPassEncoderSetPipeline(m_pass, pipeline);
+		PSSetPipeline(pipeline);
 		if (bgVS)
-			wgpuRenderPassEncoderSetBindGroup(m_pass, 0, bgVS, 0, nullptr);
-		if (bgPS)
-			wgpuRenderPassEncoderSetBindGroup(m_pass, 1, bgPS, 0, nullptr);
-		else
+			PSSetBindGroup(0, bgVS, dynVS.count, dynVS.offset);
+		if (!bgPS)
 		{
-			WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-			d.layout = m_emptyBGL;
-			bgPS = wgpuDeviceCreateBindGroup(m_device, &d);
-			wgpuRenderPassEncoderSetBindGroup(m_pass, 1, bgPS, 0, nullptr);
+			if (!m_emptyBG)
+			{
+				WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+				d.layout = m_emptyBGL;
+				m_emptyBG = wgpuDeviceCreateBindGroup(m_device, &d);
+			}
+			bgPS = m_emptyBG;
+			wgpuBindGroupAddRef(bgPS);
 		}
+		PSSetBindGroup(1, bgPS, dynPS.count, dynPS.offset);
 		for (size_t s = 0; slots && s < slots->size(); s++)
 		{
 			SlotInfo& si = (*slots)[s];
@@ -3048,7 +3277,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				continue;
 			if (si.repack.empty() && (vb.offset & 3) == 0)
 			{
-				wgpuRenderPassEncoderSetVertexBuffer(m_pass, s, m_bufferCache, vb.offset, std::min<uint64>(vb.size, (uint64)m_bufferCacheSize - vb.offset));
+				PSSetVertexBuffer(s, m_bufferCache, vb.offset, std::min<uint64>(vb.size, (uint64)m_bufferCacheSize - vb.offset));
 				continue;
 			}
 			// repack / realign from guest memory
@@ -3150,17 +3379,17 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				EndPass();
 				Submit();
 				beginPass();
-				wgpuRenderPassEncoderSetPipeline(m_pass, pipeline);
+				PSSetPipeline(pipeline);
 				if (bgVS)
-					wgpuRenderPassEncoderSetBindGroup(m_pass, 0, bgVS, 0, nullptr);
-				wgpuRenderPassEncoderSetBindGroup(m_pass, 1, bgPS, 0, nullptr);
+					PSSetBindGroup(0, bgVS, dynVS.count, dynVS.offset);
+				PSSetBindGroup(1, bgPS, dynPS.count, dynPS.offset);
 				m_vertexRingPos = 0;
 				s = (size_t)-1; // ring wrapped: restart binding all slots in the new pass
 				continue;
 			}
 			m_vertexRingPos = off + bytes;
 			wgpuQueueWriteBuffer(m_queue, m_vertexRing, off, m_uploadBuffer.data(), bytes);
-			wgpuRenderPassEncoderSetVertexBuffer(m_pass, s, m_vertexRing, off, bytes);
+			PSSetVertexBuffer(s, m_vertexRing, off, bytes);
 		}
 		// viewport / scissor clamped to the attachment size
 		Vector2i rtSize((sint32)m_passW, (sint32)m_passH);
@@ -3219,6 +3448,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 						}
 			}
 			LatteStreamout_FinishDrawcall(false);
+			m_ps.serial = ~0ull; // xfb path sets pass state directly
 			m_submittedDraws++;
 			m_xfbDraws++;
 			if (m_trace)
@@ -3235,22 +3465,22 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			std::swap(vmin, vmax);
 		if (vw <= 0 || vh <= 0)
 			return;
-		wgpuRenderPassEncoderSetViewport(m_pass, vx, vy, vw, vh, vmin, vmax);
+		PSSetViewport(vx, vy, vw, vh, vmin, vmax);
 		sint32 sx = std::clamp(m_scissor[0], 0, rtSize.x), sy = std::clamp(m_scissor[1], 0, rtSize.y);
 		sint32 sw = std::clamp(m_scissor[2], 0, rtSize.x - sx), sh = std::clamp(m_scissor[3], 0, rtSize.y - sy);
-		wgpuRenderPassEncoderSetScissorRect(m_pass, sx, sy, sw, sh);
+		PSSetScissor(sx, sy, sw, sh);
 		uint32 srm = LatteGPUState.contextRegister[mmDB_STENCILREFMASK];
-		wgpuRenderPassEncoderSetStencilReference(m_pass, srm & 0xFF);
+		PSSetStencilRef(srm & 0xFF);
 		WGPUColor bc = {
 			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_RED], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_GREEN],
 			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_BLUE], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_ALPHA]};
-		wgpuRenderPassEncoderSetBlendConstant(m_pass, &bc);
+		PSSetBlend(bc);
 		if (isRects)
 			wgpuRenderPassEncoderDraw(m_pass, rectVerts.size(), instanceCount, 0, baseInstance);
 		else if (indexed)
 		{
-			wgpuRenderPassEncoderSetIndexBuffer(m_pass, m_indexRing, indexFormat, indexOffset, WGPU_WHOLE_SIZE);
-			wgpuRenderPassEncoderDrawIndexed(m_pass, drawIndexCount, instanceCount, 0, baseVertex, baseInstance);
+			PSSetIndexBuffer(m_indexRing, indexFormat, 0);
+			wgpuRenderPassEncoderDrawIndexed(m_pass, drawIndexCount, instanceCount, indexOffset / (indexFormat == WGPUIndexFormat_Uint16 ? 2 : 4), baseVertex, baseInstance);
 		}
 		else
 			wgpuRenderPassEncoderDraw(m_pass, count, instanceCount, baseVertex, baseInstance);

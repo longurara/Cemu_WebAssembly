@@ -314,6 +314,26 @@ index e22c3eb..3996eba 100644
  		memset(freeAreaPtr, 0, FG_BUCKET_AREA_FREE_SIZE);
  		uint8* saveAreaPtr = GetFGMemByArea(FG_BUCKET_AREA_SAVE).GetPtr();
  		fgSaveAreaAddr = saveAreaPtr;
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Memory.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Memory.cpp
+index 80ec212..ae9dfb1 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_Memory.cpp
++++ b/src/Cafe/OS/libs/coreinit/coreinit_Memory.cpp
+@@ -107,6 +107,15 @@ namespace coreinit
+ 	{
+ 		if (size > 0)
+ 		{
++#if defined(__EMSCRIPTEN__)
++			if (!memory_isAddressRangeAccessible(dst.GetMPTR(), size) || !memory_isAddressRangeAccessible(src.GetMPTR(), size))
++			{
++				static int s_logged = 0;
++				if (s_logged++ < 20)
++					fprintf(stderr, "[coreinit] OSBlockMove out of range: dst %08x src %08x size %08x lr %08x\n", dst.GetMPTR(), src.GetMPTR(), size, PPCInterpreter_getCurrentInstance() ? PPCInterpreter_getCurrentInstance()->spr.LR : 0);
++				return dst.GetPtr();
++			}
++#endif
+ 			memmove(dst.GetPtr(), src.GetPtr(), size);
+ 			if (flushDC)
+ 				LatteBufferCache_notifyDCFlush(dst.GetMPTR(), size);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 index bb31077..4836ec3 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp

@@ -9,7 +9,7 @@ let logLines = [];
 // warnings/errors are also kept separately (the visible log is trimmed), see window.cemuErrors
 window.cemuErrors = [];
 function log(msg) {
-  if (typeof msg === "string" && /error|dummy|skipping|failed|invalid|readback|streamout range|small RT|pipeline/i.test(msg) && window.cemuErrors.length < 2000)
+  if (typeof msg === "string" && /error|dummy|skipping|failed|invalid|readback|streamout range|small RT|pipeline|out of range/i.test(msg) && window.cemuErrors.length < 2000)
     window.cemuErrors.push(msg);
   if (typeof msg === "string" && msg.startsWith("[trace]")) {
     (window.cemuTrace = window.cemuTrace || []).push(msg);
