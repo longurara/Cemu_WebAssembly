@@ -2001,7 +2001,7 @@ index 2460e8b..f4c0ea5 100644
  	alignas(16) uint64 _x64XMM_xorNegateMaskBottom[2];
  	alignas(16) uint64 _x64XMM_xorNegateMaskPair[2];
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
-index a561a20..3635472 100644
+index a561a20..cd1d2d6 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 @@ -1499,6 +1499,9 @@ public:
@@ -2014,7 +2014,22 @@ index a561a20..3635472 100644
  					cemu_assert(false);
  				}
  			}
-@@ -1579,9 +1582,17 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
+@@ -1531,6 +1534,14 @@ void LatteBufferCache_removeSingleNodeFromTree(BufferCacheNode* node)
+ 
+ BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
+ {
++#if defined(__EMSCRIPTEN__)
++	// no real GPU buffer is this large; treat it as garbage instead of aborting on out-of-memory
++	if (size > 256u * 1024 * 1024)
++	{
++		fprintf(stderr, "[BufferCache] ignoring oversized range %08x size %u KB\n", physAddress, size / 1024);
++		size = 4096;
++	}
++#endif
+ 	MPTR rangeStart = physAddress - (physAddress % CACHE_PAGE_SIZE);
+ 	MPTR rangeEnd = (physAddress + size + CACHE_PAGE_SIZE_M1) & ~CACHE_PAGE_SIZE_M1;
+ 
+@@ -1579,9 +1590,17 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
  	range->flagInUse();
  
  	g_renderer->bufferCache_copyStreamoutToMainBuffer(streamoutBufferOffset, range->getBufferOffset(physAddress), size);
@@ -2033,7 +2048,7 @@ index a561a20..3635472 100644
  
  void LatteBufferCache_invalidate(MPTR physAddress, uint32 size)
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferData.cpp b/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
-index c08c98b..31b5c11 100644
+index c08c98b..315d59a 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
 @@ -9,6 +9,13 @@
@@ -2050,6 +2065,31 @@ index c08c98b..31b5c11 100644
  #endif
  
  template<int vectorLen>
+@@ -296,6 +303,24 @@ void LatteBufferCache_Sync(uint32 maxVtxIndex, uint32 baseInstance, uint32 insta
+ 			// dont rely on buffer size given by game for upload as it may be very large. Only upload the accessed range
+ 			uint32 fixedBufferSize = bufferStride * (maxStrideIndex) + bufferGroup.totalAttribRangeSize;
+ 			fixedBufferSize = (fixedBufferSize + 127) & ~127;
++#if defined(__EMSCRIPTEN__)
++			// a bogus max index (garbage index data) can make the accessed range span gigabytes and abort the
++			// buffer cache; never go past the buffer size the game programmed
++			{
++				uint32 gameBufferSize = bufferRegs[1] + 1;
++				// only for absurd ranges: small overshoots (alignment, tiny buffers) are normal and must stay intact
++				if (fixedBufferSize > 16u * 1024 * 1024 && fixedBufferSize > gameBufferSize && gameBufferSize != 0)
++				{
++					static uint32 s_clampLogs = 0;
++					if (s_clampLogs < 8)
++					{
++						s_clampLogs++;
++						fprintf(stderr, "[BufferCache] clamped vertex range %08x: computed %u KB (stride %u maxIdx %u) > buffer %u KB\n", bufferAddress, fixedBufferSize / 1024, bufferStride, maxStrideIndex, gameBufferSize / 1024);
++					}
++					fixedBufferSize = (gameBufferSize + 127) & ~127;
++				}
++			}
++#endif
+ 			uint32 lookupRangeSize = fixedBufferSize;
+ 			if ( lookupRangeSize == 0 )
+ 				lookupRangeSize = 1;
 diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 index 9c8bd67..965d290 100644
 --- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
