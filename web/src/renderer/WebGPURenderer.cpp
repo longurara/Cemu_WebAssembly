@@ -528,7 +528,7 @@ class WebGPUTextureView : public LatteTextureView
 		if (m_rtView)
 			wgpuTextureViewRelease(m_rtView);
 	}
-	WGPUTextureView GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord);
+	WGPUTextureView GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord, WGPUTexture altTex = nullptr);
 	WGPUTextureView GetRenderTargetView();
 
   private:
@@ -643,6 +643,7 @@ class WebGPURenderer : public Renderer
 	bool m_hasSwizzle = false;
 	bool m_hasBC = false;
 	bool m_hasF32Filter = false;
+	uint32 m_dynUniformQuota = 4, m_dynStorageQuota = 2; // per stage (VS and PS layouts share the pipeline limit)
 
 	// command recording
 	WGPUCommandEncoder m_encoder = nullptr;
@@ -849,6 +850,10 @@ class WebGPURenderer : public Renderer
 		limits.maxSampledTexturesPerShaderStage = std::min<uint32>(adapterLimits.maxSampledTexturesPerShaderStage, 32);
 		limits.maxSamplersPerShaderStage = std::min<uint32>(adapterLimits.maxSamplersPerShaderStage, 32);
 		limits.maxUniformBuffersPerShaderStage = std::min<uint32>(adapterLimits.maxUniformBuffersPerShaderStage, 16);
+		limits.maxDynamicUniformBuffersPerPipelineLayout = adapterLimits.maxDynamicUniformBuffersPerPipelineLayout;
+		limits.maxDynamicStorageBuffersPerPipelineLayout = adapterLimits.maxDynamicStorageBuffersPerPipelineLayout;
+		m_dynUniformQuota = std::max<uint32>(1, adapterLimits.maxDynamicUniformBuffersPerPipelineLayout / 2);
+		m_dynStorageQuota = adapterLimits.maxDynamicStorageBuffersPerPipelineLayout / 2;
 		limits.maxBufferSize = adapterLimits.maxBufferSize;
 		limits.maxStorageBufferBindingSize = adapterLimits.maxStorageBufferBindingSize;
 		limits.maxInterStageShaderVariables = adapterLimits.maxInterStageShaderVariables;
@@ -1107,6 +1112,61 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	}
 
 	// WebGPU forbids sampling the depth texture that is the pass's depth attachment: sample a copy instead
+	// a texture that is also a color attachment of the current pass can not be sampled in it (WebGPU usage scope rules):
+	// sample a copy of the whole texture instead
+	std::unordered_map<WebGPUTexture*, WGPUTexture> m_feedbackCopies;
+	uint32 m_feedbackCopiesMade = 0;
+	void DropFeedbackCopy(WebGPUTexture* t)
+	{
+		auto it = m_feedbackCopies.find(t);
+		if (it != m_feedbackCopies.end())
+		{
+			wgpuTextureRelease(it->second);
+			m_feedbackCopies.erase(it);
+		}
+	}
+	bool IsBoundColorAttachment(LatteTexture* t)
+	{
+		if (!m_boundFBO)
+			return false;
+		for (int i = 0; i < 8; i++)
+			if (m_boundFBO->colorBuffer[i].texture && m_boundFBO->colorBuffer[i].texture->baseTexture == t)
+				return true;
+		return false;
+	}
+	WGPUTexture GetFeedbackCopy(WebGPUTexture* t)
+	{
+		WGPUTexture& c = m_feedbackCopies[t];
+		uint32 mips = wgpuTextureGetMipLevelCount(t->tex);
+		if (!c)
+		{
+			WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+			td.size = {wgpuTextureGetWidth(t->tex), wgpuTextureGetHeight(t->tex), wgpuTextureGetDepthOrArrayLayers(t->tex)};
+			td.dimension = wgpuTextureGetDimension(t->tex);
+			td.format = wgpuTextureGetFormat(t->tex);
+			td.mipLevelCount = mips;
+			td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+			c = wgpuDeviceCreateTexture(m_device, &td);
+		}
+		EndPass();
+		for (uint32 m = 0; m < mips; m++)
+		{
+			WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+			a.texture = t->tex;
+			a.mipLevel = m;
+			WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+			b.texture = c;
+			b.mipLevel = m;
+			uint32 d = wgpuTextureGetDepthOrArrayLayers(t->tex);
+			if (wgpuTextureGetDimension(t->tex) == WGPUTextureDimension_3D)
+				d = std::max<uint32>(1, d >> m);
+			WGPUExtent3D ext = {std::max<uint32>(1, wgpuTextureGetWidth(t->tex) >> m), std::max<uint32>(1, wgpuTextureGetHeight(t->tex) >> m), d};
+			wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+		}
+		m_feedbackCopiesMade++;
+		return c;
+	}
+
 	WGPUTextureView GetDepthReadCopy(LatteTextureView* view)
 	{
 		auto* t = (WebGPUTexture*)view->baseTexture;
@@ -1962,6 +2022,24 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (isError)
 		{
 			LogErr(fmt::format("shader {:016x}_{:016x} translation failed: {}", baseHash, auxHash, wgsl.substr(0, 300)));
+			// show the GLSL lines involved (sampler declarations and texture calls) to diagnose frontend gaps
+			{
+				size_t p = 0;
+				int shown = 0;
+				while (p < source.size() && shown < 12)
+				{
+					size_t e = source.find('\n', p);
+					if (e == std::string::npos)
+						e = source.size();
+					std::string_view line(source.data() + p, e - p);
+					if (line.find("sampler") != std::string_view::npos || line.find("textureLod") != std::string_view::npos)
+					{
+						LogErr(fmt::format("  glsl: {}", line.substr(0, 200)));
+						shown++;
+					}
+					p = e + 1;
+				}
+			}
 			return sh;
 		}
 		sh->bindings = ParseWgslBindings(wgsl);
@@ -2208,6 +2286,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (it != m_bglCache.end())
 			return it->second;
 		std::vector<WGPUBindGroupLayoutEntry> entries;
+		uint32 dynU = 0, dynS = 0;
 		for (size_t bi = 0; bi < sh->bindings.size(); bi++)
 		{
 			auto& b = sh->bindings[bi];
@@ -2220,11 +2299,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			{
 			case BindKind::Uniform:
 				e.buffer.type = WGPUBufferBindingType_Uniform;
-				e.buffer.hasDynamicOffset = true;
+				e.buffer.hasDynamicOffset = dynU++ < m_dynUniformQuota;
 				break;
 			case BindKind::Storage:
 				e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
-				e.buffer.hasDynamicOffset = true;
+				e.buffer.hasDynamicOffset = dynS++ < m_dynStorageQuota;
 				break;
 			case BindKind::Texture:
 				e.texture.sampleType = b.sampleType;
@@ -2259,7 +2338,29 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return bgl;
 	}
 
-	// which float texture bindings of this stage currently have a depth texture bound
+	// float formats WebGPU can only sample as unfilterable-float
+	bool IsFilterableFormat(WGPUTextureFormat f) const
+	{
+		switch (f)
+		{
+		case WGPUTextureFormat_R16Unorm:
+		case WGPUTextureFormat_RG16Unorm:
+		case WGPUTextureFormat_RGBA16Unorm:
+		case WGPUTextureFormat_R16Snorm:
+		case WGPUTextureFormat_RG16Snorm:
+		case WGPUTextureFormat_RGBA16Snorm:
+			return false;
+		case WGPUTextureFormat_R32Float:
+		case WGPUTextureFormat_RG32Float:
+		case WGPUTextureFormat_RGBA32Float:
+			return m_hasF32Filter;
+		default:
+			return true;
+		}
+	}
+
+	// which float texture bindings of this stage currently have a depth or unfilterable texture bound
+	// (they are declared unfilterable-float with a non-filtering sampler)
 	uint32 GetDepthAsFloatMask(LatteDecompilerShader* shader, WebGPUShader* sh, uint32 group)
 	{
 		if (!shader || !sh)
@@ -2277,7 +2378,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				continue;
 			sint32 relUnit = shader->resourceMapping.getRelativeTextureUnitFromRelativeBindingPoint(rel);
 			LatteTextureView* view = m_boundTextures[relUnit + texUnitBase];
-			if (view && ((WebGPUTexture*)view->baseTexture)->fi.kind == FormatInfo::Kind::Depth)
+			if (view && (((WebGPUTexture*)view->baseTexture)->fi.kind == FormatInfo::Kind::Depth || !IsFilterableFormat(((WebGPUTexture*)view->baseTexture)->fi.format)))
 				mask |= 1u << bi;
 		}
 		return mask;
@@ -2317,6 +2418,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		uint32 texUnitBase = shader->shaderType == LatteConst::ShaderType::Vertex ? LATTE_CEMU_VS_TEX_UNIT_BASE : (shader->shaderType == LatteConst::ShaderType::Pixel ? LATTE_CEMU_PS_TEX_UNIT_BASE : LATTE_CEMU_GS_TEX_UNIT_BASE);
 		uint32 texRegBase = shader->shaderType == LatteConst::ShaderType::Vertex ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : (shader->shaderType == LatteConst::ShaderType::Pixel ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS : Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS);
 		sint32 texBase = shader->resourceMapping.getTextureBaseBindingPoint();
+		uint32 dynU = 0, dynS = 0;
 		for (size_t bi = 0; bi < sh->bindings.size(); bi++)
 		{
 			auto& b = sh->bindings[bi];
@@ -2339,9 +2441,15 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				}
 				if (off < 0)
 					off = 0;
-				e.offset = 0;
 				e.size = UBO_BINDING_SIZE;
-				dyn.add(b.binding, (uint32)off);
+				bool isDyn = b.kind == BindKind::Uniform ? dynU++ < m_dynUniformQuota : dynS++ < m_dynStorageQuota;
+				if (isDyn)
+				{
+					e.offset = 0;
+					dyn.add(b.binding, (uint32)off);
+				}
+				else
+					e.offset = (uint64)off; // over the dynamic offset limit: offset is part of the bind group
 			}
 			else
 			{
@@ -2390,7 +2498,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 						else if (compatible)
 						{
 							uint32 word4 = LatteGPUState.contextRegister[texRegBase + relUnit * 7 + 4];
-							tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4);
+							if (!bt->fi.isDepth && IsBoundColorAttachment(bt))
+								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4, GetFeedbackCopy(bt));
+							else
+								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4);
 						}
 					}
 					if (!tv)
@@ -2448,6 +2559,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		{
 			mixk(e.binding);
 			mixk((uint64)(uintptr_t)e.buffer);
+			mixk(e.offset);
 			mixk((uint64)(uintptr_t)e.textureView);
 			mixk((uint64)(uintptr_t)e.sampler);
 		}
@@ -3557,6 +3669,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
 WebGPUTexture::~WebGPUTexture()
 {
+	if (s_wgr)
+		s_wgr->DropFeedbackCopy(this);
 	// only release: the texture may still be referenced by recorded or in-flight commands,
 	// WebGPU keeps it alive until those are done
 	if (tex)
@@ -3621,13 +3735,13 @@ LatteTextureView* WebGPUTexture::CreateView(Latte::E_DIM dim, Latte::E_GX2SURFFM
 	return new WebGPUTextureView(this, dim, format, firstMip, mipCount, firstSlice, sliceCount);
 }
 
-WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord)
+WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord, WGPUTexture altTex)
 {
 	auto* t = (WebGPUTexture*)baseTexture;
 	if (!t->tex)
 		return nullptr;
 	uint32 sw = s_wgr->m_hasSwizzle ? (swizzleWord & 0x0FFF0000) : 0;
-	uint64 key = ((uint64)viewDim << 32) | sw;
+	uint64 key = ((uint64)viewDim << 32) | sw | (altTex ? (1ull << 62) : 0);
 	auto it = m_views.find(key);
 	if (it != m_views.end())
 		return it->second;
@@ -3690,7 +3804,7 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 		swz.swizzle.a = tbl[(sw >> 25) & 7];
 		vd.nextInChain = &swz.chain;
 	}
-	WGPUTextureView v = wgpuTextureCreateView(t->tex, &vd);
+	WGPUTextureView v = wgpuTextureCreateView(altTex ? altTex : t->tex, &vd);
 	m_views[key] = v;
 	return v;
 }

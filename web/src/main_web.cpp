@@ -46,6 +46,9 @@ static void WebDeterminePaths(const fs::path& root)
 }
 
 // keyboard input from the page (JS keyCode values)
+static std::atomic_bool s_dumpThreadsRequest{false};
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_dump_threads() { s_dumpThreadsRequest = true; }
+
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_key(int keyCode, int down)
 {
 	WindowSystem::GetWindowInfo().set_keystate((uint32)keyCode, down != 0);
@@ -218,7 +221,7 @@ int main(int argc, char* argv[])
 		printf("[Cemu] fiber switches/s: %llu  vsync signals: %llu polls: %llu\n", (unsigned long long)(sw - lastSwitches), (unsigned long long)g_webVsyncSignals.load(), (unsigned long long)g_webVsyncPolls.load());
 		lastSwitches = sw;
 		static int s_tick = 0;
-		if (getenv("CEMU_DUMP_THREADS") && (++s_tick % 10) == 0)
+		if ((getenv("CEMU_DUMP_THREADS") && (++s_tick % 10) == 0) || s_dumpThreadsRequest.exchange(false))
 			WebDumpThreads();
 	}
 	return 0;
