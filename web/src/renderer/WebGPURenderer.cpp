@@ -1808,6 +1808,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		a.texture = s->tex;
 		a.mipLevel = srcMip;
 		a.origin = {(uint32)srcX, (uint32)srcY, (uint32)srcSlice};
+		if (s->fi.isDepth)
+			a.aspect = WGPUTextureAspect_DepthOnly;
 		WGPUTexelCopyBufferInfo buf = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
 		buf.buffer = m_stagingRing;
 		buf.layout.offset = off;
@@ -1823,6 +1825,129 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		wgpuCommandEncoderCopyBufferToTexture(Encoder(), &buf, &b, &de);
 	}
 
+	// color (R32F / R16 / ...) -> depth texture: full-screen pass that writes the red channel as frag_depth
+	WGPUBindGroupLayout m_c2dBGL = nullptr;
+	WGPUShaderModule m_c2dModule = nullptr;
+	std::unordered_map<uint32, WGPURenderPipeline> m_c2dPipelines; // per depth format
+
+	WGPURenderPipeline GetColorToDepthPipeline(WGPUTextureFormat depthFormat)
+	{
+		if (auto it = m_c2dPipelines.find((uint32)depthFormat); it != m_c2dPipelines.end())
+			return it->second;
+		if (!m_c2dModule)
+		{
+			static const char* code = R"(
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+	var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+	return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4f) -> @builtin(frag_depth) f32 {
+	let size = vec2i(textureDimensions(src, 0));
+	let c = min(vec2i(pos.xy), size - vec2i(1, 1));
+	return clamp(textureLoad(src, c, 0).r, 0.0, 1.0);
+}
+)";
+			m_c2dModule = CreateModule(code, "colorToDepth");
+			WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+			e.binding = 0;
+			e.visibility = WGPUShaderStage_Fragment;
+			e.texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+			e.texture.viewDimension = WGPUTextureViewDimension_2D;
+			WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+			bgld.entryCount = 1;
+			bgld.entries = &e;
+			m_c2dBGL = wgpuDeviceCreateBindGroupLayout(m_device, &bgld);
+		}
+		WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		pld.bindGroupLayoutCount = 1;
+		pld.bindGroupLayouts = &m_c2dBGL;
+		WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(m_device, &pld);
+		WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+		ds.format = depthFormat;
+		ds.depthWriteEnabled = WGPUOptionalBool_True;
+		ds.depthCompare = WGPUCompareFunction_Always;
+		WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+		fs.module = m_c2dModule;
+		fs.entryPoint = SV("fs");
+		fs.targetCount = 0;
+		WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+		rpd.label = SV("colorToDepth");
+		rpd.layout = pl;
+		rpd.vertex.module = m_c2dModule;
+		rpd.vertex.entryPoint = SV("vs");
+		rpd.fragment = &fs;
+		rpd.depthStencil = &ds;
+		WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(m_device, &rpd);
+		wgpuPipelineLayoutRelease(pl);
+		return m_c2dPipelines[(uint32)depthFormat] = p;
+	}
+
+	void CopyColorToDepth(WebGPUTexture* s, sint32 srcMip, sint32 srcSlice, WebGPUTexture* d, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height)
+	{
+		if (!(wgpuTextureGetUsage(d->tex) & WGPUTextureUsage_RenderAttachment) || wgpuTextureGetDimension(d->tex) != WGPUTextureDimension_2D || wgpuTextureGetDimension(s->tex) != WGPUTextureDimension_2D)
+			return;
+		srcMip = std::min<sint32>(srcMip, (sint32)wgpuTextureGetMipLevelCount(s->tex) - 1);
+		dstMip = std::min<sint32>(dstMip, (sint32)wgpuTextureGetMipLevelCount(d->tex) - 1);
+		srcSlice = std::min<sint32>(srcSlice, (sint32)s->hostDepthOrLayers - 1);
+		dstSlice = std::min<sint32>(dstSlice, (sint32)d->hostDepthOrLayers - 1);
+		uint32 dw = std::max<uint32>(1, wgpuTextureGetWidth(d->tex) >> dstMip), dh = std::max<uint32>(1, wgpuTextureGetHeight(d->tex) >> dstMip);
+		uint32 w = std::min<uint32>((uint32)width, dw), h = std::min<uint32>((uint32)height, dh);
+		if (!w || !h)
+			return;
+		WGPURenderPipeline pipeline = GetColorToDepthPipeline(d->fi.format);
+		EndPass();
+		WGPUTextureViewDescriptor svd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+		svd.dimension = WGPUTextureViewDimension_2D;
+		svd.baseMipLevel = srcMip;
+		svd.mipLevelCount = 1;
+		svd.baseArrayLayer = srcSlice;
+		svd.arrayLayerCount = 1;
+		svd.format = StripSrgb(s->fi.format);
+		WGPUTextureView srcView = wgpuTextureCreateView(s->tex, &svd);
+		WGPUTextureViewDescriptor dvd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+		dvd.dimension = WGPUTextureViewDimension_2D;
+		dvd.baseMipLevel = dstMip;
+		dvd.mipLevelCount = 1;
+		dvd.baseArrayLayer = dstSlice;
+		dvd.arrayLayerCount = 1;
+		WGPUTextureView dstView = wgpuTextureCreateView(d->tex, &dvd);
+		WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+		be.binding = 0;
+		be.textureView = srcView;
+		WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		bgd.layout = m_c2dBGL;
+		bgd.entryCount = 1;
+		bgd.entries = &be;
+		WGPUBindGroup bg = wgpuDeviceCreateBindGroup(m_device, &bgd);
+		WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+		da.view = dstView;
+		da.depthLoadOp = WGPULoadOp_Load;
+		da.depthStoreOp = WGPUStoreOp_Store;
+		da.depthClearValue = 1.0f; // the default (NaN) is rejected by the JS binding even with LoadOp_Load
+		if (d->fi.hasStencil)
+		{
+			da.stencilLoadOp = WGPULoadOp_Load;
+			da.stencilStoreOp = WGPUStoreOp_Store;
+		}
+		WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+		rp.depthStencilAttachment = &da;
+		WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rp);
+		wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+		wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+		wgpuRenderPassEncoderSetViewport(pass, 0, 0, (float)dw, (float)dh, 0.0f, 1.0f);
+		wgpuRenderPassEncoderSetScissorRect(pass, 0, 0, w, h);
+		wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+		wgpuRenderPassEncoderEnd(pass);
+		wgpuRenderPassEncoderRelease(pass);
+		m_passSerial++;
+		wgpuBindGroupRelease(bg);
+		wgpuTextureViewRelease(srcView);
+		wgpuTextureViewRelease(dstView);
+		m_colorToDepthCopies++;
+	}
+	uint64 m_colorToDepthCopies = 0;
+
 	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) override { return new WebGPUReadback(textureView); }
 
 	void surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height) override
@@ -1834,6 +1959,13 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			printf("[trace] surfaceCopy %d/%ux%u -> %d/%ux%u (%dx%d)\n", (int)s->fi.format, s->width, s->height, (int)d->fi.format, d->width, d->height, width, height);
 		if (s->tex && d->tex && StripSrgb(s->fi.format) == StripSrgb(d->fi.format))
 			texture_copyImageSubData(sourceTexture, srcMip, 0, 0, srcSlice, destinationTexture, dstMip, 0, 0, dstSlice, width, height, 1);
+		// depth -> color with the same texel size (e.g. a D32 shadow map read as R32F): WebGPU can copy the
+		// depth aspect of depth32float/depth16unorm to a buffer, and a buffer into the color texture
+		else if (s->tex && d->tex && s->fi.isDepth && !s->fi.hasStencil && !d->fi.isDepth && s->fi.blockSize == 1 && d->fi.blockSize == 1 && s->fi.bytesPerBlock == d->fi.bytesPerBlock)
+			CopyViaBuffer(s, srcMip, 0, 0, srcSlice, d, dstMip, 0, 0, dstSlice, width, height, 1);
+		// color -> depth: buffer-to-depth copies are not allowed in WebGPU, write frag_depth in a small pass
+		else if (s->tex && d->tex && !s->fi.isDepth && d->fi.isDepth && s->fi.blockSize == 1 && s->fi.kind == FormatInfo::Kind::Float && s->dim != Latte::E_DIM::DIM_1D)
+			CopyColorToDepth(s, srcMip, srcSlice, d, dstMip, dstSlice, width, height);
 		else
 			LogErr(fmt::format("surfaceCopy {} ({}x{}) {} -> {} ({}x{}) {} not implemented", (int)s->fi.format, s->width, s->height, (int)sourceTexture->format, (int)d->fi.format, d->width, d->height, (int)destinationTexture->format));
 	}
@@ -2681,6 +2813,13 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		uint8 compSize = 4; // for RECTS emulation: component size in bytes
 		bool isFloat = false;
 	};
+	static constexpr size_t MAX_VB_SLOTS = 8;
+	struct MergedSrc
+	{
+		uint32 bufferIndex;
+		uint32 srcStride;
+		std::vector<RepackAttr> repack;
+	};
 	struct SlotInfo
 	{
 		uint32 bufferIndex;
@@ -2688,6 +2827,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		uint32 dstStride;
 		bool instance;
 		std::vector<RepackAttr> repack; // empty: bind the buffer cache directly
+		std::vector<MergedSrc> merged; // non-empty: several guest buffers interleaved into this slot
 	};
 	std::unordered_map<uint64, std::vector<SlotInfo>> m_pipelineSlots;
 
@@ -2802,10 +2942,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		std::vector<WGPUVertexBufferLayout> vbl;
 		std::vector<std::vector<WGPUVertexAttribute>> attrs;
 		std::vector<SlotInfo> slotMap;
+		std::vector<std::vector<uint32>> slotAttrSizes;
 		bool valid = true;
 		if (fetchShader)
 		{
-			attrs.reserve(fetchShader->bufferGroups.size());
+			attrs.reserve(fetchShader->bufferGroups.size() + 2); // +2: merged slots must not reallocate
 			for (auto& bg : fetchShader->bufferGroups)
 			{
 				std::vector<WGPUVertexAttribute> a;
@@ -2879,9 +3020,68 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				l.attributes = attrs.back().data();
 				vbl.push_back(l);
 				slotMap.push_back(std::move(si));
+				slotAttrSizes.push_back(std::move(attrSizes));
 			}
 		}
-		if (!valid || vbl.size() > 8)
+		if (valid && vbl.size() > MAX_VB_SLOTS)
+		{
+			// WebGPU allows only 8 vertex buffers: interleave the trailing buffers on the CPU into one merged
+			// slot per step mode (vertex / instance)
+			size_t keep = MAX_VB_SLOTS - 1;
+			bool hasV = false, hasI = false;
+			for (size_t s = keep; s < slotMap.size(); s++)
+				(slotMap[s].instance ? hasI : hasV) = true;
+			if (hasV && hasI)
+				keep = MAX_VB_SLOTS - 2;
+			std::vector<WGPUVertexBufferLayout> nvbl(vbl.begin(), vbl.begin() + keep);
+			std::vector<SlotInfo> nslots(slotMap.begin(), slotMap.begin() + keep);
+			for (int pass = 0; pass < 2; pass++)
+			{
+				bool inst = pass == 1;
+				SlotInfo ms{0, 0, 0, inst, {}};
+				std::vector<WGPUVertexAttribute> ma;
+				uint32 dst = 0;
+				bool any = false, allZeroStride = true;
+				for (size_t s = keep; s < slotMap.size(); s++)
+				{
+					SlotInfo& si = slotMap[s];
+					if (si.instance != inst)
+						continue;
+					if (!any)
+						ms.bufferIndex = si.bufferIndex;
+					any = true;
+					if (si.srcStride != 0)
+						allZeroStride = false;
+					MergedSrc src{si.bufferIndex, si.srcStride, {}};
+					for (size_t k = 0; k < vbl[s].attributeCount; k++)
+					{
+						WGPUVertexAttribute va = vbl[s].attributes[k];
+						uint32 sz = slotAttrSizes[s][k];
+						uint32 srcOff = si.repack.empty() ? (uint32)va.offset : si.repack[k].srcOffset;
+						src.repack.push_back({srcOff, dst, sz});
+						va.offset = dst;
+						ma.push_back(va);
+						dst += AlignUp(sz, 4);
+					}
+					ms.merged.push_back(std::move(src));
+				}
+				if (!any)
+					continue;
+				ms.dstStride = allZeroStride ? 0 : std::max<uint32>(dst, 4);
+				ms.srcStride = ms.dstStride;
+				attrs.push_back(std::move(ma));
+				WGPUVertexBufferLayout l = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+				l.arrayStride = ms.dstStride;
+				l.stepMode = inst ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+				l.attributeCount = attrs.back().size();
+				l.attributes = attrs.back().data();
+				nvbl.push_back(l);
+				nslots.push_back(std::move(ms));
+			}
+			vbl = std::move(nvbl);
+			slotMap = std::move(nslots);
+		}
+		if (!valid || vbl.size() > MAX_VB_SLOTS)
 		{
 			LogErr("unsupported vertex layout (more than 8 buffers)");
 			m_pipelines[h] = nullptr;
@@ -3387,19 +3587,54 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			auto& vb = m_vertexBindings[si.bufferIndex];
 			if (!vb.valid)
 				continue;
-			if (si.repack.empty() && (vb.offset & 3) == 0)
+			const uint32* regs = LatteGPUState.contextRegister;
+			uint32 bytes;
+			if (!si.merged.empty())
+			{
+				// interleave several guest buffers into one slot
+				struct Src { const uint8* p; uint32 size; const MergedSrc* m; };
+				std::vector<Src> srcs;
+				uint32 n = UINT32_MAX;
+				for (auto& m : si.merged)
+				{
+					MPTR a = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + m.bufferIndex * 7 + 0];
+					uint32 sz = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + m.bufferIndex * 7 + 1] + 1;
+					const uint8* p = a != MPTR_NULL ? (const uint8*)memory_getPointerFromPhysicalOffset(a) : nullptr;
+					srcs.push_back({p, p ? sz : 0, &m});
+					if (m.srcStride)
+						n = std::min<uint32>(n, (p ? sz : 0) / m.srcStride);
+				}
+				if (n == UINT32_MAX || si.dstStride == 0)
+					n = 1;
+				n = std::min<uint32>(n, VERTEX_RING_SIZE / 2 / std::max<uint32>(si.dstStride, 4));
+				bytes = std::max<uint32>(n * si.dstStride, 4);
+				m_uploadBuffer.assign(bytes, 0);
+				for (auto& sr : srcs)
+				{
+					if (!sr.p)
+						continue;
+					for (uint32 v = 0; v < n; v++)
+						for (auto& ra : sr.m->repack)
+						{
+							uint32 so = v * sr.m->srcStride + ra.srcOffset;
+							uint32 len = std::min<uint32>(ra.size, so < sr.size ? sr.size - so : 0);
+							memcpy(m_uploadBuffer.data() + v * si.dstStride + ra.dstOffset, sr.p + so, len);
+						}
+				}
+			}
+			else if (si.repack.empty() && (vb.offset & 3) == 0)
 			{
 				PSSetVertexBuffer(s, m_bufferCache, vb.offset, std::min<uint64>(vb.size, (uint64)m_bufferCacheSize - vb.offset));
 				continue;
 			}
+			else
+			{
 			// repack / realign from guest memory
-			const uint32* regs = LatteGPUState.contextRegister;
 			MPTR addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + si.bufferIndex * 7 + 0];
 			uint32 size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + si.bufferIndex * 7 + 1] + 1;
 			if (addr == MPTR_NULL)
 				continue;
 			const uint8* src = (const uint8*)memory_getPointerFromPhysicalOffset(addr);
-			uint32 bytes;
 			if (isRects && !si.instance && !si.repack.empty())
 			{
 				uint32 n = rectVerts.size();
@@ -3482,6 +3717,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 						uint32 len = std::min<uint32>(ra.size, so < size ? size - so : 0);
 						memcpy(m_uploadBuffer.data() + v * si.dstStride + ra.dstOffset, src + so, len);
 					}
+			}
 			}
 			if (bytes > VERTEX_RING_SIZE)
 				continue;
