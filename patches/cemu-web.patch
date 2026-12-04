@@ -2620,6 +2620,26 @@ index 48c396f..4064749 100644
  #endif
  
  enum AudioChannels
+diff --git a/src/input/api/Controller.cpp b/src/input/api/Controller.cpp
+index 92264e1..4f336ca 100644
+--- a/src/input/api/Controller.cpp
++++ b/src/input/api/Controller.cpp
+@@ -122,6 +122,15 @@ bool ControllerBase::operator==(const ControllerBase& c) const
+ 
+ float ControllerBase::get_axis_value(uint64 button) const
+ {
++#if defined(__EMSCRIPTEN__)
++	// web: the page can drive stick directions with analog values (mouse movement)
++	if (!has_axis())
++	{
++		extern float WebInput_GetAnalog(uint64 keyCode);
++		const float digital = m_last_state.buttons.GetButtonState(button) ? 1.0f : 0.0f;
++		return std::max(digital, WebInput_GetAnalog(button));
++	}
++#endif
+ 	if (button <= kButtonNoneAxisMAX || !has_axis())
+ 		return m_last_state.buttons.GetButtonState(button) ? 1.0f : 0.0f;
+ 
 diff --git a/src/util/Fiber/Fiber.h b/src/util/Fiber/Fiber.h
 index c72c62f..e1d1bcf 100644
 --- a/src/util/Fiber/Fiber.h

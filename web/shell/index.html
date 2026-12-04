@@ -4,64 +4,70 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cemu Web</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%231d4ed8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='url(%23g)'/%3E%3Cpath d='M21.5 11.2A7 7 0 1 0 21.5 20.8' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="menubar">
+  <div class="app-logo" aria-hidden="true"></div>
   <div class="menu">
-    <button class="menu-title">Tệp</button>
+    <button class="menu-title" data-i18n="menu.file"></button>
     <div class="menu-items">
-      <button data-action="import"><i>📂</i>Nạp game…<kbd>Ctrl+O</kbd></button>
-      <button data-action="import"><i>📦</i>Cài đặt bản cập nhật / DLC…</button>
+      <button data-action="import"><i data-icon="folder"></i><span data-i18n="file.load"></span><kbd>Ctrl+O</kbd></button>
+      <button data-action="import"><i data-icon="package"></i><span data-i18n="file.install"></span></button>
       <div class="submenu-host">
-        <button class="has-sub"><i>🕘</i>Game gần đây<span class="arrow">›</span></button>
+        <button class="has-sub"><i data-icon="history"></i><span data-i18n="file.recent"></span><span class="arrow" data-icon="chevron"></span></button>
         <div class="menu-items submenu" id="recentMenu"></div>
       </div>
       <hr>
-      <button data-action="refresh"><i>🔄</i>Làm mới danh sách game<kbd>F5</kbd></button>
+      <button data-action="refresh"><i data-icon="refresh"></i><span data-i18n="file.refresh"></span><kbd>F5</kbd></button>
       <hr>
-      <button data-action="stop" class="needs-run"><i>⏹</i>Dừng emulator</button>
+      <button data-action="stop" class="needs-run"><i data-icon="stop"></i><span data-i18n="file.stop"></span></button>
     </div>
   </div>
   <div class="menu">
-    <button class="menu-title">Tùy chọn</button>
+    <button class="menu-title" data-i18n="menu.options"></button>
     <div class="menu-items">
-      <button data-action="fullscreen" class="needs-run"><i>⛶</i>Toàn màn hình<kbd>Alt+Enter</kbd></button>
+      <button data-action="fullscreen" class="needs-run"><i data-icon="fullscreen"></i><span data-i18n="opt.fullscreen"></span><kbd>Alt+Enter</kbd></button>
       <hr>
-      <button data-action="settings" data-tab="general"><i>⚙</i>Cài đặt chung…</button>
-      <button data-action="settings" data-tab="graphics"><i>🖥</i>Cài đặt đồ họa…</button>
-      <button data-action="settings" data-tab="audio"><i>🔊</i>Cài đặt âm thanh…</button>
-      <button data-action="settings" data-tab="overlay"><i>📊</i>Lớp phủ / thông báo…</button>
-      <button data-action="controls"><i>🎮</i>Cài đặt điều khiển…</button>
+      <button data-action="settings" data-tab="general"><i data-icon="settings"></i><span data-i18n="opt.general"></span></button>
+      <button data-action="settings" data-tab="graphics"><i data-icon="monitor"></i><span data-i18n="opt.graphics"></span></button>
+      <button data-action="settings" data-tab="audio"><i data-icon="volume"></i><span data-i18n="opt.audio"></span></button>
+      <button data-action="settings" data-tab="overlay"><i data-icon="chart"></i><span data-i18n="opt.overlay"></span></button>
+      <button data-action="input"><i data-icon="gamepad"></i><span data-i18n="opt.input"></span></button>
       <hr>
-      <button data-action="theme"><i>🌓</i>Giao diện tối<span class="check" id="themeCheck"></span></button>
+      <button data-action="theme"><i data-icon="theme"></i><span data-i18n="opt.darkTheme"></span><span class="check" id="themeCheck"></span></button>
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="globe"></i><span data-i18n="opt.language"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="langMenu"></div>
+      </div>
     </div>
   </div>
   <div class="menu">
-    <button class="menu-title">Công cụ</button>
+    <button class="menu-title" data-i18n="menu.tools"></button>
     <div class="menu-items">
-      <button data-action="view" data-view="list"><i>☰</i>Danh sách<span class="check" id="viewListCheck"></span></button>
-      <button data-action="view" data-view="icons"><i>▦</i>Lưới biểu tượng<span class="check" id="viewIconsCheck"></span></button>
+      <button data-action="view" data-view="list"><i data-icon="list"></i><span data-i18n="tools.list"></span><span class="check" id="viewListCheck"></span></button>
+      <button data-action="view" data-view="icons"><i data-icon="grid"></i><span data-i18n="tools.icons"></span><span class="check" id="viewIconsCheck"></span></button>
       <hr>
-      <button data-action="log"><i>📜</i>Nhật ký<kbd>F8</kbd></button>
+      <button data-action="log"><i data-icon="log"></i><span data-i18n="tools.log"></span><kbd>F8</kbd></button>
     </div>
   </div>
   <div class="menu">
-    <button class="menu-title">Gỡ lỗi</button>
+    <button class="menu-title" data-i18n="menu.debug"></button>
     <div class="menu-items">
-      <button data-action="jit"><i>⚡</i>Trình biên dịch JIT (PPC → Wasm)<span class="check" id="jitCheck"></span></button>
-      <button data-action="stats"><i>📈</i>Lớp phủ hiệu năng<span class="check" id="statsCheck"></span></button>
+      <button data-action="jit"><i data-icon="zap"></i><span data-i18n="debug.jit"></span><span class="check" id="jitCheck"></span></button>
+      <button data-action="stats"><i data-icon="chart"></i><span data-i18n="debug.overlay"></span><span class="check" id="statsCheck"></span></button>
       <hr>
-      <button data-action="copylog"><i>📋</i>Sao chép nhật ký</button>
-      <button data-action="settings" data-tab="debug"><i>🛠</i>Tùy chọn gỡ lỗi…</button>
+      <button data-action="copylog"><i data-icon="copy"></i><span data-i18n="debug.copyLog"></span></button>
+      <button data-action="settings" data-tab="debug"><i data-icon="wrench"></i><span data-i18n="debug.options"></span></button>
     </div>
   </div>
   <div class="menu">
-    <button class="menu-title">Trợ giúp</button>
+    <button class="menu-title" data-i18n="menu.help"></button>
     <div class="menu-items">
-      <button data-action="controls"><i>⌨</i>Phím điều khiển</button>
+      <button data-action="input"><i data-icon="keyboard"></i><span data-i18n="help.controls"></span></button>
       <hr>
-      <button data-action="about"><i>ℹ</i>Giới thiệu Cemu Web</button>
+      <button data-action="about"><i data-icon="info"></i><span data-i18n="help.about"></span></button>
     </div>
   </div>
   <div class="menubar-right" id="titleInfo"></div>
@@ -77,13 +83,13 @@
       <thead>
         <tr>
           <th class="col-icon"></th>
-          <th data-sort="name" class="col-name">Game</th>
-          <th data-sort="version">Phiên bản</th>
-          <th data-sort="dlc">DLC</th>
-          <th data-sort="played">Đã chơi</th>
-          <th data-sort="last">Lần chơi cuối</th>
-          <th data-sort="region">Vùng</th>
-          <th data-sort="titleId">Title ID</th>
+          <th data-sort="name" class="col-name" data-i18n="col.game"></th>
+          <th data-sort="version" data-i18n="col.version"></th>
+          <th data-sort="dlc" data-i18n="col.dlc"></th>
+          <th data-sort="played" data-i18n="col.played"></th>
+          <th data-sort="last" data-i18n="col.last"></th>
+          <th data-sort="region" data-i18n="col.region"></th>
+          <th data-sort="titleId" data-i18n="col.titleId"></th>
           <th class="col-fill"></th>
         </tr>
       </thead>
@@ -92,12 +98,14 @@
   </div>
   <div class="icon-grid" id="iconGrid" hidden></div>
   <div class="empty" id="emptyState" hidden>
-    <div>Không có game nào trong danh sách.</div>
-    <div class="muted">Dùng <b>Tệp → Nạp game…</b> để chọn thư mục game Wii U đã giải nén (gồm <code>code</code>, <code>content</code>, <code>meta</code>).</div>
+    <div class="empty-art" data-icon="gamepad"></div>
+    <div class="empty-title" data-i18n="empty.title"></div>
+    <div class="muted" data-i18n="empty.body" data-i18n-html></div>
+    <button class="win-btn primary" data-action="import"><i data-icon="folder"></i><span data-i18n="empty.button"></span></button>
   </div>
   <div class="filterbar">
-    <span class="muted">🔍</span>
-    <input id="search" type="search" placeholder="Tìm kiếm" autocomplete="off">
+    <span class="muted" data-icon="search"></span>
+    <input id="search" type="search" data-i18n-ph="search" autocomplete="off">
   </div>
 </main>
 
@@ -106,131 +114,170 @@
     <canvas id="canvas" width="1280" height="720"></canvas>
     <div class="perf-overlay" id="perfOverlay" hidden></div>
     <div class="notify-overlay" id="notifyOverlay"></div>
+    <div class="lock-hint" id="lockHint" hidden></div>
   </div>
 </main>
 
 <section class="drawer" id="logDrawer" hidden>
   <div class="drawer-head">
-    <span>Nhật ký</span>
+    <i data-icon="log"></i><span data-i18n="tools.log"></span>
     <span class="spacer"></span>
-    <button data-action="copylog">Sao chép</button>
-    <button data-action="log">✕</button>
+    <button class="icon-btn" data-action="copylog" data-i18n-title="debug.copyLog"><i data-icon="copy"></i></button>
+    <button class="icon-btn" data-action="log" data-i18n-title="dlg.close"><i data-icon="close"></i></button>
   </div>
   <div id="log"></div>
 </section>
 
 <footer class="statusbar">
-  <span id="status">Sẵn sàng</span>
+  <span id="status"></span>
   <span class="spacer"></span>
   <span id="fpsLabel" class="sb-field" hidden></span>
   <span id="cpuLabel" class="sb-field" hidden></span>
+  <span id="mouseLabel" class="sb-field" hidden><i data-icon="mouse"></i></span>
   <span id="audioLabel" class="sb-field" hidden></span>
   <span class="sb-field sb-volume">
-    <button id="muteBtn" class="icon-btn" title="Tắt/bật tiếng">🔊</button>
-    <input id="volume" type="range" min="0" max="100" value="70" title="Âm lượng TV">
+    <button id="muteBtn" class="icon-btn" data-i18n-title="mute.title"></button>
+    <input id="volume" type="range" min="0" max="100" value="70" data-i18n-title="volume.title">
   </span>
 </footer>
 
 <div class="ctx-menu menu-items" id="ctxMenu" hidden>
-  <button data-ctx="start"><b>Chạy</b></button>
+  <button data-ctx="start"><i data-icon="play"></i><b data-i18n="ctx.start"></b></button>
   <hr>
-  <button data-ctx="favorite">Yêu thích<span class="check" id="ctxFav"></span></button>
-  <button data-ctx="rename">Đổi tên…</button>
+  <button data-ctx="favorite"><i data-icon="star"></i><span data-i18n="ctx.favorite"></span><span class="check" id="ctxFav"></span></button>
+  <button data-ctx="rename"><i data-icon="edit"></i><span data-i18n="ctx.rename"></span></button>
   <hr>
-  <button data-ctx="copyid">Sao chép Title ID</button>
-  <button data-ctx="resetTime">Xóa thời gian chơi</button>
-  <button data-ctx="remove" id="ctxRemove">Xóa game đã nạp…</button>
+  <button data-ctx="copyid"><i data-icon="copy"></i><span data-i18n="ctx.copyId"></span></button>
+  <button data-ctx="resetTime"><i data-icon="hourglass"></i><span data-i18n="ctx.resetTime"></span></button>
+  <button data-ctx="remove" id="ctxRemove"><i data-icon="trash"></i><span data-i18n="ctx.remove"></span></button>
   <hr>
-  <button data-ctx="refresh">Làm mới danh sách</button>
+  <button data-ctx="refresh"><i data-icon="refresh"></i><span data-i18n="ctx.refresh"></span></button>
 </div>
 
 <dialog id="dialog">
-  <div class="dlg-title"><span id="dialogTitle"></span><button class="dlg-x" data-close>✕</button></div>
+  <div class="dlg-title"><span id="dialogTitle"></span><button class="dlg-x" data-close data-icon="close"></button></div>
   <div class="dlg-body" id="dialogBody"></div>
-  <div class="dialog-actions"><button class="win-btn primary" data-close>OK</button></div>
+  <div class="dialog-actions"><button class="win-btn primary" data-close data-i18n="dlg.ok"></button></div>
 </dialog>
 
 <dialog id="settingsDlg" class="settings">
-  <div class="dlg-title"><span>Cài đặt chung</span><button class="dlg-x" data-close>✕</button></div>
+  <div class="dlg-title"><i data-icon="settings"></i><span id="settingsTitle"></span><button class="dlg-x" data-close data-icon="close"></button></div>
   <div class="tabs" id="settingsTabs">
-    <button data-tab="general">Chung</button>
-    <button data-tab="graphics">Đồ họa</button>
-    <button data-tab="audio">Âm thanh</button>
-    <button data-tab="overlay">Lớp phủ</button>
-    <button data-tab="debug">Gỡ lỗi</button>
+    <button data-tab="general" data-i18n="tab.general"></button>
+    <button data-tab="graphics" data-i18n="tab.graphics"></button>
+    <button data-tab="audio" data-i18n="tab.audio"></button>
+    <button data-tab="overlay" data-i18n="tab.overlay"></button>
+    <button data-tab="debug" data-i18n="tab.debug"></button>
   </div>
   <div class="tab-pages">
     <section data-page="general">
       <fieldset>
-        <legend>Giao diện</legend>
-        <label class="row">Chủ đề <select data-set="theme"><option value="dark">Tối</option><option value="light">Sáng</option><option value="system">Theo hệ thống</option></select></label>
-        <label class="row">Kiểu danh sách game <select data-set="view"><option value="list">Danh sách</option><option value="icons">Lưới biểu tượng</option></select></label>
+        <legend data-i18n="set.interface"></legend>
+        <label class="row"><span data-i18n="set.language"></span> <select data-set="lang" id="langSelect"></select></label>
+        <label class="row"><span data-i18n="set.theme"></span> <select data-set="theme"><option value="dark" data-i18n="set.theme.dark"></option><option value="light" data-i18n="set.theme.light"></option><option value="system" data-i18n="set.theme.system"></option></select></label>
+        <label class="row"><span data-i18n="set.view"></span> <select data-set="view"><option value="list" data-i18n="tools.list"></option><option value="icons" data-i18n="tools.icons"></option></select></label>
       </fieldset>
       <fieldset>
-        <legend>Nguồn game</legend>
-        <label class="chk"><input type="checkbox" data-set="httpSource"> Hiện game từ máy chủ dev (<code>/rom</code>)</label>
-        <label class="chk"><input type="checkbox" data-set="confirmStop"> Hỏi lại trước khi dừng emulator</label>
+        <legend data-i18n="set.sources"></legend>
+        <label class="chk"><input type="checkbox" data-set="httpSource"> <span data-i18n="set.httpSource"></span></label>
+        <label class="chk"><input type="checkbox" data-set="confirmStop"> <span data-i18n="set.confirmStop"></span></label>
       </fieldset>
       <fieldset>
-        <legend>Dung lượng trình duyệt (OPFS)</legend>
+        <legend data-i18n="set.storage"></legend>
         <div class="muted" id="storageInfo">…</div>
       </fieldset>
     </section>
     <section data-page="graphics">
       <fieldset>
-        <legend>Chung</legend>
-        <label class="row">API đồ họa <select data-set="renderer"><option value="webgpu">WebGPU</option><option value="null">Không (chỉ chạy CPU)</option></select></label>
-        <label class="row">Tỉ lệ khung hình <select data-set="scaling"><option value="contain">Giữ tỉ lệ (16:9)</option><option value="fill">Kéo giãn</option></select></label>
-        <label class="row">Bộ lọc khi phóng to <select data-set="filter"><option value="smooth">Tuyến tính (mượt)</option><option value="pixelated">Điểm gần nhất (sắc nét)</option></select></label>
+        <legend data-i18n="set.common"></legend>
+        <label class="row"><span data-i18n="set.api"></span> <select data-set="renderer"><option value="webgpu">WebGPU</option><option value="null" data-i18n="set.api.none"></option></select></label>
+        <label class="row"><span data-i18n="set.aspect"></span> <select data-set="scaling"><option value="contain" data-i18n="set.aspect.keep"></option><option value="fill" data-i18n="set.aspect.stretch"></option></select></label>
+        <label class="row"><span data-i18n="set.filter"></span> <select data-set="filter"><option value="smooth" data-i18n="set.filter.linear"></option><option value="pixelated" data-i18n="set.filter.nearest"></option></select></label>
       </fieldset>
-      <p class="muted note">Đổi API đồ họa có hiệu lực ở lần chạy game sau.</p>
+      <p class="muted note" data-i18n="set.nextRunNote"></p>
     </section>
     <section data-page="audio">
       <fieldset>
-        <legend>Chung</legend>
-        <label class="row">API <select disabled><option>WebAudio (AudioWorklet)</option></select></label>
-        <label class="row">Độ trễ <span class="muted">≈ 12 ms × 4 khối (48 kHz)</span></label>
+        <legend data-i18n="set.common"></legend>
+        <label class="row"><span data-i18n="set.audioApi"></span> <select disabled><option>WebAudio (AudioWorklet)</option></select></label>
+        <label class="row"><span data-i18n="set.latency"></span> <span class="muted" data-i18n="set.latencyValue"></span></label>
       </fieldset>
       <fieldset>
-        <legend>TV</legend>
-        <label class="row">Kênh <select disabled><option>Stereo</option></select></label>
-        <label class="row">Âm lượng <span class="slider"><input type="range" min="0" max="100" data-set="volume"><output id="volOut"></output></span></label>
-        <label class="chk"><input type="checkbox" data-set="muted"> Tắt tiếng</label>
+        <legend data-i18n="set.tv"></legend>
+        <label class="row"><span data-i18n="set.channels"></span> <select disabled><option>Stereo</option></select></label>
+        <label class="row"><span data-i18n="set.volume"></span> <span class="slider"><input type="range" min="0" max="100" data-set="volume"><output id="volOut"></output></span></label>
+        <label class="chk"><input type="checkbox" data-set="muted"> <span data-i18n="set.mute"></span></label>
       </fieldset>
       <fieldset>
-        <legend>Gamepad</legend>
-        <label class="row">Thiết bị <select disabled><option>Không hỗ trợ (chỉ TV)</option></select></label>
+        <legend data-i18n="set.gamepad"></legend>
+        <label class="row"><span data-i18n="set.device"></span> <select disabled><option data-i18n="set.gamepadNone"></option></select></label>
       </fieldset>
     </section>
     <section data-page="overlay">
       <fieldset>
-        <legend>Lớp phủ</legend>
-        <label class="row">Vị trí <select data-set="overlayPos"><option value="off">Tắt</option><option value="tl">Trên-trái</option><option value="tr">Trên-phải</option><option value="bl">Dưới-trái</option><option value="br">Dưới-phải</option></select></label>
+        <legend data-i18n="set.overlay"></legend>
+        <label class="row"><span data-i18n="set.position"></span> <select data-set="overlayPos"><option value="off" data-i18n="set.pos.off"></option><option value="tl" data-i18n="set.pos.tl"></option><option value="tr" data-i18n="set.pos.tr"></option><option value="bl" data-i18n="set.pos.bl"></option><option value="br" data-i18n="set.pos.br"></option></select></label>
         <label class="chk"><input type="checkbox" data-set="ovFps"> FPS</label>
-        <label class="chk"><input type="checkbox" data-set="ovDraws"> Draw calls / giây</label>
-        <label class="chk"><input type="checkbox" data-set="ovCpu"> Tốc độ CPU khách</label>
-        <label class="chk"><input type="checkbox" data-set="ovJit"> Thống kê JIT</label>
-        <label class="chk"><input type="checkbox" data-set="ovAudio"> Trạng thái âm thanh</label>
+        <label class="chk"><input type="checkbox" data-set="ovDraws"> <span data-i18n="set.ovDraws"></span></label>
+        <label class="chk"><input type="checkbox" data-set="ovCpu"> <span data-i18n="set.ovCpu"></span></label>
+        <label class="chk"><input type="checkbox" data-set="ovJit"> <span data-i18n="set.ovJit"></span></label>
+        <label class="chk"><input type="checkbox" data-set="ovAudio"> <span data-i18n="set.ovAudio"></span></label>
       </fieldset>
       <fieldset>
-        <legend>Thông báo</legend>
-        <label class="chk"><input type="checkbox" data-set="notify"> Hiện thông báo khi tải game (shader, trạng thái)</label>
+        <legend data-i18n="set.notifications"></legend>
+        <label class="chk"><input type="checkbox" data-set="notify"> <span data-i18n="set.notify"></span></label>
       </fieldset>
     </section>
     <section data-page="debug">
       <fieldset>
-        <legend>CPU</legend>
-        <label class="chk"><input type="checkbox" data-set="jit"> Bật JIT (biên dịch PowerPC → WebAssembly)</label>
-        <p class="muted note">Tắt JIT sẽ dùng trình thông dịch, chậm hơn nhiều. Có hiệu lực ở lần chạy sau.</p>
+        <legend data-i18n="set.cpu"></legend>
+        <label class="chk"><input type="checkbox" data-set="jit"> <span data-i18n="set.jit"></span></label>
+        <p class="muted note" data-i18n="set.jitNote"></p>
       </fieldset>
       <fieldset>
-        <legend>Nhật ký</legend>
-        <button class="win-btn" data-action="log">Mở cửa sổ nhật ký</button>
-        <button class="win-btn" data-action="copylog">Sao chép nhật ký</button>
+        <legend data-i18n="set.log"></legend>
+        <div class="btn-row">
+          <button class="win-btn" data-action="log"><i data-icon="log"></i><span data-i18n="set.openLog"></span></button>
+          <button class="win-btn" data-action="copylog"><i data-icon="copy"></i><span data-i18n="debug.copyLog"></span></button>
+        </div>
       </fieldset>
     </section>
   </div>
-  <div class="dialog-actions"><button class="win-btn primary" data-close>Đóng</button></div>
+  <div class="dialog-actions"><button class="win-btn primary" data-close data-i18n="dlg.close"></button></div>
+</dialog>
+
+<dialog id="inputDlg" class="input-dlg">
+  <div class="dlg-title"><i data-icon="gamepad"></i><span data-i18n="in.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="input-top">
+    <label><span data-i18n="in.profile"></span>
+      <select id="profileSelect"></select>
+    </label>
+    <button class="win-btn" id="profileSaveAs"><i data-icon="save"></i><span data-i18n="in.saveAs"></span></button>
+    <button class="win-btn" id="profileDelete"><i data-icon="trash"></i><span data-i18n="in.delete"></span></button>
+  </div>
+  <div class="tabs"><button class="active">Controller 1</button></div>
+  <div class="input-body">
+    <div class="input-head">
+      <span data-i18n="in.emulated"></span><select disabled><option>Wii U GamePad</option></select>
+      <span data-i18n="in.api"></span><select disabled><option data-i18n="in.apiKbm"></option></select>
+    </div>
+    <div class="map-grid" id="mapGrid"></div>
+    <fieldset class="mouse-box">
+      <legend><i data-icon="mouse"></i> <span data-i18n="in.mouse"></span></legend>
+      <label class="chk"><input type="checkbox" id="inMouseLook"> <span data-i18n="in.mouseLook"></span></label>
+      <p class="muted note" data-i18n="in.mouseLookNote"></p>
+      <label class="row"><span data-i18n="in.sensitivity"></span> <span class="slider"><input type="range" min="5" max="200" id="inSens"><output id="inSensOut"></output></span></label>
+      <label class="chk"><input type="checkbox" id="inInvertY"> <span data-i18n="in.invertY"></span></label>
+      <label class="chk"><input type="checkbox" id="inTouch"> <span data-i18n="in.touch"></span></label>
+      <p class="muted note" data-i18n="in.touchNote"></p>
+    </fieldset>
+    <p class="muted note" data-i18n="in.hint"></p>
+  </div>
+  <div class="dialog-actions">
+    <button class="win-btn" id="inDefaults"><i data-icon="undo"></i><span data-i18n="in.defaults"></span></button>
+    <span class="spacer"></span>
+    <button class="win-btn primary" data-close data-i18n="dlg.close"></button>
+  </div>
 </dialog>
 
 <script src="/build/cemu_web.js"></script>

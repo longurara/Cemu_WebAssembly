@@ -50,28 +50,69 @@ static void WebDeterminePaths(const fs::path& root)
 static std::atomic_bool s_dumpThreadsRequest{false};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_dump_threads() { s_dumpThreadsRequest = true; }
 
+// Input from the page. The page owns the key/mouse mapping (web/shell/input.js): it sends one virtual
+// key per GamePad button (kWebVirtualKeyBase + VPAD button id), so remapping never touches the profile.
+static constexpr uint32 kWebVirtualKeyBase = 0x1000;
+static constexpr int kWebVpadButtonCount = 28; // VPADController kButtonId_Max
+static std::atomic<float> s_webAnalog[kWebVpadButtonCount];
+
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_key(int keyCode, int down)
 {
 	WindowSystem::GetWindowInfo().set_keystate((uint32)keyCode, down != 0);
 }
 
-// default GamePad profile: keyboard mapping (VPAD button id -> JS keyCode)
+// analog value 0..1 for a stick direction (mouse movement), combined with the digital key state
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_analog(int keyCode, float value)
+{
+	uint32 id = (uint32)keyCode - kWebVirtualKeyBase;
+	if (id < kWebVpadButtonCount)
+		s_webAnalog[id] = std::clamp(value, 0.0f, 1.0f);
+}
+
+float WebInput_GetAnalog(uint64 keyCode)
+{
+	uint64 id = keyCode - kWebVirtualKeyBase;
+	return id < kWebVpadButtonCount ? s_webAnalog[id].load(std::memory_order_relaxed) : 0.0f;
+}
+
+// mouse on the TV image -> GamePad touch screen; x/y in window pixels (1280x720 space)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_mouse(int x, int y, int leftDown)
+{
+	auto& im = InputManager::instance();
+	std::scoped_lock lock(im.m_main_mouse.m_mutex);
+	im.m_main_mouse.position = {x, y};
+	if (leftDown && !im.m_main_mouse.left_down)
+		im.m_main_mouse.left_down_toggle = true;
+	im.m_main_mouse.left_down = leftDown != 0;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_release_all()
+{
+	WindowSystem::GetWindowInfo().set_keystatesup();
+	for (auto& a : s_webAnalog)
+		a = 0.0f;
+	auto& im = InputManager::instance();
+	std::scoped_lock lock(im.m_main_mouse.m_mutex);
+	im.m_main_mouse.left_down = false;
+}
+
+// GamePad profile: every VPAD button id N is bound to virtual key kWebVirtualKeyBase + N
 static void WebWriteDefaultControllerProfile()
 {
 	fs::path p = ActiveSettings::GetConfigPath("controllerProfiles/controller0.xml");
 	std::error_code ec;
-	if (fs::exists(p, ec))
-		return;
+	static const char* kMarker = "<!-- cemu-web input v2 -->";
+	if (FILE* f = fopen(_pathToUtf8(p).c_str(), "rb"))
+	{
+		char buf[256] = {};
+		fread(buf, 1, sizeof(buf) - 1, f);
+		fclose(f);
+		if (strstr(buf, kMarker))
+			return;
+	}
 	fs::create_directories(p.parent_path(), ec);
-	static const std::pair<int, int> map[] = {
-		{1, 88 /*X -> A*/}, {2, 90 /*Z -> B*/}, {3, 83 /*S -> X*/}, {4, 65 /*A -> Y*/},
-		{5, 81 /*Q -> L*/}, {6, 69 /*E -> R*/}, {7, 49 /*1 -> ZL*/}, {8, 51 /*3 -> ZR*/},
-		{9, 13 /*Enter -> +*/}, {10, 8 /*Backspace -> -*/},
-		{11, 84 /*T*/}, {12, 71 /*G*/}, {13, 70 /*F*/}, {14, 72 /*H -> dpad*/},
-		{17, 38}, {18, 40}, {19, 37}, {20, 39}, // arrows -> left stick
-		{21, 73}, {22, 75}, {23, 74}, {24, 76}, // IJKL -> right stick
-	};
-	std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+	std::string xml = std::string(R"(<?xml version="1.0" encoding="UTF-8"?>
+)") + kMarker + R"(
 <emulated_controller>
 <type>Wii U GamePad</type>
 <controller>
@@ -80,8 +121,8 @@ static void WebWriteDefaultControllerProfile()
 <display_name>Keyboard</display_name>
 <mappings>
 )";
-	for (auto& m : map)
-		xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", m.first, m.second);
+	for (int id = 1; id < kWebVpadButtonCount; id++)
+		xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", id, kWebVirtualKeyBase + id);
 	xml += R"(</mappings>
 </controller>
 </emulated_controller>
