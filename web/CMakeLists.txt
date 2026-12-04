@@ -153,7 +153,7 @@ target_link_libraries(cemu_web PRIVATE cemu_core cemu_httpfs cemu_webgpu)
 target_compile_definitions(cemu_web PRIVATE CEMU_WEB_WASMFS=1 CEMU_WEB_WEBGPU=1)
 target_compile_options(cemu_web PRIVATE -include Common/precompiled.h)
 target_link_options(cemu_web PRIVATE ${CEMU_LINK_FLAGS}
-  -sWASMFS=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=callMain,ENV
+  -sWASMFS=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=callMain,ENV,HEAPU8
   "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8,$UTF8ToString,$GL"
   -sMODULARIZE=1 -sEXPORT_NAME=CemuModule -sENVIRONMENT=web,worker -sINVOKE_RUN=0
   --use-port=emdawnwebgpu -sJSPI=1 -sOFFSCREENCANVAS_SUPPORT=1 "-sOFFSCREENCANVASES_TO_PTHREAD=''" --profiling-funcs)

@@ -2522,6 +2522,36 @@ index b07d61b..0023af5 100644
  [[nodiscard]] static std::chrono::steady_clock::time_point tick_cached() noexcept
  {
  #if BOOST_OS_WINDOWS
+diff --git a/src/audio/IAudioAPI.cpp b/src/audio/IAudioAPI.cpp
+index dc266ee..0c181a8 100644
+--- a/src/audio/IAudioAPI.cpp
++++ b/src/audio/IAudioAPI.cpp
+@@ -10,6 +10,9 @@
+ #include "CubebAPI.h"
+ #endif
+ 
++#if defined(__EMSCRIPTEN__)
++std::unique_ptr<IAudioAPI> WebAudio_CreateDevice(sint32 samplerate, sint32 channels, sint32 samplesPerBlock, sint32 bitsPerSample);
++#endif
+ std::shared_mutex g_audioMutex;
+ AudioAPIPtr g_tvAudio;
+ AudioAPIPtr g_padAudio;
+@@ -106,6 +109,15 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
+ 
+ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
+ {
++#if defined(__EMSCRIPTEN__)
++	// web: TV output goes to WebAudio (web/src/platform/WebAudio.cpp), the GamePad speaker is not emulated
++	if (type != TV)
++		return {};
++	auto webDev = WebAudio_CreateDevice(rate, channels, samples_per_block, bits_per_sample);
++	if (webDev)
++		webDev->SetVolume(GetVolumeFromType(type));
++	return webDev;
++#endif
+ 	AudioAPIPtr audioAPIDev;
+ 
+ 	auto& config = GetConfig();
 diff --git a/src/config/ActiveSettings.cpp b/src/config/ActiveSettings.cpp
 index 2e8e155..01126fb 100644
 --- a/src/config/ActiveSettings.cpp
