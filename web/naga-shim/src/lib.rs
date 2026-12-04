@@ -1,0 +1,325 @@
+//! Minimal C ABI around naga: GLSL (Vulkan flavour, as emitted by Cemu's Latte decompiler) -> WGSL.
+//! Exports:
+//!   shim_alloc(len) -> ptr, shim_free(ptr, len)
+//!   shim_translate(src_ptr, src_len, stage) -> 0 ok / 1 error   (stage: 0 vertex, 1 fragment, 2 compute)
+//!   shim_result_ptr() / shim_result_len()   (WGSL on success, error text otherwise)
+use naga::back::wgsl;
+use naga::front::glsl;
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+static mut RESULT: Vec<u8> = Vec::new();
+
+const PREAMBLE: &str = "#version 450\n#define VULKAN 100\n";
+/// helpers injected after the preamble (WGSL has no isinf/isnan)
+const HELPERS: &str = "bool cemu_isinf(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) == 0x7F800000u; }\n\
+bool cemu_isnan(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) > 0x7F800000u; }\n";
+
+#[no_mangle]
+pub extern "C" fn shim_alloc(len: usize) -> *mut u8 {
+    let mut v = Vec::<u8>::with_capacity(len);
+    let p = v.as_mut_ptr();
+    std::mem::forget(v);
+    p
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn shim_free(ptr: *mut u8, len: usize) {
+    drop(Vec::from_raw_parts(ptr, 0, len));
+}
+
+#[no_mangle]
+pub extern "C" fn shim_result_ptr() -> *const u8 {
+    unsafe { (*std::ptr::addr_of!(RESULT)).as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn shim_result_len() -> usize {
+    unsafe { (*std::ptr::addr_of!(RESULT)).len() }
+}
+
+/// Binding offset for the sampler half of a split combined image sampler.
+/// Texture keeps the Vulkan binding index, its sampler goes to binding + SAMPLER_BINDING_OFFSET.
+pub const SAMPLER_BINDING_OFFSET: u32 = 100;
+
+/// combined sampler type -> (texture type, sampler type)
+fn split_sampler_type(t: &str) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        "sampler1D" => ("texture1D", "sampler"),
+        "sampler2D" => ("texture2D", "sampler"),
+        "sampler2DArray" => ("texture2DArray", "sampler"),
+        "sampler3D" => ("texture3D", "sampler"),
+        "samplerCube" => ("textureCube", "sampler"),
+        "samplerCubeArray" => ("textureCubeArray", "sampler"),
+        "sampler2DShadow" => ("texture2D", "samplerShadow"),
+        "sampler1DShadow" => ("texture2D", "samplerShadow"), // WGSL has no 1D depth textures, bound as 2D
+        "sampler2DArrayShadow" => ("texture2DArray", "samplerShadow"),
+        "samplerCubeShadow" => ("textureCube", "samplerShadow"),
+        "isampler2D" => ("itexture2D", "sampler"),
+        "usampler2D" => ("utexture2D", "sampler"),
+        "isampler2DArray" => ("itexture2DArray", "sampler"),
+        "usampler2DArray" => ("utexture2DArray", "sampler"),
+        _ => return None,
+    })
+}
+
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+fn is_ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// replace identifiers found in `map` by their replacement
+fn replace_idents(line: &str, map: &[(String, String)]) -> String {
+    if map.is_empty() {
+        return line.to_string();
+    }
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut i = 0;
+    while i < b.len() {
+        if is_ident_start(b[i]) {
+            let s = i;
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1;
+            }
+            let ident = &line[s..i];
+            match map.iter().find(|(k, _)| k == ident) {
+                Some((_, v)) => out.push_str(v),
+                None => out.push_str(ident),
+            }
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// parse "TEXTURE_LAYOUT(gl, set, binding) uniform <type> <name>;"
+fn parse_texture_decl(t: &str) -> Option<(u32, u32, String, String)> {
+    let rest = t.strip_prefix("TEXTURE_LAYOUT(")?;
+    let close = rest.find(')')?;
+    let nums: Vec<u32> = rest[..close].split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    if nums.len() != 3 {
+        return None;
+    }
+    let mut toks = rest[close + 1..].split_whitespace();
+    if toks.next()? != "uniform" {
+        return None;
+    }
+    let ty = toks.next()?.to_string();
+    let name = toks.next()?.trim_end_matches(';').to_string();
+    Some((nums[1], nums[2], ty, name))
+}
+
+/// naga's GLSL frontend has no textureGather. Emulate it per texture with four texelFetch calls
+/// (component 0 of the 2x2 bilinear footprint, in GLSL gather order).
+fn gather_helper(ty: &str, name: &str) -> String {
+    let s = format!("{ty}({name}_t, {name}_s)");
+    match ty {
+        "sampler2D" => format!(
+            "vec4 cemu_gather_{name}(vec2 uv) {{\n\
+             ivec2 sz = textureSize({s}, 0);\n\
+             ivec2 i = ivec2(floor(uv * vec2(sz) - 0.5));\n\
+             ivec2 m = sz - ivec2(1);\n\
+             return vec4(texelFetch({s}, clamp(i + ivec2(0, 1), ivec2(0), m), 0).x,\n\
+             texelFetch({s}, clamp(i + ivec2(1, 1), ivec2(0), m), 0).x,\n\
+             texelFetch({s}, clamp(i + ivec2(1, 0), ivec2(0), m), 0).x,\n\
+             texelFetch({s}, clamp(i, ivec2(0), m), 0).x);\n}}\n"
+        ),
+        "sampler2DArray" => format!(
+            "vec4 cemu_gather_{name}(vec3 uvl) {{\n\
+             ivec2 sz = textureSize({s}, 0).xy;\n\
+             ivec2 i = ivec2(floor(uvl.xy * vec2(sz) - 0.5));\n\
+             ivec2 m = sz - ivec2(1);\n\
+             int l = int(uvl.z + 0.5);\n\
+             return vec4(texelFetch({s}, ivec3(clamp(i + ivec2(0, 1), ivec2(0), m), l), 0).x,\n\
+             texelFetch({s}, ivec3(clamp(i + ivec2(1, 1), ivec2(0), m), l), 0).x,\n\
+             texelFetch({s}, ivec3(clamp(i + ivec2(1, 0), ivec2(0), m), l), 0).x,\n\
+             texelFetch({s}, ivec3(clamp(i, ivec2(0), m), l), 0).x);\n}}\n"
+        ),
+        _ => String::new(),
+    }
+}
+
+/// vertex shaders can not use implicit derivatives: "texture(a, b)" -> "textureLod(a, b, 0.0)"
+fn rewrite_texture_to_lod(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0;
+    while i < b.len() {
+        let is_call = line[i..].starts_with("texture(") && (i == 0 || !is_ident_char(b[i - 1]));
+        if !is_call {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // find the matching closing parenthesis
+        let start = i + "texture(".len();
+        let mut depth = 1;
+        let mut j = start;
+        while j < b.len() && depth > 0 {
+            match b[j] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            out.push_str(&line[i..]);
+            break;
+        }
+        let args = rewrite_texture_to_lod(&line[start..j - 1]);
+        out.push_str("textureLod(");
+        out.push_str(&args);
+        out.push_str(", 0.0)");
+        i = j;
+    }
+    out
+}
+
+/// "textureGather(name, ...)" -> "cemu_gather_name(...)"
+fn rewrite_gather(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(p) = rest.find("textureGather(") {
+        out.push_str(&rest[..p]);
+        let after = &rest[p + "textureGather(".len()..];
+        match after.find(',') {
+            Some(c) if after[..c].trim().chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') => {
+                out.push_str("cemu_gather_");
+                out.push_str(after[..c].trim());
+                out.push('(');
+                rest = &after[c + 1..];
+            }
+            _ => {
+                out.push_str("textureGather(");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Make Cemu's GLSL digestible for naga: Vulkan flavour (glslang defines VULKAN for Vulkan
+/// clients), version 450, no #extension lines, no gl_PerVertex redeclaration, no 'uniform'
+/// qualifier on block members, combined image samplers split into texture + sampler.
+fn preprocess(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 1024);
+    let mut version_done = false;
+    let mut skip_per_vertex = false;
+    let mut in_uniform_block = false;
+    let mut samplers: Vec<(String, String)> = vec![
+        ("isinf".to_string(), "cemu_isinf".to_string()),
+        ("isnan".to_string(), "cemu_isnan".to_string()),
+    ];
+    let uses_gather = src.contains("textureGather(");
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with("#version") {
+            out.push_str(PREAMBLE);
+            out.push_str(HELPERS);
+            version_done = true;
+            continue;
+        }
+        if t.starts_with("#extension") {
+            continue;
+        }
+        // WebGPU has no point size (points are always 1px)
+        if t.starts_with("gl_PointSize") {
+            continue;
+        }
+        if skip_per_vertex {
+            if t.starts_with("};") {
+                skip_per_vertex = false;
+            }
+            continue;
+        }
+        if t == "out gl_PerVertex" || t.starts_with("out gl_PerVertex") {
+            skip_per_vertex = !t.ends_with(';');
+            continue;
+        }
+        if !t.starts_with('#') && t.contains("uniform") && !t.ends_with(';') && !t.contains('(') || (t.starts_with("UNIFORM_BUFFER_LAYOUT") && !t.ends_with(';')) || (t.starts_with("layout(") && t.contains("uniform") && !t.ends_with(';')) {
+            in_uniform_block = true;
+        }
+        if in_uniform_block {
+            if t.starts_with("};") || t == "}" {
+                in_uniform_block = false;
+            }
+            if let Some(m) = t.strip_prefix("uniform ") {
+                out.push_str(m);
+                out.push('\n');
+                continue;
+            }
+        }
+        if let Some((set, binding, ty, name)) = parse_texture_decl(t) {
+            if let Some((tex_ty, smp_ty)) = split_sampler_type(&ty) {
+                out.push_str(&format!(
+                    "layout(set = {set}, binding = {binding}) uniform {tex_ty} {name}_t;\nlayout(set = {set}, binding = {}) uniform {smp_ty} {name}_s;\n",
+                    binding + SAMPLER_BINDING_OFFSET
+                ));
+                if uses_gather {
+                    out.push_str(&gather_helper(&ty, &name));
+                }
+                // 1D shadow textures are bound as 2D (WGSL has no 1D depth textures); the vec3 coordinate
+                // (u, unused, ref) works unchanged for sampler2DShadow
+                let ctor = if ty == "sampler1DShadow" { "sampler2DShadow" } else { ty.as_str() };
+                samplers.push((name.clone(), format!("{ctor}({name}_t, {name}_s)")));
+                continue;
+            }
+        }
+        let line = if uses_gather { rewrite_gather(line) } else { line.to_string() };
+        out.push_str(&replace_idents(&line, &samplers));
+        out.push('\n');
+    }
+    if !version_done {
+        out.insert_str(0, HELPERS);
+        out.insert_str(0, PREAMBLE);
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn shim_preprocess_only(ptr: *const u8, len: usize) {
+    let bytes = std::slice::from_raw_parts(ptr, len);
+    let src = String::from_utf8_lossy(bytes);
+    *std::ptr::addr_of_mut!(RESULT) = preprocess(&src).into_bytes();
+}
+
+fn translate(src: &str, stage: u32) -> Result<String, String> {
+    let mut pre = preprocess(src);
+    if stage == 0 && pre.contains("texture(") {
+        pre = pre.lines().map(rewrite_texture_to_lod).collect::<Vec<_>>().join("\n");
+    }
+    let src = &pre;
+    let stage = match stage {
+        0 => naga::ShaderStage::Vertex,
+        1 => naga::ShaderStage::Fragment,
+        _ => naga::ShaderStage::Compute,
+    };
+    let mut frontend = glsl::Frontend::default();
+    let module = frontend
+        .parse(&glsl::Options::from(stage), src)
+        .map_err(|e| e.emit_to_string(src))?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|e| e.emit_to_string(src))?;
+    wgsl::write_string(&module, &info, wgsl::WriterFlags::empty()).map_err(|e| e.to_string())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn shim_translate(ptr: *const u8, len: usize, stage: u32) -> u32 {
+    let bytes = std::slice::from_raw_parts(ptr, len);
+    let src = String::from_utf8_lossy(bytes);
+    let (code, out) = match translate(&src, stage) {
+        Ok(s) => (0, s),
+        Err(e) => (1, e),
+    };
+    *std::ptr::addr_of_mut!(RESULT) = out.into_bytes();
+    code
+}

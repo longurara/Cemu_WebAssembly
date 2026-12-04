@@ -1,0 +1,707 @@
+diff --git a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp
+index cf7ba19..af475a9 100644
+--- a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp
++++ b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp
+@@ -21,6 +21,14 @@ static constexpr size_t HLE_TABLE_CAPACITY = 0x4000;
+ HLECALL s_ppcHleTable[HLE_TABLE_CAPACITY]{};
+ sint32 s_ppcHleTableWriteIndex = 0;
+ std::mutex s_ppcHleTableMutex;
++std::string s_ppcHleNames[HLE_TABLE_CAPACITY];
++
++const char* PPCInterpreter_getHLEName(uint32 funcIndex)
++{
++	if (funcIndex >= HLE_TABLE_CAPACITY)
++		return "?";
++	return s_ppcHleNames[funcIndex].c_str();
++}
+ 
+ HLEIDX PPCInterpreter_registerHLECall(HLECALL hleCall, std::string hleName)
+ {
+@@ -39,6 +47,7 @@ HLEIDX PPCInterpreter_registerHLECall(HLECALL hleCall, std::string hleName)
+ 	}
+ 	cemu_assert(s_ppcHleTableWriteIndex < HLE_TABLE_CAPACITY);
+ 	s_ppcHleTable[s_ppcHleTableWriteIndex] = hleCall;
++	s_ppcHleNames[s_ppcHleTableWriteIndex] = hleName;
+ 	HLEIDX funcIndex = s_ppcHleTableWriteIndex;
+ 	s_ppcHleTableWriteIndex++;
+ 	return funcIndex;
+diff --git a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp
+index ea7bb03..1595861 100644
+--- a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp
++++ b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp
+@@ -71,7 +71,22 @@ static void PPCInterpreter_STWCX(PPCInterpreter_t* hCPU, uint32 Opcode)
+ 			wordPtr = _rawPtrToAtomic((uint32be*)memory_getPointerFromVirtualOffset(ea));
+ 		}
+ 		uint32be newValue = hCPU->gpr[rS];
++#if defined(__EMSCRIPTEN__)
++		// wasm atomics trap on unaligned addresses (x86 tolerates them), fall back to a plain compare+store
++		bool casOk;
++		if (((uintptr_t)wordPtr & 3) != 0)
++		{
++			uint32be* p = (uint32be*)wordPtr;
++			casOk = memcmp(p, &reservedValue, 4) == 0;
++			if (casOk)
++				memcpy(p, &newValue, 4);
++		}
++		else
++			casOk = wordPtr->compare_exchange_strong(reservedValue, newValue);
++		if (!casOk)
++#else
+ 		if (!wordPtr->compare_exchange_strong(reservedValue, newValue))
++#endif
+ 		{
+ 			// failed
+ 			ppc_setCRBit(hCPU, CR_BIT_LT, 0);
+diff --git a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterMain.cpp b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterMain.cpp
+index 00f9ece..bd6fb4c 100644
+--- a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterMain.cpp
++++ b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterMain.cpp
+@@ -4,6 +4,8 @@
+ #include "Cafe/HW/Espresso/Debugger/Debugger.h"
+ 
+ thread_local PPCInterpreter_t* ppcInterpreterCurrentInstance;
++#include "util/Fiber/Fiber.h"
++FIBER_LOCAL_REGISTER(ppcInterpreterCurrentInstance);
+ 
+ // main thread instruction counter and timing
+ uint64 ppcMainThreadDECCycleValue = 0; // value that was set to dec register
+diff --git a/src/Cafe/HW/Espresso/PPCTimer.cpp b/src/Cafe/HW/Espresso/PPCTimer.cpp
+index 257973a..85cca7e 100644
+--- a/src/Cafe/HW/Espresso/PPCTimer.cpp
++++ b/src/Cafe/HW/Espresso/PPCTimer.cpp
+@@ -77,6 +77,12 @@ int PPCTimer_initThread()
+ 
+ void PPCTimer_init()
+ {
++#if defined(__EMSCRIPTEN__)
++	// __rdtsc() is emulated with a nanosecond clock on the web
++	_rdtscFrequency = 1000000000ULL;
++	_rdtscLastMeasure = __rdtsc();
++	return;
++#endif
+ 	std::thread t(PPCTimer_initThread);
+ 	t.detach();
+ 	_rdtscLastMeasure = __rdtsc();
+diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+index 3851700..f046a0c 100644
+--- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
++++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+@@ -673,6 +673,10 @@ void PPCRecompiler_init()
+ 		cemuLog_log(LogType::Force, "Using singlecore interpreter");
+ 		return;
+ 	}
++#if defined(__EMSCRIPTEN__) && !defined(CEMU_WEB_RECOMPILER)
++	cemuLog_log(LogType::Force, "Recompiler disabled (no WebAssembly backend yet)");
++	return;
++#endif
+ 	if (LaunchSettings::ForceInterpreter() || LaunchSettings::ForceMultiCoreInterpreter())
+ 	{
+ 		cemuLog_log(LogType::Force, "Recompiler disabled. Command line --force-interpreter or force-multicore-interpreter was passed");
+diff --git a/src/Cafe/HW/Latte/Core/LatteBufferData.cpp b/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
+index c08c98b..31b5c11 100644
+--- a/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
+@@ -9,6 +9,13 @@
+ #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
+ #ifdef ENABLE_VULKAN
+ #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
++#else
++namespace VulkanRendererConst
++{
++	static const inline int SHADER_STAGE_INDEX_VERTEX = static_cast<int>(LatteConst::ShaderType::Vertex);
++	static const inline int SHADER_STAGE_INDEX_FRAGMENT = static_cast<int>(LatteConst::ShaderType::Pixel);
++	static const inline int SHADER_STAGE_INDEX_GEOMETRY = static_cast<int>(LatteConst::ShaderType::Geometry);
++};
+ #endif
+ 
+ template<int vectorLen>
+diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
+index 9c8bd67..965d290 100644
+--- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
+@@ -988,7 +988,9 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
+ 			filter = LatteTextureView::MagFilter::kNearestNeighbor;
+ 		}
+ 	}
++#if !defined(__EMSCRIPTEN__) // the WebGPU backend uses its own blit shader
+ 	cemu_assert(shader);
++#endif
+ 	g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
+ 	g_renderer->HandleScreenshotRequest(textureView, isPadView);
+ 	if (!g_renderer->ImguiBegin(!isPadView))
+diff --git a/src/Cafe/HW/Latte/Core/LatteShader.cpp b/src/Cafe/HW/Latte/Core/LatteShader.cpp
+index a25e771..b0c08a3 100644
+--- a/src/Cafe/HW/Latte/Core/LatteShader.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteShader.cpp
+@@ -15,6 +15,7 @@
+ #include "config/ActiveSettings.h"
+ #include "Cafe/GameProfile/GameProfile.h"
+ #include "util/containers/flat_hash_map.hpp"
++#include "util/containers/robin_hood.h"
+ #include "util/helpers/StateHasher.h"
+ #ifdef ENABLE_METAL
+ #include "Cafe/HW/Latte/Renderer/Metal/LatteToMtl.h"
+diff --git a/src/Cafe/HW/Latte/Core/LatteThread.cpp b/src/Cafe/HW/Latte/Core/LatteThread.cpp
+index 743ab67..6aebfc7 100644
+--- a/src/Cafe/HW/Latte/Core/LatteThread.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteThread.cpp
+@@ -214,6 +214,12 @@ int Latte_ThreadEntry()
+ 
+ std::thread sLatteThread;
+ std::mutex sLatteThreadStateMutex;
++#if defined(__EMSCRIPTEN__)
++#include <pthread.h>
++#include <emscripten/threading.h>
++static pthread_t sLatteThreadWeb;
++static bool sLatteThreadIsWeb = false;
++#endif
+ 
+ // initializes GPU thread which in turn also activates graphic packs
+ // does not return until the thread finished initialization
+@@ -223,6 +229,20 @@ void Latte_Start()
+ 	cemu_assert_debug(!sLatteThreadRunning);
+ 	sLatteThreadRunning = true;
+ 	sLatteThreadFinishedInit = false;
++#if defined(__EMSCRIPTEN__)
++	if (getenv("CEMU_WEB_CANVAS"))
++	{
++		// the GPU thread owns the canvas (OffscreenCanvas) so WebGPU can present from it
++		pthread_attr_t attr;
++		pthread_attr_init(&attr);
++		pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
++		emscripten_pthread_attr_settransferredcanvases(&attr, "canvas"); // id as known to GL.offscreenCanvases of the main pthread
++		pthread_create(&sLatteThreadWeb, &attr, [](void*) -> void* { Latte_ThreadEntry(); return nullptr; }, nullptr);
++		pthread_attr_destroy(&attr);
++		sLatteThreadIsWeb = true;
++	}
++	else
++#endif
+ 	sLatteThread = std::thread(Latte_ThreadEntry);
+ 	// wait until initialized
+ 	while (!sLatteThreadFinishedInit)
+@@ -238,6 +258,14 @@ void Latte_Stop()
+ 		return;
+ 	sLatteThreadRunning = false;
+ 	_lock.unlock();
++#if defined(__EMSCRIPTEN__)
++	if (sLatteThreadIsWeb)
++	{
++		pthread_join(sLatteThreadWeb, nullptr);
++		sLatteThreadIsWeb = false;
++		return;
++	}
++#endif
+ 	sLatteThread.join();
+ }
+ 
+diff --git a/src/Cafe/HW/Latte/Core/LatteTiming.cpp b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
+index 60f4c52..b22985d 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTiming.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
+@@ -75,8 +75,11 @@ void LatteTiming_Init()
+ 	LatteGPUState.timer_nextVSync = LatteGPUState.timer_bootUp + LatteTime_CalculateTimeBetweenVSync();
+ }
+ 
++std::atomic<uint64> g_webVsyncSignals{0};
++std::atomic<uint64> g_webVsyncPolls{0};
+ void LatteTiming_signalVsync()
+ {
++	g_webVsyncSignals++;
+ 	static uint32 s_vsyncIntervalCounter = 0;
+ 
+ 	if (!LatteGPUState.gx2InitCalled)
+@@ -156,6 +159,7 @@ void LatteTiming_NotifyHostVSync()
+ void LatteTiming_HandleTimedVsync()
+ {
+ 	// simulate VSync
++	g_webVsyncPolls++;
+ 	uint64 currentTimer = HighResolutionTimer::now().getTick();
+ 	if( currentTimer >= LatteGPUState.timer_nextVSync )
+ 	{
+diff --git a/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp b/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
+index e2c4c4d..4cdd5e3 100644
+--- a/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
++++ b/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
+@@ -1079,7 +1079,7 @@ void _LatteDecompiler_Process(LatteDecompilerShaderContext* shaderContext, uint8
+ 	{
+ 		if (g_renderer->GetType() == RendererAPI::OpenGL || g_renderer->GetType() == RendererAPI::Vulkan)
+ 		{
+-#if defined(ENABLE_OPENGL) || defined(ENABLE_VULKAN)
++#if defined(ENABLE_OPENGL) || defined(ENABLE_VULKAN) || defined(__EMSCRIPTEN__)
+ 			LatteDecompiler_emitGLSLShader(shaderContext, shaderContext->shader);
+ #endif
+ 		}
+diff --git a/src/Cafe/HW/MMU/MMU.h b/src/Cafe/HW/MMU/MMU.h
+index 56fc34e..712d0e8 100644
+--- a/src/Cafe/HW/MMU/MMU.h
++++ b/src/Cafe/HW/MMU/MMU.h
+@@ -278,4 +278,10 @@ namespace MMU
+ 
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++// wasm32: the guest space aliases the linear memory with wraparound (see MemMapperWeb.cpp).
++// Host pointers at or above 0x4FFF0000 belong to the guest window; below is the host heap.
++#define MMU_IsInPPCMemorySpace(__ptr) ((uintptr_t)(__ptr) >= 0x4FFF0000u)
++#else
+ #define MMU_IsInPPCMemorySpace(__ptr) ((const uint8*)(__ptr) >= memory_base && (const uint8*)(__ptr) < (memory_base + 0x100000000))
++#endif
+diff --git a/src/Cafe/OS/RPL/rpl.cpp b/src/Cafe/OS/RPL/rpl.cpp
+index 19df085..3e802be 100644
+--- a/src/Cafe/OS/RPL/rpl.cpp
++++ b/src/Cafe/OS/RPL/rpl.cpp
+@@ -943,7 +943,7 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
+ 			}
+ 			if (symbolOffset < 8)
+ 			{
+-				cemu_assert(symbolSectionAddress >= memory_base && symbolSectionAddress <= (memory_base + 0x100000000ULL));
++				cemu_assert(MMU_IsInPPCMemorySpace(symbolSectionAddress));
+ 				uint32 symbolSectionMPTR = memory_getVirtualOffsetFromPointer(symbolSectionAddress);
+ 				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection.virtualAddress;
+ 
+@@ -1050,7 +1050,7 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
+ 				)
+ 			{
+ 				// update virtual address to match actual mapped address
+-				cemu_assert(symbolSectionAddress >= memory_base && symbolSectionAddress <= (memory_base + 0x100000000ULL));
++				cemu_assert(MMU_IsInPPCMemorySpace(symbolSectionAddress));
+ 				uint32 symbolSectionMPTR = memory_getVirtualOffsetFromPointer(symbolSectionAddress);
+ 				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection.virtualAddress;
+ 				sym->symbolAddress = (symbolSectionMPTR + symbolRelativeAddress);
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp b/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp
+index e22c3eb..3996eba 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp
++++ b/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp
+@@ -86,6 +86,9 @@ namespace coreinit
+ 		uint32be fgSize;
+ 		OSGetForegroundBucket(&fgAddr, &fgSize);
+ 		uint8* freeAreaPtr = GetFGMemByArea(FG_BUCKET_AREA_FREE).GetPtr();
++#if defined(__EMSCRIPTEN__)
++		fprintf(stderr, "[DBG] fgAddr=%08x freeAreaPtr=%p memory_base=%p pages=%zu\n", (uint32)fgAddr.GetMPTR(), freeAreaPtr, memory_base, (size_t)__builtin_wasm_memory_size(0));
++#endif
+ 		memset(freeAreaPtr, 0, FG_BUCKET_AREA_FREE_SIZE);
+ 		uint8* saveAreaPtr = GetFGMemByArea(FG_BUCKET_AREA_SAVE).GetPtr();
+ 		fgSaveAreaAddr = saveAreaPtr;
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
+index bb31077..4836ec3 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
++++ b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
+@@ -2,6 +2,8 @@
+ #include "coreinit_Scheduler.h"
+ 
+ thread_local sint32 s_schedulerLockCount = 0;
++#include "util/Fiber/Fiber.h"
++FIBER_LOCAL_REGISTER(s_schedulerLockCount);
+ 
+ #if BOOST_OS_WINDOWS
+ #include <synchapi.h>
+@@ -112,7 +114,12 @@ namespace coreinit
+ #else
+ 		pthread_mutexattr_t ma;
+ 		pthread_mutexattr_init(&ma);
++		#if defined(__EMSCRIPTEN__)
++		// fibers are threads on the web: the lock may be released by another thread
++		pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_NORMAL);
++#else
+ 		pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
++#endif
+ 		pthread_mutex_init(&s_ptmSchedulerLock, &ma);
+ #endif
+ 		cafeExportRegister("coreinit", __OSLockScheduler, LogType::Placeholder);
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
+index 08b93b1..2042a83 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
++++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
+@@ -13,6 +13,9 @@
+ #include "util/helpers/Semaphore.h"
+ #include "util/helpers/ConcurrentQueue.h"
+ #include "util/Fiber/Fiber.h"
++#if defined(__EMSCRIPTEN__)
++extern std::atomic<uint64> g_webGuestCycles;
++#endif
+ 
+ #include "util/helpers/helpers.h"
+ 
+@@ -73,6 +76,8 @@ namespace coreinit
+ 
+ 	thread_local uint32 t_assignedCoreIndex;
+ 	thread_local Fiber* t_schedulerFiber;
++	FIBER_LOCAL_REGISTER(t_assignedCoreIndex);
++	FIBER_LOCAL_REGISTER(t_schedulerFiber);
+ 
+ 	struct OSHostThread
+ 	{
+@@ -1118,6 +1123,9 @@ namespace coreinit
+ 		else
+ 			executedCycles -= hCPU->skippedCycles;
+ 		thread->totalCycles += (uint64)executedCycles;
++#if defined(__EMSCRIPTEN__)
++		::g_webGuestCycles.fetch_add((uint64)executedCycles, std::memory_order_relaxed);
++#endif
+ 		// store context and set current thread to null
+ 		__OSThreadStoreContext(hCPU, thread);
+ 		OSSetCurrentThread(OSGetCoreId(), nullptr);
+@@ -1339,7 +1347,7 @@ namespace coreinit
+ 		}
+ 	}
+ 
+-#if BOOST_OS_LINUX
++#if BOOST_OS_LINUX && !defined(__EMSCRIPTEN__)
+ 	#include <unistd.h>
+ 	#include <sys/prctl.h>
+ 
+@@ -1360,7 +1368,7 @@ namespace coreinit
+ 
+ 		ConfigureHostFloatingPointEnvironment();
+ 
+-#if BOOST_OS_LINUX
++#if BOOST_OS_LINUX && !defined(__EMSCRIPTEN__)
+ 		if (g_gdbstub)
+ 		{
+ 			// need to allow the GDBStub to attach to our thread
+@@ -1426,7 +1434,7 @@ namespace coreinit
+ 			threadItr.join();
+ 		sSchedulerThreads.clear();
+ 		g_schedulerThreadHandles.clear();
+-#if BOOST_OS_LINUX
++#if BOOST_OS_LINUX && !defined(__EMSCRIPTEN__)
+ 		{
+ 			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
+ 			g_schedulerThreadIds.clear();
+@@ -1638,3 +1646,38 @@ namespace coreinit
+ 		__OSInitTerminatorThreads();
+ 	}
+ }
++
++#if defined(__EMSCRIPTEN__)
++// debugging aid for the web port: print all guest threads
++const char* PPCInterpreter_getHLEName(uint32 funcIndex);
++static const char* WebHLENameAt(uint32 pc)
++{
++	for (uint32 a : {pc, pc - 4, pc + 4})
++	{
++		if (a < 0x00E00000 || a >= 0x01000000)
++			continue;
++		uint32 op = memory_readU32(a);
++		if ((op >> 26) == 1)
++			return PPCInterpreter_getHLEName(op & 0xFFFF);
++	}
++	return "";
++}
++
++void WebDumpThreads()
++{
++	s_activeThreadListSRWLock.LockRead();
++	for (OSThread_t* t : s_activeThreads)
++	{
++		const char* name = t->threadName ? t->threadName.GetPtr() : "?";
++		fprintf(stderr, "  thread %08x %-24s state=%d suspend=%d pc=%08x (%s) lr=%08x\n",
++			memory_getVirtualOffsetFromPointer(t), name, (int)(uint8)t->state.value(), (int)t->suspendCounter,
++			t->context.srr0, WebHLENameAt(t->context.srr0), _swapEndianU32(t->context.lr));
++	}
++	s_activeThreadListSRWLock.UnlockRead();
++	for (int i = 0; i < 3; i++)
++	{
++		OSThread_t* t = coreinit::__currentCoreThread[i];
++		fprintf(stderr, "  core%d running: %08x\n", i, t ? memory_getVirtualOffsetFromPointer(t) : 0);
++	}
++}
++#endif
+diff --git a/src/Common/GLInclude/GLInclude.h b/src/Common/GLInclude/GLInclude.h
+index e6a4e8c..c6c92b3 100644
+--- a/src/Common/GLInclude/GLInclude.h
++++ b/src/Common/GLInclude/GLInclude.h
+@@ -6,7 +6,7 @@
+ #include "wglext.h"
+ #endif
+ 
+-#if ( BOOST_OS_LINUX || BOOST_OS_BSD ) > 0
++#if ( BOOST_OS_LINUX || BOOST_OS_BSD ) > 0 && !defined(__EMSCRIPTEN__)
+ 
+ // from Xlib
+ #define Bool int
+diff --git a/src/Common/GLInclude/glFunctions.h b/src/Common/GLInclude/glFunctions.h
+index cb2d3ef..65f332f 100644
+--- a/src/Common/GLInclude/glFunctions.h
++++ b/src/Common/GLInclude/glFunctions.h
+@@ -300,7 +300,7 @@ GLFUNC(PFNWGLSWAPINTERVALEXTPROC, wglSwapIntervalEXT)
+ 
+ // x
+ 
+-#if BOOST_OS_LINUX || BOOST_OS_BSD
++#if (BOOST_OS_LINUX || BOOST_OS_BSD) && !defined(__EMSCRIPTEN__)
+ EGLFUNC(PFNEGLSWAPINTERVALPROC, eglSwapInterval)
+ EGLFUNC(PFNEGLGETCURRENTDISPLAYPROC, eglGetCurrentDisplay)
+ #endif
+diff --git a/src/Common/MemPtr.h b/src/Common/MemPtr.h
+index ecd4020..4eaace8 100644
+--- a/src/Common/MemPtr.h
++++ b/src/Common/MemPtr.h
+@@ -40,7 +40,11 @@ class MEMPTR : MEMPTRBase
+ 			m_value = 0;
+ 		else
+ 		{
++			#if defined(__EMSCRIPTEN__)
++			cemu_assert_debug((uintptr_t)ptr >= 0x4FFF0000u);
++#else
+ 			cemu_assert_debug((uint8*)ptr >= memory_base && (uint8*)ptr <= memory_base + 0x100000000);
++#endif
+ 			m_value = (uint32)((uintptr_t)ptr - (uintptr_t)memory_base);
+ 		}
+ 	}
+@@ -67,7 +71,11 @@ class MEMPTR : MEMPTRBase
+ 			m_value = 0;
+ 		else
+ 		{
++			#if defined(__EMSCRIPTEN__)
++			cemu_assert_debug((uintptr_t)ptr >= 0x4FFF0000u);
++#else
+ 			cemu_assert_debug((uint8*)ptr >= memory_base && (uint8*)ptr <= memory_base + 0x100000000);
++#endif
+ 			m_value = (uint32)((uintptr_t)ptr - (uintptr_t)memory_base);
+ 		}
+ 		return *this;
+diff --git a/src/Common/platform.h b/src/Common/platform.h
+index 08462a9..da6a545 100644
+--- a/src/Common/platform.h
++++ b/src/Common/platform.h
+@@ -3,7 +3,14 @@
+ #include <boost/predef/os.h>
+ #include <cstdint>
+ 
+-#if BOOST_OS_WINDOWS
++#if defined(__EMSCRIPTEN__)
++// The web build follows the Linux code paths (musl libc, POSIX), minus X11.
++#undef BOOST_OS_LINUX
++#define BOOST_OS_LINUX 1
++#include <byteswap.h>
++#include <sys/select.h>
++#include "Common/unix/platform.h"
++#elif BOOST_OS_WINDOWS
+ #include "Common/windows/platform.h"
+ #elif BOOST_OS_LINUX || BOOST_OS_BSD
+ #if BOOST_OS_LINUX
+diff --git a/src/Common/precompiled.h b/src/Common/precompiled.h
+index b07d61b..0023af5 100644
+--- a/src/Common/precompiled.h
++++ b/src/Common/precompiled.h
+@@ -342,6 +342,36 @@ FORCE_INLINE int BSF(uint32 v) // returns index of first bit set, counting from
+ #endif
+ }
+ 
++// On WebAssembly we provide portable replacements for the few x86 intrinsics used
++#if defined(__EMSCRIPTEN__)
++#include <emscripten/emscripten.h>
++
++inline void _mm_pause()
++{
++}
++
++inline uint64 __rdtsc()
++{
++	// nanosecond resolution monotonic counter used as "TSC"
++	return (uint64)(emscripten_get_now() * 1000000.0);
++}
++
++inline void _mm_mfence()
++{
++	std::atomic_thread_fence(std::memory_order_seq_cst);
++}
++
++inline unsigned char _addcarry_u64(unsigned char carry, unsigned long long a, unsigned long long b, unsigned long long *result)
++{
++	unsigned long long r = a + b;
++	unsigned char c = r < a;
++	unsigned long long r2 = r + carry;
++	c |= r2 < r;
++	*result = r2;
++	return c;
++}
++#endif
++
+ // On aarch64 we handle some of the x86 intrinsics by implementing them as wrappers
+ #if defined(__aarch64__)
+ 
+@@ -384,6 +414,18 @@ inline void cemu_assert(bool _condition)
+     }
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++// report the failing location: wasm stack traces do not show inlined frames
++inline void cemu_assert_web(bool _condition, const char* file, int line)
++{
++	if ((_condition) == false)
++	{
++		fprintf(stderr, "[Cemu] assertion failed at %s:%d\n", file, line);
++		DEBUG_BREAK;
++	}
++}
++#endif
++
+ #ifndef CEMU_DEBUG_ASSERT
+ //#define cemu_assert_debug(__cond) -> Forcing __cond not to be evaluated currently has unexpected side-effects
+ 
+@@ -426,6 +468,11 @@ inline void cemu_assert_error()
+ }
+ #endif
+ 
++#if defined(__EMSCRIPTEN__)
++#define cemu_assert(__cond) cemu_assert_web((__cond), __FILE__, __LINE__)
++#define cemu_assert_error() cemu_assert_web(false, __FILE__, __LINE__)
++#endif
++
+ #define assert_dbg() DEBUG_BREAK // old style unconditional generic assert
+ 
+ // MEMPTR
+@@ -483,6 +530,13 @@ bool match_any_of(T1&& value, Types&&... others)
+ #endif
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++// Emscripten's clock_gettime rejects CLOCK_MONOTONIC_RAW (EINVAL) and leaves the timespec untouched
++#include <time.h>
++#undef CLOCK_MONOTONIC_RAW
++#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
++#endif
++
+ [[nodiscard]] static std::chrono::steady_clock::time_point tick_cached() noexcept
+ {
+ #if BOOST_OS_WINDOWS
+diff --git a/src/config/ActiveSettings.cpp b/src/config/ActiveSettings.cpp
+index 2e8e155..01126fb 100644
+--- a/src/config/ActiveSettings.cpp
++++ b/src/config/ActiveSettings.cpp
+@@ -127,6 +127,10 @@ GraphicAPI ActiveSettings::GetGraphicsAPI()
+ 	if (api == kOpenGL)
+ 		return api;
+ 	fallbackAPI = fallbackAPI.value_or(kOpenGL);
++#endif
++#if defined(__EMSCRIPTEN__)
++	// the web renderer (WebGPU / null) consumes Vulkan-flavoured GLSL
++	fallbackAPI = fallbackAPI.value_or(kVulkan);
+ #endif
+ 	cemu_assert(fallbackAPI.has_value());
+ 	return *fallbackAPI;
+diff --git a/src/config/CemuConfig.h b/src/config/CemuConfig.h
+index 48c396f..4064749 100644
+--- a/src/config/CemuConfig.h
++++ b/src/config/CemuConfig.h
+@@ -79,6 +79,8 @@ constexpr GraphicAPI kDefaultGraphicsAPI = kVulkan;
+ constexpr GraphicAPI kDefaultGraphicsAPI = kMetal;
+ #elif defined(ENABLE_OPENGL)
+ constexpr GraphicAPI kDefaultGraphicsAPI = kOpenGL;
++#else
++constexpr GraphicAPI kDefaultGraphicsAPI = kVulkan; // web: Vulkan-style shader generation, WebGPU backend
+ #endif
+ 
+ enum AudioChannels
+diff --git a/src/util/Fiber/Fiber.h b/src/util/Fiber/Fiber.h
+index c72c62f..e1d1bcf 100644
+--- a/src/util/Fiber/Fiber.h
++++ b/src/util/Fiber/Fiber.h
+@@ -13,10 +13,24 @@ public:
+ 	static Fiber* PrepareCurrentThread(void* privateData = nullptr);
+ 	static void Switch(Fiber& targetFiber);
+ 	static void* GetFiberPrivateData();
++	void* GetImplData() const { return m_implData; }
+ private:
+ 	Fiber(void* privateData); // fiber from current thread
+ 
+ 	void* m_implData{nullptr};
+ 	void* m_privateData;
+ 	void* m_stackPtr{ nullptr };
+-};
+\ No newline at end of file
++};
++
++// Variables declared thread_local that must follow the logical host thread across fiber switches.
++// On platforms with real fibers this is a no-op. On the web each fiber is a pthread and
++// registered variables are copied on every Fiber::Switch.
++#if defined(__EMSCRIPTEN__)
++struct FiberLocalRegistrar
++{
++	FiberLocalRegistrar(void* (*getAddr)(), size_t size);
++};
++#define FIBER_LOCAL_REGISTER(var) static FiberLocalRegistrar _fiberLocalReg_##var([]() -> void* { return (void*)&var; }, sizeof(var))
++#else
++#define FIBER_LOCAL_REGISTER(var)
++#endif
+diff --git a/src/util/containers/flat_hash_map.hpp b/src/util/containers/flat_hash_map.hpp
+index 1eccc30..c7cf22b 100644
+--- a/src/util/containers/flat_hash_map.hpp
++++ b/src/util/containers/flat_hash_map.hpp
+@@ -203,8 +203,9 @@ namespace ska
+ 			union { T value; };
+ 		};
+ 
+-		inline int8_t log2(size_t value)
++		inline int8_t log2(size_t value_in)
+ 		{
++			uint64_t value = value_in; // computed in 64bit: size_t may be 32bit (wasm32)
+ 			static constexpr int8_t table[64] =
+ 			{
+ 				63,  0, 58,  1, 59, 47, 53,  2,
+@@ -222,7 +223,7 @@ namespace ska
+ 			value |= value >> 8;
+ 			value |= value >> 16;
+ 			value |= value >> 32;
+-			return table[((value - (value >> 1)) * 0x07EDD5E59A4E28C2) >> 58];
++			return table[((value - (value >> 1)) * 0x07EDD5E59A4E28C2ull) >> 58];
+ 		}
+ 
+ 		template<typename T, bool>
+@@ -248,8 +249,9 @@ namespace ska
+ 			}
+ 		};
+ 
+-		inline size_t next_power_of_two(size_t i)
++		inline size_t next_power_of_two(size_t i_in)
+ 		{
++			uint64_t i = i_in; // computed in 64bit: size_t may be 32bit (wasm32)
+ 			--i;
+ 			i |= i >> 1;
+ 			i |= i >> 2;
+@@ -258,7 +260,7 @@ namespace ska
+ 			i |= i >> 16;
+ 			i |= i >> 32;
+ 			++i;
+-			return i;
++			return (size_t)i;
+ 		}
+ 
+ 		template<typename...> using void_t = void;
+@@ -1123,7 +1125,7 @@ namespace ska
+ 			// you now have large gaps which you would hit if somebody called reserve() with an unlucky number.
+ 			// 4. to fill the gaps for every prime p go to wolfram alpha and get ClosestPrime(p * 2^(1/3)) and ClosestPrime(p * 2^(2/3)) and put those in the gaps
+ 			// 5. get PrevPrime(2^64) and put it at the end
+-			static constexpr const size_t prime_list[] =
++			static constexpr const unsigned long long prime_list[] = // ull: size_t may be 32bit (wasm32)
+ 			{
+ 				2llu, 3llu, 5llu, 7llu, 11llu, 13llu, 17llu, 23llu, 29llu, 37llu, 47llu,
+ 				59llu, 73llu, 97llu, 127llu, 151llu, 197llu, 251llu, 313llu, 397llu,
+@@ -1210,8 +1212,8 @@ namespace ska
+ 				&mod5746614499066534157, &mod7240280573005008577, &mod9122181901073924329,
+ 				&mod11493228998133068689, &mod14480561146010017169, &mod18446744073709551557
+ 			};
+-			const size_t* found = std::lower_bound(std::begin(prime_list), std::end(prime_list) - 1, size);
+-			size = *found;
++			const unsigned long long* found = std::lower_bound(std::begin(prime_list), std::end(prime_list) - 1, (unsigned long long)size);
++			size = (size_t)*found;
+ 			return mod_functions[1 + found - prime_list];
+ 		}
+ 		void commit(mod_function new_mod_function)
+diff --git a/src/util/highresolutiontimer/HighResolutionTimer.cpp b/src/util/highresolutiontimer/HighResolutionTimer.cpp
+index 6bb96a8..2bbbff6 100644
+--- a/src/util/highresolutiontimer/HighResolutionTimer.cpp
++++ b/src/util/highresolutiontimer/HighResolutionTimer.cpp
+@@ -31,8 +31,8 @@ uint64 HighResolutionTimer::m_freq = []() -> uint64 {
+ 	LARGE_INTEGER freq;
+ 	QueryPerformanceFrequency(&freq);
+ 	return (uint64)(freq.QuadPart);
+-#elif BOOST_OS_MACOS
+-	return 1000000000;
++#elif BOOST_OS_MACOS || defined(__EMSCRIPTEN__)
++	return 1000000000; // now() returns nanoseconds; browser clock resolution is coarse
+ #elif BOOST_OS_BSD
+ 	timespec pc;
+ 	clock_getres(CLOCK_MONOTONIC, &pc);

@@ -1,0 +1,2698 @@
+// WebGPU renderer backend for Cemu (browser build).
+//
+// Runs entirely on the Latte (GPU) thread, which is a pthread that owns the OffscreenCanvas.
+// Asynchronous WebGPU operations (adapter/device requests) and yielding to the browser event loop
+// after each presented frame are done through JSPI (EM_ASYNC_JS).
+//
+// Shaders: Cemu's Latte decompiler emits Vulkan-flavoured GLSL which is translated to WGSL by
+// naga (web/naga-shim, loaded as a separate wasm module in this worker). Bind group layouts are
+// derived by parsing the global declarations of the generated WGSL.
+//
+// Data uploads (buffer cache, textures) are staged through a ring buffer and copied inside the
+// command stream so they are ordered correctly relative to recorded draws.
+#include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Renderer/RendererCore.h"
+#include "Cafe/HW/Latte/Renderer/RendererShader.h"
+#include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/HW/Latte/Core/LatteConst.h"
+#include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/HW/Latte/Core/LatteTextureView.h"
+#include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
+#include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
+#include "Cafe/HW/Latte/Core/LatteQueryObject.h"
+#include "Cafe/HW/Latte/Core/LatteTextureReadbackInfo.h"
+#include "Cafe/HW/Latte/Core/LatteShader.h"
+#include "Cafe/HW/Latte/Core/FetchShader.h"
+#include "Cafe/HW/Latte/Core/LatteIndices.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
+#include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include "Cafe/HW/Latte/ISA/LatteReg.h"
+#include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
+
+#include <webgpu/webgpu.h>
+#include <emscripten.h>
+#include <unordered_map>
+#include <map>
+
+// ------------------------------------------------------------------------------------ JS glue
+
+EM_ASYNC_JS(void, wgr_yield, (), {
+	// yield to the event loop so the OffscreenCanvas frame gets committed
+	await new Promise(r => {
+		const ch = new MessageChannel();
+		ch.port1.onmessage = () => r();
+		ch.port2.postMessage(0);
+	});
+});
+
+// GLSL -> WGSL with naga (loaded lazily per worker). Returns malloc'ed string, *isError set on failure
+EM_JS(char*, wgr_naga_translate, (const char* src, int len, int stage, int* isError), {
+	if (!self.cemuNaga) {
+		var url = new URL('naga_shim.wasm', self.location.href).toString();
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', url, false);
+		xhr.responseType = 'arraybuffer';
+		xhr.send(null);
+		var mod = new WebAssembly.Module(xhr.response);
+		self.cemuNaga = new WebAssembly.Instance(mod, {}).exports;
+	}
+	var e = self.cemuNaga;
+	var p = e.shim_alloc(len);
+	new Uint8Array(e.memory.buffer, p, len).set(HEAPU8.subarray(src, src + len));
+	var rc = e.shim_translate(p, len, stage);
+	e.shim_free(p, len);
+	var out = new Uint8Array(e.memory.buffer, e.shim_result_ptr(), e.shim_result_len());
+	var outPtr = _malloc(out.length + 1);
+	HEAPU8.set(out, outPtr);
+	HEAPU8[outPtr + out.length] = 0;
+	HEAP32[isError >> 2] = rc;
+	return outPtr;
+});
+
+namespace
+{
+	WGPUStringView SV(const char* s) { return WGPUStringView{s, WGPU_STRLEN}; }
+	WGPUStringView SV(const std::string& s) { return WGPUStringView{s.data(), s.size()}; }
+
+	constexpr uint32 SAMPLER_BINDING_OFFSET = 100;
+	constexpr uint32 UNIFORM_RING_SIZE = 32 * 1024 * 1024;
+	constexpr uint32 STAGING_RING_SIZE = 64 * 1024 * 1024;
+	constexpr uint32 INDEX_RING_SIZE = 16 * 1024 * 1024;
+	constexpr uint32 UBO_BINDING_SIZE = 65536;
+
+	uint32 AlignUp(uint32 v, uint32 a) { return (v + a - 1) & ~(a - 1); }
+
+	sint32 s_errorLogBudget = 200;
+	void LogErr(const std::string& s)
+	{
+		if (s_errorLogBudget <= 0)
+			return;
+		s_errorLogBudget--;
+		fprintf(stderr, "[WebGPU] %s\n", s.c_str());
+		cemuLog_log(LogType::Force, "[WebGPU] {}", s);
+	}
+
+	// ---------------------------------------------------------------- format mapping
+	struct FormatInfo
+	{
+		WGPUTextureFormat format = WGPUTextureFormat_Undefined;
+		TextureDecoder* decoder = nullptr;
+		uint32 blockSize = 1; // 4 for BC formats
+		uint32 bytesPerBlock = 4;
+		bool isDepth = false;
+		bool hasStencil = false;
+		bool renderable = true;
+		enum class Kind { Float, Sint, Uint, Depth } kind = Kind::Float;
+	};
+
+	FormatInfo GetFormatInfo(Latte::E_GX2SURFFMT format, bool isDepth)
+	{
+		using F = Latte::E_GX2SURFFMT;
+		FormatInfo fi;
+		auto set = [&](WGPUTextureFormat f, TextureDecoder* d, uint32 bpb, FormatInfo::Kind k = FormatInfo::Kind::Float) {
+			fi.format = f;
+			fi.decoder = d;
+			fi.bytesPerBlock = bpb;
+			fi.kind = k;
+		};
+		auto setBC = [&](WGPUTextureFormat f, TextureDecoder* d, uint32 bpb) {
+			set(f, d, bpb);
+			fi.blockSize = 4;
+			fi.renderable = false;
+		};
+		if (isDepth)
+		{
+			fi.isDepth = true;
+			fi.kind = FormatInfo::Kind::Depth;
+			switch (format)
+			{
+			case F::D24_S8_UNORM:
+			case F::D24_S8_FLOAT:
+				fi.format = WGPUTextureFormat_Depth24PlusStencil8;
+				fi.decoder = TextureDecoder_NullData64::getInstance();
+				fi.bytesPerBlock = 8;
+				fi.hasStencil = true;
+				break;
+			case F::D32_S8_FLOAT:
+				fi.format = WGPUTextureFormat_Depth32FloatStencil8;
+				fi.decoder = TextureDecoder_NullData64::getInstance();
+				fi.bytesPerBlock = 8;
+				fi.hasStencil = true;
+				break;
+			case F::D32_FLOAT:
+				fi.format = WGPUTextureFormat_Depth32Float;
+				fi.decoder = TextureDecoder_R32_FLOAT::getInstance();
+				fi.bytesPerBlock = 4;
+				break;
+			case F::D16_UNORM:
+			default:
+				fi.format = WGPUTextureFormat_Depth16Unorm;
+				fi.decoder = TextureDecoder_R16_UNORM::getInstance();
+				fi.bytesPerBlock = 2;
+				break;
+			}
+			return fi;
+		}
+		if (format == (F::R16_G16_B16_A16_FLOAT | F::FMT_BIT_SRGB))
+			format = F::R16_G16_B16_A16_FLOAT;
+		switch (format)
+		{
+		case F::R32_G32_B32_A32_FLOAT: set(WGPUTextureFormat_RGBA32Float, TextureDecoder_R32_G32_B32_A32_FLOAT::getInstance(), 16); break;
+		case F::R32_G32_B32_A32_UINT: set(WGPUTextureFormat_RGBA32Uint, TextureDecoder_R32_G32_B32_A32_UINT::getInstance(), 16, FormatInfo::Kind::Uint); break;
+		case F::R16_G16_B16_A16_FLOAT: set(WGPUTextureFormat_RGBA16Float, TextureDecoder_R16_G16_B16_A16_FLOAT::getInstance(), 8); break;
+		case F::R16_G16_B16_A16_UINT: set(WGPUTextureFormat_RGBA16Uint, TextureDecoder_R16_G16_B16_A16_UINT::getInstance(), 8, FormatInfo::Kind::Uint); break;
+		case F::R16_G16_B16_A16_UNORM: set(WGPUTextureFormat_RGBA16Unorm, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); break;
+		case F::R16_G16_B16_A16_SNORM: set(WGPUTextureFormat_RGBA16Snorm, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); break;
+		case F::R8_G8_B8_A8_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); break;
+		case F::R8_G8_B8_A8_SNORM: set(WGPUTextureFormat_RGBA8Snorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); fi.renderable = false; break;
+		case F::R8_G8_B8_A8_SRGB: set(WGPUTextureFormat_RGBA8UnormSrgb, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); break;
+		case F::R8_G8_B8_A8_UINT: set(WGPUTextureFormat_RGBA8Uint, TextureDecoder_R8_G8_B8_A8::getInstance(), 4, FormatInfo::Kind::Uint); break;
+		case F::R8_G8_B8_A8_SINT: set(WGPUTextureFormat_RGBA8Sint, TextureDecoder_R8_G8_B8_A8::getInstance(), 4, FormatInfo::Kind::Sint); break;
+		case F::R32_G32_FLOAT: set(WGPUTextureFormat_RG32Float, TextureDecoder_R32_G32_FLOAT::getInstance(), 8); break;
+		case F::R32_G32_UINT: set(WGPUTextureFormat_RG32Uint, TextureDecoder_R32_G32_UINT::getInstance(), 8, FormatInfo::Kind::Uint); break;
+		case F::R16_G16_UNORM: set(WGPUTextureFormat_RG16Unorm, TextureDecoder_R16_G16::getInstance(), 4); break;
+		case F::R16_G16_FLOAT: set(WGPUTextureFormat_RG16Float, TextureDecoder_R16_G16_FLOAT::getInstance(), 4); break;
+		case F::R8_G8_UNORM: set(WGPUTextureFormat_RG8Unorm, TextureDecoder_R8_G8::getInstance(), 2); break;
+		case F::R8_G8_SNORM: set(WGPUTextureFormat_RG8Snorm, TextureDecoder_R8_G8::getInstance(), 2); fi.renderable = false; break;
+		case F::R4_G4_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R4G4_UNORM_To_RGBA8::getInstance(), 4); break;
+		case F::R32_FLOAT: set(WGPUTextureFormat_R32Float, TextureDecoder_R32_FLOAT::getInstance(), 4); break;
+		case F::R32_UINT: set(WGPUTextureFormat_R32Uint, TextureDecoder_R32_UINT::getInstance(), 4, FormatInfo::Kind::Uint); break;
+		case F::R16_FLOAT: set(WGPUTextureFormat_R16Float, TextureDecoder_R16_FLOAT::getInstance(), 2); break;
+		case F::R16_UNORM: set(WGPUTextureFormat_R16Unorm, TextureDecoder_R16_UNORM::getInstance(), 2); break;
+		case F::R16_SNORM: set(WGPUTextureFormat_R16Snorm, TextureDecoder_R16_SNORM::getInstance(), 2); break;
+		case F::R16_UINT: set(WGPUTextureFormat_R16Uint, TextureDecoder_R16_UINT::getInstance(), 2, FormatInfo::Kind::Uint); break;
+		case F::R8_UNORM: set(WGPUTextureFormat_R8Unorm, TextureDecoder_R8::getInstance(), 1); break;
+		case F::R8_SNORM: set(WGPUTextureFormat_R8Snorm, TextureDecoder_R8::getInstance(), 1); fi.renderable = false; break;
+		case F::R8_UINT: set(WGPUTextureFormat_R8Uint, TextureDecoder_R8_UINT::getInstance(), 1, FormatInfo::Kind::Uint); break;
+		case F::R5_G6_B5_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R5G6B5_UNORM_To_RGBA8::getInstance(), 4); break;
+		case F::R5_G5_B5_A1_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R5_G5_B5_A1_UNORM_swappedRB_To_RGBA8::getInstance(), 4); break;
+		case F::A1_B5_G5_R5_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_A1_B5_G5_R5_UNORM_vulkan_To_RGBA8::getInstance(), 4); break;
+		case F::R11_G11_B10_FLOAT: set(WGPUTextureFormat_RG11B10Ufloat, TextureDecoder_R11_G11_B10_FLOAT::getInstance(), 4); break;
+		case F::R4_G4_B4_A4_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R4G4B4A4_UNORM_To_RGBA8::getInstance(), 4); break;
+		case F::R10_G10_B10_A2_UNORM: set(WGPUTextureFormat_RGB10A2Unorm, TextureDecoder_R10_G10_B10_A2_UNORM::getInstance(), 4); break;
+		case F::R10_G10_B10_A2_SNORM: set(WGPUTextureFormat_RGBA16Snorm, TextureDecoder_R10_G10_B10_A2_SNORM_To_RGBA16::getInstance(), 8); break;
+		case F::R10_G10_B10_A2_SRGB: set(WGPUTextureFormat_RGB10A2Unorm, TextureDecoder_R10_G10_B10_A2_UNORM::getInstance(), 4); break;
+		case F::BC1_SRGB: setBC(WGPUTextureFormat_BC1RGBAUnormSrgb, TextureDecoder_BC1::getInstance(), 8); break;
+		case F::BC1_UNORM: setBC(WGPUTextureFormat_BC1RGBAUnorm, TextureDecoder_BC1::getInstance(), 8); break;
+		case F::BC2_UNORM: setBC(WGPUTextureFormat_BC2RGBAUnorm, TextureDecoder_BC2::getInstance(), 16); break;
+		case F::BC2_SRGB: setBC(WGPUTextureFormat_BC2RGBAUnormSrgb, TextureDecoder_BC2::getInstance(), 16); break;
+		case F::BC3_UNORM: setBC(WGPUTextureFormat_BC3RGBAUnorm, TextureDecoder_BC3::getInstance(), 16); break;
+		case F::BC3_SRGB: setBC(WGPUTextureFormat_BC3RGBAUnormSrgb, TextureDecoder_BC3::getInstance(), 16); break;
+		case F::BC4_UNORM: setBC(WGPUTextureFormat_BC4RUnorm, TextureDecoder_BC4::getInstance(), 8); break;
+		case F::BC4_SNORM: setBC(WGPUTextureFormat_BC4RSnorm, TextureDecoder_BC4::getInstance(), 8); break;
+		case F::BC5_UNORM: setBC(WGPUTextureFormat_BC5RGUnorm, TextureDecoder_BC5::getInstance(), 16); break;
+		case F::BC5_SNORM: setBC(WGPUTextureFormat_BC5RGSnorm, TextureDecoder_BC5::getInstance(), 16); break;
+		case F::R24_X8_UNORM: set(WGPUTextureFormat_R32Float, TextureDecoder_R24_X8::getInstance(), 4); break;
+		case F::X24_G8_UINT: set(WGPUTextureFormat_RGBA8Uint, TextureDecoder_X24_G8_UINT::getInstance(), 4, FormatInfo::Kind::Uint); break;
+		case F::R32_X8_FLOAT: set(WGPUTextureFormat_R32Float, TextureDecoder_NullData64::getInstance(), 4); break;
+		default:
+			LogErr(fmt::format("unsupported color format {:04x}", (uint32)format));
+			set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_NullData32::getInstance(), 4);
+			break;
+		}
+		if (fi.kind != FormatInfo::Kind::Float)
+			fi.renderable = true;
+		return fi;
+	}
+
+	WGPUTextureFormat StripSrgb(WGPUTextureFormat f)
+	{
+		switch (f)
+		{
+		case WGPUTextureFormat_RGBA8UnormSrgb: return WGPUTextureFormat_RGBA8Unorm;
+		case WGPUTextureFormat_BC1RGBAUnormSrgb: return WGPUTextureFormat_BC1RGBAUnorm;
+		case WGPUTextureFormat_BC2RGBAUnormSrgb: return WGPUTextureFormat_BC2RGBAUnorm;
+		case WGPUTextureFormat_BC3RGBAUnormSrgb: return WGPUTextureFormat_BC3RGBAUnorm;
+		default: return f;
+		}
+	}
+
+	// ---------------------------------------------------------------- WGSL resource parsing
+	enum class BindKind : uint8 { Uniform, Texture, Sampler, SamplerComparison, Storage };
+	struct WgslBinding
+	{
+		uint32 group;
+		uint32 binding;
+		BindKind kind;
+		WGPUTextureViewDimension viewDim = WGPUTextureViewDimension_2D;
+		WGPUTextureSampleType sampleType = WGPUTextureSampleType_Float;
+	};
+
+	std::vector<WgslBinding> ParseWgslBindings(const std::string& wgsl)
+	{
+		std::vector<WgslBinding> out;
+		size_t pos = 0;
+		while ((pos = wgsl.find("@group(", pos)) != std::string::npos)
+		{
+			WgslBinding b{};
+			b.group = (uint32)atoi(wgsl.c_str() + pos + 7);
+			size_t bp = wgsl.find("@binding(", pos);
+			if (bp == std::string::npos)
+				break;
+			b.binding = (uint32)atoi(wgsl.c_str() + bp + 9);
+			size_t vp = wgsl.find("var", bp);
+			size_t semi = wgsl.find(';', vp);
+			if (vp == std::string::npos || semi == std::string::npos)
+				break;
+			std::string decl = wgsl.substr(vp, semi - vp);
+			pos = semi;
+			if (decl.rfind("var<uniform>", 0) == 0)
+				b.kind = BindKind::Uniform;
+			else if (decl.rfind("var<storage", 0) == 0)
+				b.kind = BindKind::Storage;
+			else
+			{
+				size_t colon = decl.find(':');
+				std::string type = colon == std::string::npos ? "" : decl.substr(colon + 1);
+				type.erase(0, type.find_first_not_of(' '));
+				if (type == "sampler")
+					b.kind = BindKind::Sampler;
+				else if (type == "sampler_comparison")
+					b.kind = BindKind::SamplerComparison;
+				else
+				{
+					b.kind = BindKind::Texture;
+					bool depth = type.find("texture_depth") == 0;
+					if (depth)
+						b.sampleType = WGPUTextureSampleType_Depth;
+					else if (type.find("<i32>") != std::string::npos)
+						b.sampleType = WGPUTextureSampleType_Sint;
+					else if (type.find("<u32>") != std::string::npos)
+						b.sampleType = WGPUTextureSampleType_Uint;
+					else
+						b.sampleType = WGPUTextureSampleType_Float;
+					if (type.find("cube_array") != std::string::npos)
+						b.viewDim = WGPUTextureViewDimension_CubeArray;
+					else if (type.find("cube") != std::string::npos)
+						b.viewDim = WGPUTextureViewDimension_Cube;
+					else if (type.find("2d_array") != std::string::npos)
+						b.viewDim = WGPUTextureViewDimension_2DArray;
+					else if (type.find("3d") != std::string::npos)
+						b.viewDim = WGPUTextureViewDimension_3D;
+					else if (type.find("1d") != std::string::npos)
+						b.viewDim = WGPUTextureViewDimension_1D;
+					else
+						b.viewDim = WGPUTextureViewDimension_2D;
+				}
+			}
+			out.push_back(b);
+		}
+		return out;
+	}
+	// "@location(N) name: vec4<f32>" members of naga's FragmentOutput struct
+	void ParseFragmentOutputs(const std::string& wgsl, char* kinds)
+	{
+		size_t st = wgsl.find("struct FragmentOutput");
+		if (st == std::string::npos)
+			return;
+		size_t end = wgsl.find('}', st);
+		size_t pos = st;
+		while ((pos = wgsl.find("@location(", pos)) != std::string::npos && pos < end)
+		{
+			int loc = atoi(wgsl.c_str() + pos + 10);
+			size_t lt = wgsl.find('<', pos);
+			if (loc >= 0 && loc < 8 && lt != std::string::npos && lt < end)
+				kinds[loc] = wgsl[lt + 1]; // f, u or i
+			pos++;
+		}
+	}
+	// VS: locations of VertexOutput members, PS: locations of main() parameters
+	uint32 ParseIOMask(const std::string& wgsl, bool isVertex)
+	{
+		size_t st, end;
+		if (isVertex)
+		{
+			st = wgsl.find("struct VertexOutput");
+			end = st == std::string::npos ? st : wgsl.find('}', st);
+		}
+		else
+		{
+			st = wgsl.find("\nfn main(");
+			end = st == std::string::npos ? st : wgsl.find("{", st);
+		}
+		if (st == std::string::npos || end == std::string::npos)
+			return 0;
+		uint32 mask = 0;
+		for (size_t p = st; (p = wgsl.find("@location(", p)) != std::string::npos && p < end; p++)
+		{
+			int loc = atoi(wgsl.c_str() + p + 10);
+			if (loc >= 0 && loc < 32)
+				mask |= 1u << loc;
+		}
+		return mask;
+	}
+
+	// remove fragment inputs (by location) from main()'s parameter list and their copies into globals
+	std::string RemoveFragmentInputs(const std::string& wgsl, uint32 removeMask)
+	{
+		size_t st = wgsl.find("\nfn main(");
+		if (st == std::string::npos)
+			return wgsl;
+		size_t open = st + 8; // position of '('
+		size_t close = wgsl.find(") ->", open);
+		if (close == std::string::npos)
+			close = wgsl.find(") {", open);
+		if (close == std::string::npos)
+			return wgsl;
+		std::string params = wgsl.substr(open + 1, close - open - 1);
+		std::vector<std::string> keep, removedNames;
+		size_t p = 0;
+		while (p <= params.size())
+		{
+			size_t c = params.find(", @", p);
+			std::string item = params.substr(p, c == std::string::npos ? std::string::npos : c - p);
+			bool drop = false;
+			size_t lp = item.find("@location(");
+			if (lp != std::string::npos)
+			{
+				int loc = atoi(item.c_str() + lp + 10);
+				if (loc >= 0 && loc < 32 && (removeMask & (1u << loc)))
+				{
+					drop = true;
+					size_t colon = item.find(':');
+					size_t nameStart = item.rfind(' ', colon);
+					if (colon != std::string::npos && nameStart != std::string::npos)
+						removedNames.push_back(item.substr(nameStart + 1, colon - nameStart - 1));
+				}
+			}
+			if (!drop && !item.empty())
+				keep.push_back(item);
+			if (c == std::string::npos)
+				break;
+			p = c + 2;
+		}
+		std::string newParams;
+		for (size_t i = 0; i < keep.size(); i++)
+			newParams += (i ? ", " : "") + keep[i];
+		std::string out = wgsl.substr(0, open + 1) + newParams + wgsl.substr(close);
+		for (auto& n : removedNames)
+		{
+			std::string assign = " = " + n + ";";
+			size_t a = out.find(assign, st);
+			if (a == std::string::npos)
+				continue;
+			size_t ls = out.rfind('\n', a);
+			size_t le = out.find('\n', a);
+			if (ls != std::string::npos && le != std::string::npos)
+				out.erase(ls, le - ls);
+		}
+		return out;
+	}
+} // namespace
+
+class WebGPURenderer;
+static WebGPURenderer* s_wgr = nullptr;
+
+struct WgrScopedTimer
+{
+	double& acc;
+	double start;
+	WgrScopedTimer(double& a) : acc(a), start(emscripten_get_now()) {}
+	~WgrScopedTimer() { acc += emscripten_get_now() - start; }
+};
+
+// ------------------------------------------------------------------------------------ texture
+
+class WebGPUTexture : public LatteTexture
+{
+  public:
+	FormatInfo fi;
+	WGPUTexture tex = nullptr;
+	uint32 hostDepthOrLayers = 1;
+	WGPUTextureDimension hostDim = WGPUTextureDimension_2D;
+
+	WebGPUTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth)
+		: LatteTexture(dim, physAddress, physMipAddress, format, width, height, depth, pitch, mipLevels, swizzle, tileMode, isDepth)
+	{
+		fi = GetFormatInfo(format, isDepth);
+	}
+	~WebGPUTexture() override;
+	void AllocateOnHost() override;
+	LatteTextureView* CreateView(Latte::E_DIM dim, Latte::E_GX2SURFFMT format, sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount) override;
+};
+
+class WebGPUTextureView : public LatteTextureView
+{
+  public:
+	WebGPUTextureView(LatteTexture* texture, Latte::E_DIM dim, Latte::E_GX2SURFFMT format, sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
+		: LatteTextureView(texture, firstMip, mipCount, firstSlice, sliceCount, dim, format) {}
+	~WebGPUTextureView() override
+	{
+		for (auto& it : m_views)
+			wgpuTextureViewRelease(it.second);
+		if (m_rtView)
+			wgpuTextureViewRelease(m_rtView);
+	}
+	WGPUTextureView GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord);
+	WGPUTextureView GetRenderTargetView();
+
+  private:
+	std::unordered_map<uint64, WGPUTextureView> m_views;
+	WGPUTextureView m_rtView = nullptr;
+};
+
+class WebGPUFBO : public LatteCachedFBO
+{
+  public:
+	WebGPUFBO(uint64 key) : LatteCachedFBO(key) {}
+};
+
+class WebGPUShader : public RendererShader
+{
+  public:
+	WebGPUShader(ShaderType type, uint64 baseHash, uint64 auxHash, bool isGameShader, bool isGfxPack)
+		: RendererShader(type, baseHash, auxHash, isGameShader, isGfxPack) {}
+	~WebGPUShader() override
+	{
+		if (module)
+			wgpuShaderModuleRelease(module);
+	}
+	void PreponeCompilation(bool) override {}
+	bool IsCompiled() override { return true; }
+	bool WaitForCompiled() override { return true; }
+	WGPUShaderModule module = nullptr;
+	std::vector<WgslBinding> bindings;
+	char outputKind[8] = {0,0,0,0,0,0,0,0}; // fragment outputs: 0 none, 'f' float, 'u' uint, 'i' sint
+	std::string wgsl;
+	uint32 ioMask = 0; // VS: output locations, PS: input locations
+	std::unordered_map<uint32, WGPUShaderModule> variants; // PS variants without some inputs (key: removed mask)
+	uint32 uid = 0;
+};
+
+class WebGPUQuery : public LatteQueryObject
+{
+  public:
+	bool getResult(uint64& numSamplesPassed) override
+	{
+		numSamplesPassed = 1;
+		return true;
+	}
+	void begin() override {}
+	void end() override {}
+};
+
+class WebGPUReadback : public LatteTextureReadbackInfo
+{
+  public:
+	WebGPUReadback(LatteTextureView* view) : LatteTextureReadbackInfo(view) { m_data.resize(std::max<uint32>(m_image_size, 4), 0); }
+	void StartTransfer() override {}
+	bool IsFinished() override { return true; }
+	uint8* GetData() override { return m_data.data(); }
+
+  private:
+	std::vector<uint8> m_data;
+};
+
+// ------------------------------------------------------------------------------------ renderer
+
+class WebGPURenderer : public Renderer
+{
+  public:
+	WebGPURenderer() : Renderer(RendererAPI::Vulkan) { m_selectedDeviceName = "WebGPU"; s_wgr = this; }
+
+	WGPUInstance m_instance = nullptr;
+	WGPUAdapter m_adapter = nullptr;
+	WGPUDevice m_device = nullptr;
+	WGPUQueue m_queue = nullptr;
+	WGPUSurface m_surface = nullptr;
+	WGPUTextureFormat m_surfaceFormat = WGPUTextureFormat_BGRA8Unorm;
+	bool m_hasSwizzle = false;
+	bool m_hasBC = false;
+	bool m_hasF32Filter = false;
+
+	// command recording
+	WGPUCommandEncoder m_encoder = nullptr;
+	WGPURenderPassEncoder m_pass = nullptr;
+	WebGPUFBO* m_boundFBO = nullptr;
+	WebGPUFBO* m_passFBO = nullptr;
+
+	// buffers
+	WGPUBuffer m_bufferCache = nullptr;
+	uint32 m_bufferCacheSize = 0;
+	WGPUBuffer m_uniformRing = nullptr;
+	uint32 m_uniformRingPos = 0;
+	WGPUBuffer m_stagingRing = nullptr;
+	uint32 m_stagingRingPos = 0;
+	WGPUBuffer m_indexRing = nullptr;
+	uint32 m_indexRingPos = 0;
+	uint32 m_uniformAlign = 256;
+
+	// state
+	struct VertexBinding
+	{
+		uint32 offset = 0;
+		uint32 size = 0;
+		uint32 stride = 0;
+		bool valid = false;
+	} m_vertexBindings[LATTE_MAX_VERTEX_BUFFERS];
+	LatteTextureView* m_boundTextures[LATTE_NUM_MAX_TEX_UNITS * 3]{};
+	float m_viewport[6]{0, 0, 1, 1, 0, 1};
+	sint32 m_scissor[4]{0, 0, 1, 1};
+	bool m_drawSequenceSkip = false;
+
+	// frame output
+	WGPUTexture m_frameTexture = nullptr;
+	WGPUTextureView m_frameView = nullptr;
+	WGPURenderPipeline m_blitPipeline = nullptr;
+	WGPUSampler m_blitSamplerLinear = nullptr;
+	WGPUSampler m_blitSamplerNearest = nullptr;
+	WGPUBindGroupLayout m_blitBGL = nullptr;
+	WGPUTexture m_dummyTex2D[4]{}; // float, sint, uint, depth
+	std::map<std::pair<int, int>, WGPUTextureView> m_dummyViews;
+
+	// caches
+	std::unordered_map<uint64, WGPURenderPipeline> m_pipelines;
+	sint32 m_pendingPipelines = 0;
+	std::unordered_map<uint64, WGPUSampler> m_samplers;
+	std::unordered_map<uint64, WGPUBindGroupLayout> m_bglCache;
+	WGPUBindGroupLayout m_emptyBGL = nullptr;
+	uint32 m_shaderUidCounter = 1;
+
+	// stats
+	uint64 m_swapCount = 0;
+	uint64 m_drawCount = 0;
+	uint64 m_submittedDraws = 0;
+	std::vector<uint8> m_uploadBuffer;
+	std::vector<uint8> m_uniformScratch;
+
+	// ---------------------------------------------------------------- init
+	void Initialize() override
+	{
+		Renderer::Initialize();
+		WGPUInstanceFeatureName instFeatures[] = {WGPUInstanceFeatureName_TimedWaitAny};
+		WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+		idesc.requiredFeatureCount = 1;
+		idesc.requiredFeatures = instFeatures;
+		m_instance = wgpuCreateInstance(&idesc);
+
+		WGPURequestAdapterOptions aopt = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+		aopt.powerPreference = WGPUPowerPreference_HighPerformance;
+		WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+		acb.mode = WGPUCallbackMode_WaitAnyOnly;
+		acb.callback = [](WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView msg, void* ud, void*) {
+			*(WGPUAdapter*)ud = a;
+			if (s != WGPURequestAdapterStatus_Success)
+				fprintf(stderr, "[WebGPU] adapter request failed: %.*s\n", (int)msg.length, msg.data);
+		};
+		acb.userdata1 = &m_adapter;
+		WGPUFutureWaitInfo wi = {wgpuInstanceRequestAdapter(m_instance, &aopt, acb), false};
+		wgpuInstanceWaitAny(m_instance, 1, &wi, UINT64_MAX);
+		if (!m_adapter)
+		{
+			fprintf(stderr, "[WebGPU] no adapter\n");
+			return;
+		}
+
+		std::vector<WGPUFeatureName> features;
+		auto tryFeature = [&](WGPUFeatureName f) {
+			if (wgpuAdapterHasFeature(m_adapter, f))
+			{
+				features.push_back(f);
+				return true;
+			}
+			return false;
+		};
+		m_hasBC = tryFeature(WGPUFeatureName_TextureCompressionBC);
+		tryFeature(WGPUFeatureName_Depth32FloatStencil8);
+		m_hasF32Filter = tryFeature(WGPUFeatureName_Float32Filterable);
+		tryFeature(WGPUFeatureName_RG11B10UfloatRenderable);
+		tryFeature(WGPUFeatureName_TextureFormatsTier1);
+		tryFeature(WGPUFeatureName_Unorm16TextureFormats);
+		m_hasSwizzle = tryFeature(WGPUFeatureName_TextureComponentSwizzle);
+		tryFeature(WGPUFeatureName_DualSourceBlending);
+
+		WGPULimits adapterLimits = WGPU_LIMITS_INIT;
+		wgpuAdapterGetLimits(m_adapter, &adapterLimits);
+		WGPULimits limits = WGPU_LIMITS_INIT;
+		limits.maxSampledTexturesPerShaderStage = std::min<uint32>(adapterLimits.maxSampledTexturesPerShaderStage, 32);
+		limits.maxSamplersPerShaderStage = std::min<uint32>(adapterLimits.maxSamplersPerShaderStage, 32);
+		limits.maxUniformBuffersPerShaderStage = std::min<uint32>(adapterLimits.maxUniformBuffersPerShaderStage, 16);
+		limits.maxBufferSize = adapterLimits.maxBufferSize;
+		limits.maxStorageBufferBindingSize = adapterLimits.maxStorageBufferBindingSize;
+		limits.maxInterStageShaderVariables = adapterLimits.maxInterStageShaderVariables;
+		limits.maxColorAttachmentBytesPerSample = adapterLimits.maxColorAttachmentBytesPerSample;
+		limits.maxVertexAttributes = adapterLimits.maxVertexAttributes;
+		limits.maxVertexBuffers = adapterLimits.maxVertexBuffers;
+		m_uniformAlign = std::max<uint32>(adapterLimits.minUniformBufferOffsetAlignment, 16);
+
+		WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+		ddesc.requiredFeatureCount = features.size();
+		ddesc.requiredFeatures = features.data();
+		ddesc.requiredLimits = &limits;
+		ddesc.uncapturedErrorCallbackInfo.callback = [](const WGPUDevice*, WGPUErrorType type, WGPUStringView msg, void*, void*) {
+			LogErr(fmt::format("error {}: {}", (int)type, std::string_view(msg.data, msg.length == WGPU_STRLEN ? strlen(msg.data) : msg.length)));
+		};
+		ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+		ddesc.deviceLostCallbackInfo.callback = [](const WGPUDevice*, WGPUDeviceLostReason reason, WGPUStringView msg, void*, void*) {
+			fprintf(stderr, "[WebGPU] device lost (%d): %.*s\n", (int)reason, (int)(msg.length == WGPU_STRLEN ? strlen(msg.data) : msg.length), msg.data);
+		};
+		WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+		dcb.mode = WGPUCallbackMode_WaitAnyOnly;
+		dcb.callback = [](WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView msg, void* ud, void*) {
+			*(WGPUDevice*)ud = d;
+			if (s != WGPURequestDeviceStatus_Success)
+				fprintf(stderr, "[WebGPU] device request failed: %.*s\n", (int)(msg.length == WGPU_STRLEN ? strlen(msg.data) : msg.length), msg.data);
+		};
+		dcb.userdata1 = &m_device;
+		wi = {wgpuAdapterRequestDevice(m_adapter, &ddesc, dcb), false};
+		wgpuInstanceWaitAny(m_instance, 1, &wi, UINT64_MAX);
+		if (!m_device)
+			return;
+		m_queue = wgpuDeviceGetQueue(m_device);
+		printf("[WebGPU] device ready (BC:%d swizzle:%d f32filter:%d)\n", m_hasBC, m_hasSwizzle, m_hasF32Filter);
+
+		// surface on the transferred canvas
+		WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvasSrc = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
+		canvasSrc.selector = SV("#canvas");
+		WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+		sdesc.nextInChain = &canvasSrc.chain;
+		m_surface = wgpuInstanceCreateSurface(m_instance, &sdesc);
+		WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+		if (m_surface && wgpuSurfaceGetCapabilities(m_surface, m_adapter, &caps) == WGPUStatus_Success && caps.formatCount > 0)
+			m_surfaceFormat = caps.formats[0];
+		ConfigureSurface();
+
+		// buffers
+		m_uniformRing = CreateBuffer(UNIFORM_RING_SIZE + UBO_BINDING_SIZE, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "uniformRing");
+		m_stagingRing = CreateBuffer(STAGING_RING_SIZE, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "stagingRing");
+		m_indexRing = CreateBuffer(INDEX_RING_SIZE, WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst, "indexRing");
+		m_vertexRing = CreateBuffer(VERTEX_RING_SIZE, WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst, "vertexRing");
+		CreateBlitPipeline();
+		CreateDummyTextures();
+		WGPUBindGroupLayoutDescriptor eb = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		m_emptyBGL = wgpuDeviceCreateBindGroupLayout(m_device, &eb);
+	}
+
+	void ConfigureSurface()
+	{
+		if (!m_surface)
+			return;
+		WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+		cfg.device = m_device;
+		cfg.format = m_surfaceFormat;
+		cfg.usage = WGPUTextureUsage_RenderAttachment;
+		cfg.width = 1280;
+		cfg.height = 720;
+		cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
+		cfg.presentMode = WGPUPresentMode_Fifo;
+		wgpuSurfaceConfigure(m_surface, &cfg);
+	}
+
+	WGPUBuffer CreateBuffer(uint64 size, WGPUBufferUsage usage, const char* label)
+	{
+		WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+		bd.size = size;
+		bd.usage = usage;
+		bd.label = SV(label);
+		return wgpuDeviceCreateBuffer(m_device, &bd);
+	}
+
+	WGPUShaderModule CreateModule(const std::string& wgsl, const char* label)
+	{
+		WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+		src.code = SV(wgsl);
+		WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+		md.nextInChain = &src.chain;
+		md.label = SV(label);
+		return wgpuDeviceCreateShaderModule(m_device, &md);
+	}
+
+	void CreateBlitPipeline()
+	{
+		static const char* code = R"(
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+	var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+	var o: VO;
+	o.pos = vec4f(p[i], 0.0, 1.0);
+	o.uv = vec2f((p[i].x + 1.0) * 0.5, (1.0 - p[i].y) * 0.5);
+	return o;
+}
+@fragment fn fs(v: VO) -> @location(0) vec4f { return vec4f(textureSample(tex, smp, v.uv).rgb, 1.0); }
+)";
+		WGPUShaderModule mod = CreateModule(code, "blit");
+		WGPUBindGroupLayoutEntry e[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+		e[0].binding = 0;
+		e[0].visibility = WGPUShaderStage_Fragment;
+		e[0].texture.sampleType = WGPUTextureSampleType_Float;
+		e[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+		e[1].binding = 1;
+		e[1].visibility = WGPUShaderStage_Fragment;
+		e[1].sampler.type = WGPUSamplerBindingType_Filtering;
+		WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		bgld.entryCount = 2;
+		bgld.entries = e;
+		m_blitBGL = wgpuDeviceCreateBindGroupLayout(m_device, &bgld);
+		WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		pld.bindGroupLayoutCount = 1;
+		pld.bindGroupLayouts = &m_blitBGL;
+		WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(m_device, &pld);
+		WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+		ct.format = m_surfaceFormat;
+		ct.writeMask = WGPUColorWriteMask_All;
+		WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+		fs.module = mod;
+		fs.entryPoint = SV("fs");
+		fs.targetCount = 1;
+		fs.targets = &ct;
+		WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+		rpd.layout = pl;
+		rpd.vertex.module = mod;
+		rpd.vertex.entryPoint = SV("vs");
+		rpd.fragment = &fs;
+		m_blitPipeline = wgpuDeviceCreateRenderPipeline(m_device, &rpd);
+		WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+		sd.magFilter = WGPUFilterMode_Linear;
+		sd.minFilter = WGPUFilterMode_Linear;
+		m_blitSamplerLinear = wgpuDeviceCreateSampler(m_device, &sd);
+		sd.magFilter = WGPUFilterMode_Nearest;
+		sd.minFilter = WGPUFilterMode_Nearest;
+		m_blitSamplerNearest = wgpuDeviceCreateSampler(m_device, &sd);
+	}
+
+	void CreateDummyTextures()
+	{
+		WGPUTextureFormat fmts[4] = {WGPUTextureFormat_RGBA8Unorm, WGPUTextureFormat_RGBA8Sint, WGPUTextureFormat_RGBA8Uint, WGPUTextureFormat_Depth16Unorm};
+		for (int i = 0; i < 4; i++)
+		{
+			WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+			td.size = {1, 1, 6};
+			td.format = fmts[i];
+			td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | (i == 3 ? WGPUTextureUsage_RenderAttachment : 0);
+			m_dummyTex2D[i] = wgpuDeviceCreateTexture(m_device, &td);
+			if (i == 3)
+				continue; // no 1D/3D depth textures
+			td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+			td.size = {1, 1, 1};
+			td.dimension = WGPUTextureDimension_1D;
+			m_dummyTex1D[i] = wgpuDeviceCreateTexture(m_device, &td);
+			td.dimension = WGPUTextureDimension_3D;
+			m_dummyTex3D[i] = wgpuDeviceCreateTexture(m_device, &td);
+		}
+	}
+	WGPUTexture m_dummyTex1D[4]{};
+	WGPUTexture m_dummyTex3D[4]{};
+
+	WGPUTextureView GetDummyView(WGPUTextureSampleType st, WGPUTextureViewDimension dim)
+	{
+		int idx = st == WGPUTextureSampleType_Sint ? 1 : st == WGPUTextureSampleType_Uint ? 2 : st == WGPUTextureSampleType_Depth ? 3 : 0;
+		auto key = std::make_pair(idx, (int)dim);
+		auto it = m_dummyViews.find(key);
+		if (it != m_dummyViews.end())
+			return it->second;
+		WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+		WGPUTextureViewDimension d = dim;
+		WGPUTexture src = m_dummyTex2D[idx];
+		if ((d == WGPUTextureViewDimension_1D || d == WGPUTextureViewDimension_3D) && idx != 3)
+			src = d == WGPUTextureViewDimension_1D ? m_dummyTex1D[idx] : m_dummyTex3D[idx];
+		else if (d == WGPUTextureViewDimension_1D || d == WGPUTextureViewDimension_3D)
+			d = WGPUTextureViewDimension_2D;
+		vd.dimension = d;
+		vd.arrayLayerCount = (d == WGPUTextureViewDimension_Cube || d == WGPUTextureViewDimension_CubeArray) ? 6 : 1;
+		WGPUTextureView v = wgpuTextureCreateView(src, &vd);
+		m_dummyViews[key] = v;
+		return v;
+	}
+
+	// ---------------------------------------------------------------- command stream
+	WGPUCommandEncoder Encoder()
+	{
+		if (!m_encoder)
+		{
+			WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+			m_encoder = wgpuDeviceCreateCommandEncoder(m_device, &ed);
+		}
+		return m_encoder;
+	}
+
+	void EndPass()
+	{
+		if (m_pass)
+		{
+			wgpuRenderPassEncoderEnd(m_pass);
+			wgpuRenderPassEncoderRelease(m_pass);
+			m_pass = nullptr;
+			m_passFBO = nullptr;
+			// write proxy attachments back into the real color buffers
+			for (auto& cb : m_passCopyBacks)
+			{
+				WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+				a.texture = cb.proxy;
+				WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+				b.texture = cb.dst;
+				b.mipLevel = cb.mip;
+				b.origin = {0, 0, cb.slice};
+				WGPUExtent3D ext = {cb.w, cb.h, 1};
+				wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+			}
+			m_passCopyBacks.clear();
+		}
+	}
+
+	// WebGPU requires all attachments of a pass to have the same size, GPU7 (like Vulkan) does not.
+	// Color buffers whose size differs from the pass size are rendered through a proxy texture.
+	struct PassCopyBack
+	{
+		WGPUTexture proxy;
+		WGPUTexture dst;
+		uint32 mip, slice, w, h;
+	};
+	std::vector<PassCopyBack> m_passCopyBacks;
+	struct ProxyTex
+	{
+		WGPUTexture tex;
+		WGPUTextureView view;
+	};
+	std::unordered_map<uint64, ProxyTex> m_proxyTextures;
+	uint32 m_passW = 1, m_passH = 1;
+
+	ProxyTex& GetProxy(WGPUTextureFormat fmt, uint32 w, uint32 h, uint32 index)
+	{
+		uint64 key = (uint64)fmt | ((uint64)w << 16) | ((uint64)h << 32) | ((uint64)index << 48);
+		auto it = m_proxyTextures.find(key);
+		if (it != m_proxyTextures.end())
+			return it->second;
+		WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+		td.size = {w, h, 1};
+		td.format = fmt;
+		td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+		ProxyTex p;
+		p.tex = wgpuDeviceCreateTexture(m_device, &td);
+		p.view = wgpuTextureCreateView(p.tex, nullptr);
+		return m_proxyTextures[key] = p;
+	}
+
+	static void GetAttachmentInfo(LatteTextureView* view, uint32& mip, uint32& slice, uint32& w, uint32& h)
+	{
+		auto* t = (WebGPUTexture*)view->baseTexture;
+		uint32 texMips = wgpuTextureGetMipLevelCount(t->tex);
+		mip = std::min<uint32>(view->firstMip, texMips - 1);
+		slice = std::min<uint32>(view->firstSlice, t->hostDepthOrLayers - 1);
+		w = std::max<uint32>(1, wgpuTextureGetWidth(t->tex) >> mip);
+		h = std::max<uint32>(1, wgpuTextureGetHeight(t->tex) >> mip);
+	}
+
+	void Submit()
+	{
+		EndPass();
+		if (!m_encoder)
+			return;
+		WGPUCommandBuffer cb = wgpuCommandEncoderFinish(m_encoder, nullptr);
+		wgpuQueueSubmit(m_queue, 1, &cb);
+		wgpuCommandBufferRelease(cb);
+		wgpuCommandEncoderRelease(m_encoder);
+		m_encoder = nullptr;
+	}
+
+	// reserve space in a ring buffer; submits pending work when wrapping so that queue-ordered writes stay safe
+	uint32 RingAlloc(uint32& pos, uint32 ringSize, uint32 size, uint32 align)
+	{
+		uint32 p = AlignUp(pos, align);
+		if (p + size > ringSize)
+		{
+			Submit();
+			p = 0;
+		}
+		pos = p + size;
+		return p;
+	}
+
+	// copy data into a GPU buffer at the current point of the command stream
+	void StagedBufferWrite(WGPUBuffer dst, uint64 dstOffset, const void* data, uint32 size)
+	{
+		uint32 sizeAligned = AlignUp(size, 4);
+		if (sizeAligned > STAGING_RING_SIZE)
+			return;
+		m_uploadBytes += sizeAligned;
+		uint32 off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, sizeAligned, 4);
+		if (size == sizeAligned)
+			wgpuQueueWriteBuffer(m_queue, m_stagingRing, off, data, size);
+		else
+		{
+			m_uploadBuffer.resize(sizeAligned);
+			memcpy(m_uploadBuffer.data(), data, size);
+			memset(m_uploadBuffer.data() + size, 0, sizeAligned - size);
+			wgpuQueueWriteBuffer(m_queue, m_stagingRing, off, m_uploadBuffer.data(), sizeAligned);
+		}
+		EndPass();
+		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_stagingRing, off, dst, dstOffset, sizeAligned);
+	}
+
+	// ---------------------------------------------------------------- misc interface
+	bool IsPadWindowActive() override { return false; }
+	bool GetVRAMInfo(int& usageInMB, int& totalInMB) const override
+	{
+		usageInMB = totalInMB = 0;
+		return false;
+	}
+	void ClearColorbuffer(bool padView) override {}
+	void DrawEmptyFrame(bool mainWindow) override
+	{
+		if (!mainWindow || !m_device)
+			return;
+		if (!BeginFrame(true))
+			return;
+		SwapBuffers(true, false);
+	}
+
+	bool BeginFrame(bool mainWindow) override
+	{
+		if (!mainWindow || !m_surface)
+			return false;
+		if (m_frameView)
+			return true;
+		WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+		wgpuSurfaceGetCurrentTexture(m_surface, &st);
+		if (!st.texture)
+			return false;
+		m_frameTexture = st.texture;
+		m_frameView = wgpuTextureCreateView(st.texture, nullptr);
+		return true;
+	}
+
+	void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground) override
+	{
+		if (padView || !m_device)
+			return;
+		if (!BeginFrame(true))
+			return;
+		auto* view = (WebGPUTextureView*)texView;
+		WGPUTextureView srcView = view->GetSampleView(WGPUTextureViewDimension_2D, 0x0688 << 16); // identity swizzle (x,y,z,w)
+		EndPass();
+		WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+		ca.view = m_frameView;
+		ca.loadOp = clearBackground || m_debugShow.size() ? WGPULoadOp_Clear : WGPULoadOp_Load;
+		ca.storeOp = WGPUStoreOp_Store;
+		ca.clearValue = {0, 0, 0, 1};
+		WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+		rpd.colorAttachmentCount = 1;
+		rpd.colorAttachments = &ca;
+		WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
+		wgpuRenderPassEncoderSetPipeline(pass, m_blitPipeline);
+		auto blit = [&](WGPUTextureView v, float x, float y, float w, float h) {
+			WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+			be[0].binding = 0;
+			be[0].textureView = v;
+			be[1].binding = 1;
+			be[1].sampler = useLinearTexFilter ? m_blitSamplerLinear : m_blitSamplerNearest;
+			WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+			bgd.layout = m_blitBGL;
+			bgd.entryCount = 2;
+			bgd.entries = be;
+			WGPUBindGroup bg = wgpuDeviceCreateBindGroup(m_device, &bgd);
+			wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+			wgpuRenderPassEncoderSetViewport(pass, x, y, w, h, 0.0f, 1.0f);
+			wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+			wgpuBindGroupRelease(bg);
+		};
+		if (m_debugShow.empty())
+		{
+			if (srcView)
+			{
+				float x = std::clamp<float>(imageX, 0, 1280), y = std::clamp<float>(imageY, 0, 720);
+				float w = std::clamp<float>(imageWidth, 1, 1280 - x), h = std::clamp<float>(imageHeight, 1, 720 - y);
+				blit(srcView, x, y, w, h);
+			}
+		}
+		else
+		{
+			// debug: 2x2 grid of the requested render targets (top left = TV output)
+			if (srcView)
+				blit(srcView, 0, 0, 640, 360);
+			for (size_t i = 0; i < m_debugShow.size() && i < 3; i++)
+			{
+				if (!m_debugShow[i].tex)
+					continue;
+				WGPUTextureViewDescriptor dvd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+				dvd.dimension = WGPUTextureViewDimension_2D;
+				dvd.mipLevelCount = 1;
+				dvd.arrayLayerCount = 1;
+				WGPUTextureView dv = wgpuTextureCreateView(m_debugShow[i].tex, &dvd);
+				blit(dv, (float)(((i + 1) & 1) * 640), (float)(((i + 1) >> 1) * 360), 640, 360);
+				wgpuTextureViewRelease(dv);
+			}
+		}
+		wgpuRenderPassEncoderEnd(pass);
+		wgpuRenderPassEncoderRelease(pass);
+	}
+
+	void SwapBuffers(bool swapTV, bool swapDRC) override
+	{
+		m_swapCount++;
+		Submit();
+		if (m_frameView)
+		{
+			wgpuTextureViewRelease(m_frameView);
+			wgpuTextureRelease(m_frameTexture);
+			m_frameView = nullptr;
+			m_frameTexture = nullptr;
+		}
+		{
+			WgrScopedTimer _t(m_tYield);
+			wgr_yield(); // let the browser present the canvas frame
+		}
+		ReportTimers();
+	}
+
+	void ReportTimers()
+	{
+		double now = emscripten_get_now();
+		if (now - m_tLastReport >= 1000.0)
+		{
+			printf("[WebGPU] ms/s: beginSeq %.0f draw %.0f (pipelines %.0f, %u new) shaders %.0f (%u new) yield %.0f uploads %.1f MB draws %u\n", m_tBegin, m_tDraw, m_tPipeline, m_newPipelines, m_tShader, m_newShaders, m_tYield, m_uploadBytes / 1e6, m_reportDraws);
+			m_tBegin = m_tDraw = m_tPipeline = m_tShader = m_tYield = 0;
+			m_newPipelines = m_newShaders = 0;
+			m_uploadBytes = 0;
+			m_reportDraws = 0;
+			m_tLastReport = now;
+			if (m_rtStatsEnabled)
+			{
+				std::string line = "[WebGPU] RT draws:";
+				for (auto& it : m_rtStats)
+					line += fmt::format(" [fmt {} {}x{}{}]={}", (it.first >> 40) & 0xFFFF, (it.first >> 20) & 0xFFFFF, it.first & 0xFFFFF, (it.first >> 63) ? " +D" : "", it.second);
+				puts(line.c_str());
+				m_rtStats.clear();
+			}
+		}
+	}
+
+	void Flush(bool waitIdle) override { Submit(); }
+	void NotifyLatteCommandProcessorIdle() override { Submit(); }
+	bool ImguiBegin(bool mainWindow) override { return false; }
+	void ImguiEnd() override {}
+	ImTextureID GenerateTexture(const std::vector<uint8>& data, const Vector2i& size) override { return nullptr; }
+	void DeleteTexture(ImTextureID id) override {}
+	void DeleteFontTextures() override {}
+	void AppendOverlayDebugInfo() override {}
+
+	// ---------------------------------------------------------------- render targets
+	void renderTarget_setViewport(float x, float y, float width, float height, float nearZ, float farZ, bool halfZ) override
+	{
+		m_viewport[0] = x;
+		m_viewport[1] = y;
+		m_viewport[2] = width;
+		m_viewport[3] = height;
+		m_viewport[4] = nearZ;
+		m_viewport[5] = farZ;
+	}
+	void renderTarget_setScissor(sint32 scissorX, sint32 scissorY, sint32 scissorWidth, sint32 scissorHeight) override
+	{
+		m_scissor[0] = scissorX;
+		m_scissor[1] = scissorY;
+		m_scissor[2] = scissorWidth;
+		m_scissor[3] = scissorHeight;
+	}
+	LatteCachedFBO* rendertarget_createCachedFBO(uint64 key) override { return new WebGPUFBO(key); }
+	void rendertarget_deleteCachedFBO(LatteCachedFBO* fbo) override
+	{
+		if (m_passFBO == fbo)
+			EndPass();
+		if (m_boundFBO == fbo)
+			m_boundFBO = nullptr;
+		// the caller (LatteMRT::DeleteCachedFBO) deletes the object
+	}
+	void rendertarget_bindFramebufferObject(LatteCachedFBO* cfbo) override { m_boundFBO = (WebGPUFBO*)cfbo; }
+
+	bool IsFBORenderable(WebGPUFBO* fbo)
+	{
+		for (uint32 i = 0; i < 8; i++)
+			if (fbo->colorBuffer[i].texture && !((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetView())
+				return false;
+		if (fbo->depthBuffer.texture && !((WebGPUTextureView*)fbo->depthBuffer.texture)->GetRenderTargetView())
+			return false;
+		return true;
+	}
+
+	void BeginPassForFBO(WebGPUFBO* fbo)
+	{
+		if (m_pass && m_passFBO == fbo)
+			return;
+		EndPass();
+		// pass size: the depth buffer if present (depth can not be proxied), else the first color buffer
+		uint32 mip, slice, w, h;
+		bool haveRef = false;
+		if (fbo->depthBuffer.texture)
+		{
+			GetAttachmentInfo(fbo->depthBuffer.texture, mip, slice, m_passW, m_passH);
+			haveRef = true;
+		}
+		WGPURenderPassColorAttachment ca[8];
+		uint32 colorCount = 0;
+		for (uint32 i = 0; i < 8; i++)
+		{
+			ca[i] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+			if (fbo->colorBuffer[i].texture)
+			{
+				GetAttachmentInfo(fbo->colorBuffer[i].texture, mip, slice, w, h);
+				if (!haveRef)
+				{
+					m_passW = w;
+					m_passH = h;
+					haveRef = true;
+				}
+				ca[i].view = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetView();
+				if (w != m_passW || h != m_passH)
+				{
+					auto* bt = (WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture;
+					ProxyTex& proxy = GetProxy(bt->fi.format, m_passW, m_passH, i);
+					PassCopyBack cb{proxy.tex, bt->tex, mip, slice, std::min(w, m_passW), std::min(h, m_passH)};
+					WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+					a.texture = bt->tex;
+					a.mipLevel = mip;
+					a.origin = {0, 0, slice};
+					WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+					b.texture = proxy.tex;
+					WGPUExtent3D ext = {cb.w, cb.h, 1};
+					wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+					m_passCopyBacks.push_back(cb);
+					ca[i].view = proxy.view;
+				}
+				ca[i].loadOp = WGPULoadOp_Load;
+				ca[i].storeOp = WGPUStoreOp_Store;
+				colorCount = i + 1;
+			}
+		}
+		WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+		da.depthClearValue = 1.0f; // INIT leaves NaN which the JS bindings reject even with LoadOp_Load
+		WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+		rpd.colorAttachmentCount = colorCount;
+		rpd.colorAttachments = ca;
+		if (fbo->depthBuffer.texture)
+		{
+			auto* dt = (WebGPUTexture*)fbo->depthBuffer.texture->baseTexture;
+			da.view = ((WebGPUTextureView*)fbo->depthBuffer.texture)->GetRenderTargetView();
+			da.depthLoadOp = WGPULoadOp_Load;
+			da.depthStoreOp = WGPUStoreOp_Store;
+			if (dt->fi.hasStencil)
+			{
+				da.stencilLoadOp = WGPULoadOp_Load;
+				da.stencilStoreOp = WGPUStoreOp_Store;
+			}
+			rpd.depthStencilAttachment = &da;
+		}
+		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
+		m_passFBO = fbo;
+	}
+
+	// ---------------------------------------------------------------- textures
+	void* texture_acquireTextureUploadBuffer(uint32 size) override
+	{
+		if (m_uploadBuffer.size() < size)
+			m_uploadBuffer.resize(size);
+		return m_uploadBuffer.data();
+	}
+	void texture_releaseTextureUploadBuffer(uint8* mem) override {}
+
+	TextureDecoder* texture_chooseDecodedFormat(Latte::E_GX2SURFFMT format, bool isDepth, Latte::E_DIM dim, uint32 width, uint32 height) override
+	{
+		return GetFormatInfo(format, isDepth).decoder;
+	}
+
+	void texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override
+	{
+		auto* t = (WebGPUTexture*)hostTexture;
+		if (!t->tex || t->fi.isDepth) // depth textures cannot be copy destinations in WebGPU
+			return;
+		uint32 bw = (width + t->fi.blockSize - 1) / t->fi.blockSize;
+		uint32 bh = (height + t->fi.blockSize - 1) / t->fi.blockSize;
+		uint32 rowBytes = bw * t->fi.bytesPerBlock;
+		uint32 rowPitch = AlignUp(rowBytes, 256);
+		uint32 total = rowPitch * bh;
+		m_uploadBytes += total;
+		if (total > STAGING_RING_SIZE / 2)
+			return;
+		uint32 off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, total, 256);
+		if (rowPitch == rowBytes)
+			wgpuQueueWriteBuffer(m_queue, m_stagingRing, off, pixelData, std::min<uint32>(total, compressedImageSize ? AlignUp(compressedImageSize, 4) : total));
+		else
+		{
+			m_uniformScratch.resize(total);
+			for (uint32 y = 0; y < bh; y++)
+				memcpy(m_uniformScratch.data() + y * rowPitch, (uint8*)pixelData + y * rowBytes, rowBytes);
+			wgpuQueueWriteBuffer(m_queue, m_stagingRing, off, m_uniformScratch.data(), total);
+		}
+		EndPass();
+		WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+		src.buffer = m_stagingRing;
+		src.layout.offset = off;
+		src.layout.bytesPerRow = rowPitch;
+		src.layout.rowsPerImage = bh;
+		WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		dst.texture = t->tex;
+		dst.mipLevel = mipIndex;
+		dst.origin = {0, 0, (uint32)sliceIndex};
+		dst.aspect = t->fi.isDepth ? WGPUTextureAspect_DepthOnly : WGPUTextureAspect_All;
+		// copy extent must be block aligned and within the (physical) mip size
+		uint32 mipW = std::max<uint32>(1, t->width >> mipIndex), mipH = std::max<uint32>(1, t->height >> mipIndex);
+		WGPUExtent3D ext = {bw * t->fi.blockSize, bh * t->fi.blockSize, 1};
+		if (t->fi.blockSize == 1)
+		{
+			ext.width = std::min<uint32>(ext.width, mipW);
+			ext.height = std::min<uint32>(ext.height, mipH);
+		}
+		wgpuCommandEncoderCopyBufferToTexture(Encoder(), &src, &dst, &ext);
+	}
+
+	void ClearTexture(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, bool color, float r, float g, float b, float a, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
+	{
+		auto* t = (WebGPUTexture*)hostTexture;
+		if (!t->tex || !t->fi.renderable || t->hostDim != WGPUTextureDimension_2D)
+			return;
+		EndPass();
+		WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+		vd.dimension = WGPUTextureViewDimension_2D;
+		vd.baseMipLevel = mipIndex;
+		vd.mipLevelCount = 1;
+		vd.baseArrayLayer = t->hostDim == WGPUTextureDimension_3D ? 0 : sliceIndex;
+		vd.arrayLayerCount = 1;
+		if (t->hostDim == WGPUTextureDimension_3D)
+			vd.dimension = WGPUTextureViewDimension_3D;
+		WGPUTextureView v = wgpuTextureCreateView(t->tex, &vd);
+		WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+		WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+		WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+		da.depthClearValue = 1.0f; // INIT leaves NaN which the JS bindings reject even with LoadOp_Load
+		if (t->fi.isDepth)
+		{
+			da.view = v;
+			da.depthLoadOp = clearDepth ? WGPULoadOp_Clear : WGPULoadOp_Load;
+			da.depthStoreOp = WGPUStoreOp_Store;
+			da.depthClearValue = std::clamp(depthValue, 0.0f, 1.0f);
+			if (t->fi.hasStencil)
+			{
+				da.stencilLoadOp = clearStencil ? WGPULoadOp_Clear : WGPULoadOp_Load;
+				da.stencilStoreOp = WGPUStoreOp_Store;
+				da.stencilClearValue = stencilValue;
+			}
+			rpd.depthStencilAttachment = &da;
+		}
+		else
+		{
+			ca.view = v;
+			if (t->hostDim == WGPUTextureDimension_3D)
+				ca.depthSlice = sliceIndex;
+			ca.loadOp = WGPULoadOp_Clear;
+			ca.storeOp = WGPUStoreOp_Store;
+			ca.clearValue = {r, g, b, a};
+			rpd.colorAttachmentCount = 1;
+			rpd.colorAttachments = &ca;
+		}
+		WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
+		wgpuRenderPassEncoderEnd(p);
+		wgpuRenderPassEncoderRelease(p);
+		wgpuTextureViewRelease(v);
+	}
+
+	void texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex) override
+	{
+		ClearTexture(hostTexture, sliceIndex, mipIndex, true, 0, 0, 0, 0, true, true, 0.0f, 0);
+	}
+	void texture_clearColorSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a) override
+	{
+		ClearTexture(hostTexture, sliceIndex, mipIndex, true, r, g, b, a, false, false, 0, 0);
+	}
+	void texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue) override
+	{
+		ClearTexture(hostTexture, sliceIndex, mipIndex, false, 0, 0, 0, 0, clearDepth, clearStencil, depthValue, stencilValue);
+	}
+
+	LatteTexture* texture_createTextureEx(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth) override
+	{
+		return new WebGPUTexture(dim, physAddress, physMipAddress, format, width, height, depth, pitch, mipLevels, swizzle, tileMode, isDepth);
+	}
+
+	void texture_setLatteTexture(LatteTextureView* textureView, uint32 textureUnit) override
+	{
+		if (textureUnit < std::size(m_boundTextures))
+			m_boundTextures[textureUnit] = textureView;
+	}
+
+	void texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth) override
+	{
+		auto* s = (WebGPUTexture*)src;
+		auto* d = (WebGPUTexture*)dst;
+		if (!s->tex || !d->tex)
+			return;
+		if (StripSrgb(s->fi.format) != StripSrgb(d->fi.format))
+		{
+			// size-compatible formats (e.g. RGBA32Uint texels <-> BC3 blocks): bounce through the staging buffer
+			if (s->fi.bytesPerBlock != d->fi.bytesPerBlock || s->fi.isDepth || d->fi.isDepth)
+			{
+				LogErr(fmt::format("copyImageSubData incompatible formats {} -> {}", (int)s->fi.format, (int)d->fi.format));
+				return;
+			}
+			CopyViaBuffer(s, srcMip, effectiveSrcX, effectiveSrcY, srcSlice, d, dstMip, effectiveDstX, effectiveDstY, dstSlice, effectiveCopyWidth, effectiveCopyHeight, std::max(1, srcDepth));
+			return;
+		}
+		EndPass();
+		WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		a.texture = s->tex;
+		a.mipLevel = srcMip;
+		a.origin = {(uint32)effectiveSrcX, (uint32)effectiveSrcY, (uint32)srcSlice};
+		WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		b.texture = d->tex;
+		b.mipLevel = dstMip;
+		b.origin = {(uint32)effectiveDstX, (uint32)effectiveDstY, (uint32)dstSlice};
+		WGPUExtent3D ext = {(uint32)effectiveCopyWidth, (uint32)effectiveCopyHeight, (uint32)std::max(1, srcDepth)};
+		wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+	}
+
+	// mip size in texels, rounded up to whole blocks (the "physical" size WebGPU validates copies against)
+	static void PhysicalMipSize(WebGPUTexture* t, uint32 mip, uint32& w, uint32& h)
+	{
+		WGPUExtent3D full = {wgpuTextureGetWidth(t->tex), wgpuTextureGetHeight(t->tex), 1};
+		w = std::max<uint32>(1, full.width >> mip);
+		h = std::max<uint32>(1, full.height >> mip);
+		w = AlignUp(w, t->fi.blockSize);
+		h = AlignUp(h, t->fi.blockSize);
+	}
+
+	// copy between formats with equal bytes per block. Offsets/extent are in source texels (like vkCmdCopyImage).
+	void CopyViaBuffer(WebGPUTexture* s, sint32 srcMip, sint32 srcX, sint32 srcY, sint32 srcSlice, WebGPUTexture* d, sint32 dstMip, sint32 dstX, sint32 dstY, sint32 dstSlice, sint32 width, sint32 height, sint32 layers)
+	{
+		uint32 sb = s->fi.blockSize, db = d->fi.blockSize;
+		uint32 blocksW = (width + sb - 1) / sb, blocksH = (height + sb - 1) / sb;
+		uint32 sw, sh, dw, dh;
+		PhysicalMipSize(s, srcMip, sw, sh);
+		PhysicalMipSize(d, dstMip, dw, dh);
+		// clamp to both textures
+		blocksW = std::min(blocksW, std::min((sw - std::min<uint32>(sw, srcX)) / sb, (dw - std::min<uint32>(dw, dstX)) / db));
+		blocksH = std::min(blocksH, std::min((sh - std::min<uint32>(sh, srcY)) / sb, (dh - std::min<uint32>(dh, dstY)) / db));
+		if (blocksW == 0 || blocksH == 0 || (srcX % sb) || (srcY % sb) || (dstX % db) || (dstY % db))
+			return;
+		uint32 rowPitch = AlignUp(blocksW * s->fi.bytesPerBlock, 256);
+		uint32 total = rowPitch * blocksH * layers;
+		if (total > STAGING_RING_SIZE / 2)
+			return;
+		uint32 off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, total, 256);
+		EndPass();
+		WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		a.texture = s->tex;
+		a.mipLevel = srcMip;
+		a.origin = {(uint32)srcX, (uint32)srcY, (uint32)srcSlice};
+		WGPUTexelCopyBufferInfo buf = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+		buf.buffer = m_stagingRing;
+		buf.layout.offset = off;
+		buf.layout.bytesPerRow = rowPitch;
+		buf.layout.rowsPerImage = blocksH;
+		WGPUExtent3D se = {blocksW * sb, blocksH * sb, (uint32)layers};
+		wgpuCommandEncoderCopyTextureToBuffer(Encoder(), &a, &buf, &se);
+		WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		b.texture = d->tex;
+		b.mipLevel = dstMip;
+		b.origin = {(uint32)dstX, (uint32)dstY, (uint32)dstSlice};
+		WGPUExtent3D de = {blocksW * db, blocksH * db, (uint32)layers};
+		wgpuCommandEncoderCopyBufferToTexture(Encoder(), &buf, &b, &de);
+	}
+
+	LatteTextureReadbackInfo* texture_createReadback(LatteTextureView* textureView) override { return new WebGPUReadback(textureView); }
+
+	void surfaceCopy_copySurfaceWithFormatConversion(LatteTexture* sourceTexture, sint32 srcMip, sint32 srcSlice, LatteTexture* destinationTexture, sint32 dstMip, sint32 dstSlice, sint32 width, sint32 height) override
+	{
+		auto* s = (WebGPUTexture*)sourceTexture;
+		auto* d = (WebGPUTexture*)destinationTexture;
+		if (s->tex && d->tex && StripSrgb(s->fi.format) == StripSrgb(d->fi.format))
+			texture_copyImageSubData(sourceTexture, srcMip, 0, 0, srcSlice, destinationTexture, dstMip, 0, 0, dstSlice, width, height, 1);
+		else
+			LogErr(fmt::format("surfaceCopy {} ({}x{}) {} -> {} ({}x{}) {} not implemented", (int)s->fi.format, s->width, s->height, (int)sourceTexture->format, (int)d->fi.format, d->width, d->height, (int)destinationTexture->format));
+	}
+
+	// ---------------------------------------------------------------- buffers
+	void bufferCache_init(const sint32 bufferSize) override
+	{
+		m_bufferCacheSize = (uint32)bufferSize;
+		m_bufferCache = CreateBuffer((uint64)bufferSize + UBO_BINDING_SIZE, WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "bufferCache");
+	}
+	void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) override
+	{
+		if (size <= 0)
+			return;
+		uint32 start = bufferOffset & ~3u;
+		uint32 pre = bufferOffset - start;
+		if (pre == 0)
+			StagedBufferWrite(m_bufferCache, start, buffer, size);
+		else
+		{
+			// keep 4 byte alignment: rewrite the leading bytes from guest-independent cache content is not possible,
+			// so we widen the upload using the bytes before 'buffer' (they belong to the same guest range)
+			StagedBufferWrite(m_bufferCache, start, buffer - pre, size + pre);
+		}
+	}
+	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override
+	{
+		// WebGPU forbids copies within the same buffer: bounce through the staging ring
+		uint32 sizeAligned = AlignUp(size, 4);
+		if (sizeAligned > STAGING_RING_SIZE)
+			return;
+		uint32 off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, sizeAligned, 4);
+		EndPass();
+		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_bufferCache, srcOffset, m_stagingRing, off, sizeAligned);
+		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_stagingRing, off, m_bufferCache, dstOffset, sizeAligned);
+	}
+	void bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size) override {}
+
+	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override
+	{
+		for (auto& b : bindings)
+		{
+			if (b.index >= LATTE_MAX_VERTEX_BUFFERS)
+				continue;
+			m_vertexBindings[b.index] = {b.bindOffset, b.bindSize, b.stride, true};
+		}
+	}
+	void buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size) override {}
+
+	// ---------------------------------------------------------------- shaders
+	// profiling (ms per second, printed from SwapBuffers)
+	double m_tShader = 0, m_tPipeline = 0, m_tDraw = 0, m_tBegin = 0, m_tYield = 0, m_tLastReport = 0;
+	uint32 m_newPipelines = 0, m_newShaders = 0, m_reportDraws = 0;
+	bool m_rtStatsEnabled = getenv("CEMU_WEB_RTSTATS") != nullptr;
+	std::map<uint64, uint32> m_rtStats;
+	// CEMU_WEB_SHOWFMT="fmt:width,fmt:width,..." shows the last color buffers of those formats/widths
+	struct DebugShow
+	{
+		uint32 format, width;
+		WGPUTexture tex;
+	};
+	std::vector<DebugShow> m_debugShow = ParseDebugShow();
+	static std::vector<DebugShow> ParseDebugShow()
+	{
+		std::vector<DebugShow> r;
+		const char* e = getenv("CEMU_WEB_SHOWFMT");
+		while (e && *e)
+		{
+			DebugShow d{(uint32)atoi(e), 1280, nullptr};
+			const char* colon = strchr(e, ':');
+			const char* comma = strchr(e, ',');
+			if (colon && (!comma || colon < comma))
+				d.width = (uint32)atoi(colon + 1);
+			r.push_back(d);
+			e = comma ? comma + 1 : nullptr;
+		}
+		return r;
+	}
+	double m_uploadBytes = 0;
+
+	RendererShader* shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool compileAsync, bool isGfxPackSource) override
+	{
+		WgrScopedTimer _t(m_tShader);
+		m_newShaders++;
+		auto* sh = new WebGPUShader(type, baseHash, auxHash, !isGfxPackSource, isGfxPackSource);
+		sh->uid = m_shaderUidCounter++;
+		if (type == RendererShader::ShaderType::kGeometry)
+			return sh; // no geometry shaders on WebGPU
+		int isError = 0;
+		int stage = type == RendererShader::ShaderType::kVertex ? 0 : 1;
+		char* out = wgr_naga_translate(source.data(), (int)source.size(), stage, &isError);
+		std::string wgsl = out ? out : "";
+		free(out);
+		if (isError)
+		{
+			LogErr(fmt::format("shader {:016x}_{:016x} translation failed: {}", baseHash, auxHash, wgsl.substr(0, 300)));
+			return sh;
+		}
+		sh->bindings = ParseWgslBindings(wgsl);
+		sh->ioMask = ParseIOMask(wgsl, type == RendererShader::ShaderType::kVertex);
+		if (type == RendererShader::ShaderType::kFragment)
+			ParseFragmentOutputs(wgsl, sh->outputKind);
+		// GPU7 shaders sample textures inside (emulated) non-uniform control flow, which WGSL rejects by default
+		wgsl.insert(0, "diagnostic(off, derivative_uniformity);\n");
+		// naga prints FLT_MAX with a rounded mantissa that WGSL rejects as out of range
+		for (size_t p = 0; (p = wgsl.find("340282350000000000000000000000000000000f", p)) != std::string::npos;)
+			wgsl.replace(p, 40, "3.4028234e38f");
+		sh->module = CreateModule(wgsl, "latte");
+		sh->wgsl = std::move(wgsl);
+		return sh;
+	}
+
+	// ---------------------------------------------------------------- streamout
+	void streamout_setupXfbBuffer(uint32 bufferIndex, sint32 ringBufferOffset, uint32 rangeAddr, uint32 rangeSize) override {}
+	void streamout_begin() override {}
+	void streamout_rendererFinishDrawcall() override {}
+
+	// ---------------------------------------------------------------- draw
+	void draw_beginSequence() override
+	{
+		WgrScopedTimer _t(m_tBegin);
+		m_drawSequenceSkip = false;
+		bool streamoutEnable = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0;
+		LatteSHRC_UpdateActiveShaders();
+		if (LatteGPUState.activeShaderHasError)
+		{
+			m_drawSequenceSkip = true;
+			return;
+		}
+		LatteGPUState.requiresTextureBarrier = false;
+		while (true)
+		{
+			LatteGPUState.repeatTextureInitialization = false;
+			if (!LatteMRT::UpdateCurrentFBO())
+			{
+				m_drawSequenceSkip = true;
+				return;
+			}
+			LatteTexture_updateTextures();
+			if (!LatteGPUState.repeatTextureInitialization)
+				break;
+		}
+		LatteMRT::ApplyCurrentState();
+		LatteRenderTarget_updateViewport();
+		LatteRenderTarget_updateScissorBox();
+		bool rasterizerEnable = LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL() == false;
+		if (!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
+			rasterizerEnable = true;
+		if (!rasterizerEnable && !streamoutEnable)
+			m_drawSequenceSkip = true;
+		if (streamoutEnable)
+			m_drawSequenceSkip = true; // streamout not supported yet
+	}
+
+	void draw_endSequence() override
+	{
+		LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
+		if (pixelShader)
+			LatteRenderTarget_trackUpdates();
+		LatteTextureReadback_Update();
+	}
+
+	// uniform var block (uniform registers / remapped uniforms / helpers), returns ring offset or -1
+	sint32 UploadUniformVars(LatteDecompilerShader* shader)
+	{
+		if (shader->resourceMapping.uniformVarsBufferBindingPoint < 0)
+			return -1;
+		uint32 rangeSize = shader->uniform.uniformRangeSize;
+		m_uniformScratch.assign(AlignUp(std::max<uint32>(rangeSize, 16), 16), 0);
+		float* uniformBuf = (float*)m_uniformScratch.data();
+		auto GET = [&](size_t index) { return uniformBuf + (index / 4); };
+		for (auto& entry : shader->uniform.list_ufTexRescale)
+		{
+			float* xyScale = LatteTexture_getEffectiveTextureScale(shader->shaderType, entry.texUnit);
+			memcpy(GET(entry.uniformLocation), xyScale, sizeof(float) * 2);
+		}
+		if (shader->uniform.loc_alphaTestRef >= 0)
+			*GET(shader->uniform.loc_alphaTestRef) = LatteGPUState.contextNew.SX_ALPHA_REF.get_ALPHA_TEST_REF();
+		if (shader->uniform.loc_pointSize >= 0)
+		{
+			float pointWidth = (float)LatteGPUState.contextNew.PA_SU_POINT_SIZE.get_WIDTH() / 8.0f;
+			*GET(shader->uniform.loc_pointSize) = pointWidth == 0.0f ? 1.0f / 8.0f : pointWidth;
+		}
+		if (shader->uniform.loc_remapped >= 0)
+			LatteBufferCache_LoadRemappedUniforms(shader, GET(shader->uniform.loc_remapped), true, (1 << LATTE_NUM_MAX_UNIFORM_BUFFERS) - 1);
+		if (shader->uniform.loc_uniformRegister >= 0)
+		{
+			sint32 aluConst = shader->shaderType == LatteConst::ShaderType::Vertex ? 0x400 : 0;
+			uint32* regData = (uint32*)(LatteGPUState.contextRegister + mmSQ_ALU_CONSTANT0_0 + aluConst);
+			memcpy(GET(shader->uniform.loc_uniformRegister), regData, shader->uniform.count_uniformRegister * 16);
+		}
+		if (shader->uniform.loc_windowSpaceToClipSpaceTransform >= 0)
+		{
+			sint32 vw, vh;
+			LatteRenderTarget_GetCurrentVirtualViewportSize(&vw, &vh);
+			float* v = GET(shader->uniform.loc_windowSpaceToClipSpaceTransform);
+			v[0] = 2.0f / (float)vw;
+			v[1] = 2.0f / (float)vh;
+		}
+		if (shader->uniform.loc_fragCoordScale >= 0)
+			LatteMRT::GetCurrentFragCoordScale(GET(shader->uniform.loc_fragCoordScale));
+		uint32 size = (uint32)m_uniformScratch.size();
+		uint32 off = RingAlloc(m_uniformRingPos, UNIFORM_RING_SIZE, size, m_uniformAlign);
+		wgpuQueueWriteBuffer(m_queue, m_uniformRing, off, m_uniformScratch.data(), size);
+		return (sint32)off;
+	}
+
+	// uniform buffer (constant bank) read directly from guest memory
+	sint32 UploadUniformBuffer(LatteDecompilerShader* shader, uint32 index)
+	{
+		uint32 regBase = shader->shaderType == LatteConst::ShaderType::Vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : (shader->shaderType == LatteConst::ShaderType::Pixel ? mmSQ_PS_UNIFORM_BLOCK_START : mmSQ_GS_UNIFORM_BLOCK_START);
+		MPTR physAddr = LatteGPUState.contextRegister[regBase + index * 7 + 0];
+		uint32 size = LatteGPUState.contextRegister[regBase + index * 7 + 1] + 1;
+		size = std::min<uint32>(AlignUp(size, 16), UBO_BINDING_SIZE);
+		uint32 off = RingAlloc(m_uniformRingPos, UNIFORM_RING_SIZE, size, m_uniformAlign);
+		if (physAddr != MPTR_NULL)
+			wgpuQueueWriteBuffer(m_queue, m_uniformRing, off, memory_getPointerFromPhysicalOffset(physAddr), size);
+		return (sint32)off;
+	}
+
+	WGPUSampler GetSampler(LatteDecompilerShader* shader, uint32 relTexUnit, WebGPUTexture* baseTexture, bool comparison, bool nonFiltering)
+	{
+		WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+		uint32 stageSamplerIndex = shader->textureUnitSamplerAssignment[relTexUnit];
+		if (stageSamplerIndex != LATTE_DECOMPILER_SAMPLER_NONE)
+		{
+			uint32 samplerIndex = stageSamplerIndex + LatteDecompiler_getTextureSamplerBaseIndex(shader->shaderType);
+			const _LatteRegisterSetSampler* sw = LatteGPUState.contextNew.SQ_TEX_SAMPLER + samplerIndex;
+			using SW0 = Latte::LATTE_SQ_TEX_SAMPLER_WORD0_0;
+			auto filterMip = sw->WORD0.get_MIP_FILTER();
+			sd.mipmapFilter = filterMip == SW0::E_Z_FILTER::LINEAR ? WGPUMipmapFilterMode_Linear : WGPUMipmapFilterMode_Nearest;
+			if (filterMip == SW0::E_Z_FILTER::NONE)
+			{
+				sd.lodMinClamp = 0.0f;
+				sd.lodMaxClamp = 0.25f;
+			}
+			else
+			{
+				sd.lodMinClamp = (float)sw->WORD1.get_MIN_LOD() / 64.0f;
+				sd.lodMaxClamp = std::max(sd.lodMinClamp, (float)sw->WORD1.get_MAX_LOD() / 64.0f);
+			}
+			auto fmin = sw->WORD0.get_XY_MIN_FILTER();
+			auto fmag = sw->WORD0.get_XY_MAG_FILTER();
+			sd.minFilter = (fmin == SW0::E_XY_FILTER::POINT || fmin == SW0::E_XY_FILTER::ANISO_POINT) ? WGPUFilterMode_Nearest : WGPUFilterMode_Linear;
+			sd.magFilter = (fmag == SW0::E_XY_FILTER::POINT || fmag == SW0::E_XY_FILTER::ANISO_POINT) ? WGPUFilterMode_Nearest : WGPUFilterMode_Linear;
+			static const WGPUAddressMode clampTable[] = {
+				WGPUAddressMode_Repeat, WGPUAddressMode_MirrorRepeat, WGPUAddressMode_ClampToEdge, WGPUAddressMode_ClampToEdge,
+				WGPUAddressMode_ClampToEdge, WGPUAddressMode_ClampToEdge, WGPUAddressMode_ClampToEdge, WGPUAddressMode_ClampToEdge};
+			sd.addressModeU = clampTable[(size_t)sw->WORD0.get_CLAMP_X() & 7];
+			sd.addressModeV = clampTable[(size_t)sw->WORD0.get_CLAMP_Y() & 7];
+			sd.addressModeW = clampTable[(size_t)sw->WORD0.get_CLAMP_Z() & 7];
+			uint32 maxAniso = (uint32)sw->WORD0.get_MAX_ANISO_RATIO();
+			if (maxAniso > 0 && sd.minFilter == WGPUFilterMode_Linear && sd.magFilter == WGPUFilterMode_Linear && sd.mipmapFilter == WGPUMipmapFilterMode_Linear)
+				sd.maxAnisotropy = (uint16)std::min<uint32>(1u << maxAniso, 16);
+			if (comparison)
+			{
+				static const WGPUCompareFunction cmp[] = {WGPUCompareFunction_Never, WGPUCompareFunction_Less, WGPUCompareFunction_Equal, WGPUCompareFunction_LessEqual,
+														   WGPUCompareFunction_Greater, WGPUCompareFunction_NotEqual, WGPUCompareFunction_GreaterEqual, WGPUCompareFunction_Always};
+				sd.compare = cmp[(size_t)sw->WORD0.get_DEPTH_COMPARE_FUNCTION() & 7];
+			}
+		}
+		else if (comparison)
+			sd.compare = WGPUCompareFunction_LessEqual;
+		if (nonFiltering)
+		{
+			sd.minFilter = sd.magFilter = WGPUFilterMode_Nearest;
+			sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+			sd.maxAnisotropy = 1;
+		}
+		uint64 key = (uint64)sd.addressModeU | ((uint64)sd.addressModeV << 4) | ((uint64)sd.addressModeW << 8) | ((uint64)sd.minFilter << 12) | ((uint64)sd.magFilter << 14) |
+					 ((uint64)sd.mipmapFilter << 16) | ((uint64)sd.compare << 18) | ((uint64)sd.maxAnisotropy << 22) | ((uint64)(uint32)(sd.lodMinClamp * 64.0f) << 32) | ((uint64)(uint32)(sd.lodMaxClamp * 64.0f) << 48);
+		auto it = m_samplers.find(key);
+		if (it != m_samplers.end())
+			return it->second;
+		WGPUSampler s = wgpuDeviceCreateSampler(m_device, &sd);
+		m_samplers[key] = s;
+		return s;
+	}
+
+	WGPUBindGroupLayout GetBGL(WebGPUShader* sh, uint32 group, WGPUShaderStage visibility)
+	{
+		if (!sh)
+			return m_emptyBGL;
+		uint64 key = ((uint64)sh->uid << 8) | group;
+		auto it = m_bglCache.find(key);
+		if (it != m_bglCache.end())
+			return it->second;
+		std::vector<WGPUBindGroupLayoutEntry> entries;
+		for (auto& b : sh->bindings)
+		{
+			if (b.group != group)
+				continue;
+			WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+			e.binding = b.binding;
+			e.visibility = visibility;
+			switch (b.kind)
+			{
+			case BindKind::Uniform:
+				e.buffer.type = WGPUBufferBindingType_Uniform;
+				break;
+			case BindKind::Storage:
+				e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+				break;
+			case BindKind::Texture:
+				e.texture.sampleType = b.sampleType;
+				e.texture.viewDimension = b.viewDim;
+				break;
+			case BindKind::Sampler:
+			{
+				// non-filtering if paired texture is depth/int
+				bool nonFilter = false;
+				for (auto& t : sh->bindings)
+					if (t.kind == BindKind::Texture && t.group == group && t.binding + SAMPLER_BINDING_OFFSET == b.binding)
+						nonFilter = t.sampleType != WGPUTextureSampleType_Float;
+				e.sampler.type = nonFilter ? WGPUSamplerBindingType_NonFiltering : WGPUSamplerBindingType_Filtering;
+				break;
+			}
+			case BindKind::SamplerComparison:
+				e.sampler.type = WGPUSamplerBindingType_Comparison;
+				break;
+			}
+			entries.push_back(e);
+		}
+		WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		d.entryCount = entries.size();
+		d.entries = entries.data();
+		WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(m_device, &d);
+		m_bglCache[key] = bgl;
+		return bgl;
+	}
+
+	WGPUBindGroup CreateStageBindGroup(LatteDecompilerShader* shader, WebGPUShader* sh, uint32 group, WGPUShaderStage visibility)
+	{
+		if (!sh)
+			return nullptr;
+		std::vector<WGPUBindGroupEntry> entries;
+		uint32 texUnitBase = shader->shaderType == LatteConst::ShaderType::Vertex ? LATTE_CEMU_VS_TEX_UNIT_BASE : (shader->shaderType == LatteConst::ShaderType::Pixel ? LATTE_CEMU_PS_TEX_UNIT_BASE : LATTE_CEMU_GS_TEX_UNIT_BASE);
+		uint32 texRegBase = shader->shaderType == LatteConst::ShaderType::Vertex ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : (shader->shaderType == LatteConst::ShaderType::Pixel ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS : Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS);
+		sint32 texBase = shader->resourceMapping.getTextureBaseBindingPoint();
+		for (auto& b : sh->bindings)
+		{
+			if (b.group != group)
+				continue;
+			WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+			e.binding = b.binding;
+			if (b.kind == BindKind::Uniform || b.kind == BindKind::Storage)
+			{
+				e.buffer = m_uniformRing;
+				sint32 off = -1;
+				if ((sint32)b.binding == shader->resourceMapping.uniformVarsBufferBindingPoint)
+					off = UploadUniformVars(shader);
+				else
+				{
+					for (uint32 i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
+						if (shader->resourceMapping.uniformBuffersBindingPoint[i] == (sint32)b.binding)
+							off = UploadUniformBuffer(shader, i);
+				}
+				if (off < 0)
+					off = 0;
+				e.offset = (uint64)off;
+				e.size = UBO_BINDING_SIZE;
+			}
+			else
+			{
+				bool isSampler = b.kind != BindKind::Texture;
+				uint32 texBinding = isSampler ? b.binding - SAMPLER_BINDING_OFFSET : b.binding;
+				sint32 rel = texBase >= 0 ? (sint32)texBinding - texBase : -1;
+				LatteTextureView* view = nullptr;
+				sint32 relUnit = -1;
+				if (rel >= 0 && rel < shader->resourceMapping.getTextureCount())
+				{
+					relUnit = shader->resourceMapping.getRelativeTextureUnitFromRelativeBindingPoint(rel);
+					view = m_boundTextures[relUnit + texUnitBase];
+				}
+				// find the matching texture declaration for sampler/texture pairing
+				const WgslBinding* texDecl = &b;
+				if (isSampler)
+					for (auto& t : sh->bindings)
+						if (t.kind == BindKind::Texture && t.group == group && t.binding == texBinding)
+							texDecl = &t;
+				if (!isSampler)
+				{
+					WGPUTextureView tv = nullptr;
+					if (view)
+					{
+						auto* bt = (WebGPUTexture*)view->baseTexture;
+						bool compatible = (b.sampleType == WGPUTextureSampleType_Depth) == (bt->fi.kind == FormatInfo::Kind::Depth);
+						if (b.sampleType == WGPUTextureSampleType_Sint)
+							compatible = bt->fi.kind == FormatInfo::Kind::Sint;
+						else if (b.sampleType == WGPUTextureSampleType_Uint)
+							compatible = bt->fi.kind == FormatInfo::Kind::Uint;
+						else if (b.sampleType == WGPUTextureSampleType_Float)
+							compatible = bt->fi.kind == FormatInfo::Kind::Float;
+						if (compatible)
+						{
+							uint32 word4 = LatteGPUState.contextRegister[texRegBase + relUnit * 7 + 4];
+							tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4);
+						}
+					}
+					e.textureView = tv ? tv : GetDummyView(b.sampleType, b.viewDim);
+				}
+				else
+				{
+					bool comparison = b.kind == BindKind::SamplerComparison;
+					bool nonFiltering = texDecl->kind == BindKind::Texture && texDecl->sampleType != WGPUTextureSampleType_Float;
+					e.sampler = GetSampler(shader, relUnit >= 0 ? relUnit : 0, view ? (WebGPUTexture*)view->baseTexture : nullptr, comparison, nonFiltering);
+				}
+			}
+			entries.push_back(e);
+		}
+		WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		d.layout = GetBGL(sh, group, visibility);
+		d.entryCount = entries.size();
+		d.entries = entries.data();
+		return wgpuDeviceCreateBindGroup(m_device, &d);
+	}
+
+	static WGPUVertexFormat GetVertexFormat(Latte::E_HWFMT format, uint32& byteSize)
+	{
+		using H = Latte::E_HWFMT;
+		switch (format)
+		{
+		case H::HWFMT_32_32_32_32_FLOAT:
+		case H::HWFMT_32_32_32_32: byteSize = 16; return WGPUVertexFormat_Uint32x4;
+		case H::HWFMT_32_32_32_FLOAT:
+		case H::HWFMT_32_32_32: byteSize = 12; return WGPUVertexFormat_Uint32x3;
+		case H::HWFMT_32_32_FLOAT:
+		case H::HWFMT_32_32: byteSize = 8; return WGPUVertexFormat_Uint32x2;
+		case H::HWFMT_32_FLOAT:
+		case H::HWFMT_32:
+		case H::HWFMT_2_10_10_10: byteSize = 4; return WGPUVertexFormat_Uint32;
+		case H::HWFMT_8_8_8_8:
+		case H::HWFMT_8_8_8: byteSize = 4; return WGPUVertexFormat_Uint8x4;
+		case H::HWFMT_8_8: byteSize = 2; return WGPUVertexFormat_Uint8x2;
+		case H::HWFMT_8: byteSize = 1; return WGPUVertexFormat_Uint8;
+		case H::HWFMT_16_16_16_16:
+		case H::HWFMT_16_16_16_16_FLOAT:
+		case H::HWFMT_16_16_16:
+		case H::HWFMT_16_16_16_FLOAT: byteSize = 8; return WGPUVertexFormat_Uint16x4;
+		case H::HWFMT_16_16:
+		case H::HWFMT_16_16_FLOAT: byteSize = 4; return WGPUVertexFormat_Uint16x2;
+		case H::HWFMT_16:
+		case H::HWFMT_16_FLOAT: byteSize = 2; return WGPUVertexFormat_Uint16;
+		default: byteSize = 4; return WGPUVertexFormat_Uint32;
+		}
+	}
+
+	// reduce component count so the attribute fits into maxBytes (WebGPU requires offset + size <= stride)
+	static WGPUVertexFormat ShrinkVertexFormat(WGPUVertexFormat f, uint32 maxBytes, uint32& byteSize)
+	{
+		uint32 comp;
+		WGPUVertexFormat one, two, three, four;
+		switch (f)
+		{
+		case WGPUVertexFormat_Uint32: case WGPUVertexFormat_Uint32x2: case WGPUVertexFormat_Uint32x3: case WGPUVertexFormat_Uint32x4:
+			comp = 4; one = WGPUVertexFormat_Uint32; two = WGPUVertexFormat_Uint32x2; three = WGPUVertexFormat_Uint32x3; four = WGPUVertexFormat_Uint32x4; break;
+		case WGPUVertexFormat_Uint16: case WGPUVertexFormat_Uint16x2: case WGPUVertexFormat_Uint16x4:
+			comp = 2; one = WGPUVertexFormat_Uint16; two = WGPUVertexFormat_Uint16x2; three = two; four = WGPUVertexFormat_Uint16x4; break;
+		default:
+			comp = 1; one = WGPUVertexFormat_Uint8; two = WGPUVertexFormat_Uint8x2; three = two; four = WGPUVertexFormat_Uint8x4; break;
+		}
+		uint32 n = maxBytes / comp;
+		if (n == 0)
+		{
+			byteSize = 0;
+			return WGPUVertexFormat_Force32;
+		}
+		WGPUVertexFormat r = n >= 4 ? four : n == 3 ? three : n == 2 ? two : one;
+		byteSize = (n >= 4 ? 4 : (n == 3 && comp == 4) ? 3 : n >= 2 ? 2 : 1) * comp;
+		return r;
+	}
+
+	static WGPUBlendFactor GetBlendFactor(Latte::LATTE_CB_BLENDN_CONTROL::E_BLENDFACTOR f)
+	{
+		static const WGPUBlendFactor t[] = {
+			WGPUBlendFactor_Zero, WGPUBlendFactor_One, WGPUBlendFactor_Src, WGPUBlendFactor_OneMinusSrc, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha,
+			WGPUBlendFactor_DstAlpha, WGPUBlendFactor_OneMinusDstAlpha, WGPUBlendFactor_Dst, WGPUBlendFactor_OneMinusDst, WGPUBlendFactor_SrcAlphaSaturated,
+			WGPUBlendFactor_One, WGPUBlendFactor_One, WGPUBlendFactor_Constant, WGPUBlendFactor_OneMinusConstant, WGPUBlendFactor_Src1, WGPUBlendFactor_OneMinusSrc1,
+			WGPUBlendFactor_Src1Alpha, WGPUBlendFactor_OneMinusSrc1Alpha, WGPUBlendFactor_Constant, WGPUBlendFactor_OneMinusConstant};
+		uint32 i = (uint32)f;
+		return i < std::size(t) ? t[i] : WGPUBlendFactor_One;
+	}
+	static WGPUBlendOperation GetBlendOp(Latte::LATTE_CB_BLENDN_CONTROL::E_COMBINEFUNC f)
+	{
+		using C = Latte::LATTE_CB_BLENDN_CONTROL::E_COMBINEFUNC;
+		switch (f)
+		{
+		case C::SRC_MINUS_DST: return WGPUBlendOperation_Subtract;
+		case C::MIN_DST_SRC: return WGPUBlendOperation_Min;
+		case C::MAX_DST_SRC: return WGPUBlendOperation_Max;
+		case C::DST_MINUS_SRC: return WGPUBlendOperation_ReverseSubtract;
+		default: return WGPUBlendOperation_Add;
+		}
+	}
+	static WGPUCompareFunction GetCompare(uint32 f)
+	{
+		static const WGPUCompareFunction t[] = {WGPUCompareFunction_Never, WGPUCompareFunction_Less, WGPUCompareFunction_Equal, WGPUCompareFunction_LessEqual,
+												 WGPUCompareFunction_Greater, WGPUCompareFunction_NotEqual, WGPUCompareFunction_GreaterEqual, WGPUCompareFunction_Always};
+		return t[f & 7];
+	}
+	static WGPUStencilOperation GetStencilOp(uint32 op)
+	{
+		static const WGPUStencilOperation t[] = {WGPUStencilOperation_Keep, WGPUStencilOperation_Zero, WGPUStencilOperation_Replace, WGPUStencilOperation_IncrementClamp,
+												  WGPUStencilOperation_DecrementClamp, WGPUStencilOperation_Invert, WGPUStencilOperation_IncrementWrap, WGPUStencilOperation_DecrementWrap};
+		return t[op & 7];
+	}
+
+	struct PipelineBuild
+	{
+		bool ok = false;
+		WGPURenderPipeline pipeline = nullptr;
+		std::vector<uint32> vbSlotToLatteBuffer;
+	};
+	// vertex buffer slot of a pipeline. Layouts WebGPU can not express (unaligned offsets / stride) are
+	// repacked on the CPU from guest memory into the vertex ring at draw time.
+	struct RepackAttr
+	{
+		uint32 srcOffset, dstOffset, size;
+	};
+	struct SlotInfo
+	{
+		uint32 bufferIndex;
+		uint32 srcStride;
+		uint32 dstStride;
+		bool instance;
+		std::vector<RepackAttr> repack; // empty: bind the buffer cache directly
+	};
+	std::unordered_map<uint64, std::vector<SlotInfo>> m_pipelineSlots;
+	WGPUBuffer m_vertexRing = nullptr;
+	uint32 m_vertexRingPos = 0;
+	static constexpr uint32 VERTEX_RING_SIZE = 32 * 1024 * 1024;
+
+	WGPURenderPipeline GetPipeline(LatteFetchShader* fetchShader, LatteDecompilerShader* vs, LatteDecompilerShader* ps, WebGPUShader* wvs, WebGPUShader* wps, WGPUPrimitiveTopology topology, WGPUIndexFormat stripFormat, std::vector<SlotInfo>*& slots)
+	{
+		const uint32* regs = LatteGPUState.contextRegister;
+		// pipeline key
+		uint64 h = 0xcbf29ce484222325ull;
+		auto mix = [&](uint64 v) { h = (h ^ v) * 0x100000001b3ull; };
+		mix(wvs->uid);
+		mix(wps ? wps->uid : 0);
+		mix(fetchShader ? fetchShader->key : 0);
+		mix(topology);
+		mix(stripFormat);
+		mix(regs[Latte::REGADDR::CB_COLOR_CONTROL]);
+		mix(regs[Latte::REGADDR::CB_TARGET_MASK]);
+		for (int i = 0; i < 8; i++)
+			mix(regs[Latte::REGADDR::CB_BLEND0_CONTROL + i]);
+		mix(regs[Latte::REGADDR::DB_DEPTH_CONTROL]);
+		mix(regs[mmDB_STENCILREFMASK] & 0xFFFF00);
+		mix(regs[mmDB_STENCILREFMASK_BF] & 0xFFFF00);
+		mix(regs[Latte::REGADDR::PA_SU_SC_MODE_CNTL]);
+		if (fetchShader)
+			for (auto& bg : fetchShader->bufferGroups)
+				mix(regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + bg.attributeBufferIndex * 7 + 2]);
+		WebGPUFBO* fbo = m_boundFBO;
+		for (int i = 0; i < 8; i++)
+			mix(fbo && fbo->colorBuffer[i].texture ? (uint64)((WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture)->fi.format : 0);
+		mix(fbo && fbo->depthBuffer.texture ? (uint64)((WebGPUTexture*)fbo->depthBuffer.texture->baseTexture)->fi.format : 0);
+
+		auto it = m_pipelines.find(h);
+		if (it != m_pipelines.end())
+		{
+			slots = &m_pipelineSlots[h];
+			return it->second;
+		}
+		WgrScopedTimer _t(m_tPipeline);
+		m_newPipelines++;
+
+		// vertex layout
+		std::vector<WGPUVertexBufferLayout> vbl;
+		std::vector<std::vector<WGPUVertexAttribute>> attrs;
+		std::vector<SlotInfo> slotMap;
+		bool valid = true;
+		if (fetchShader)
+		{
+			attrs.reserve(fetchShader->bufferGroups.size());
+			for (auto& bg : fetchShader->bufferGroups)
+			{
+				std::vector<WGPUVertexAttribute> a;
+				std::vector<uint32> attrSizes;
+				bool instance = false;
+				bool needRepack = false;
+				uint32 stride = (regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + bg.attributeBufferIndex * 7 + 2] >> 11) & 0xFFFF;
+				for (sint32 j = 0; j < bg.attribCount; j++)
+				{
+					auto& at = bg.attrib[j];
+					sint32 loc = vs->resourceMapping.attributeMapping[at.semanticId];
+					if (loc < 0)
+						continue;
+					WGPUVertexAttribute va = WGPU_VERTEX_ATTRIBUTE_INIT;
+					uint32 byteSize;
+					va.format = GetVertexFormat(at.format, byteSize);
+					if (stride != 0 && at.offset + byteSize > stride)
+						va.format = ShrinkVertexFormat(va.format, stride > at.offset ? stride - at.offset : 0, byteSize);
+					if (va.format == WGPUVertexFormat_Force32)
+						continue; // attribute lies entirely outside the vertex
+					va.offset = at.offset;
+					va.shaderLocation = loc;
+					if ((at.offset % std::min<uint32>(4, byteSize)) != 0)
+						needRepack = true;
+					if (at.fetchType == LatteConst::INSTANCE_DATA)
+						instance = true;
+					a.push_back(va);
+					attrSizes.push_back(byteSize);
+				}
+				if (a.empty())
+					continue;
+				if (stride % 4 != 0)
+					needRepack = true;
+				SlotInfo si{(uint32)bg.attributeBufferIndex, stride, stride, instance, {}};
+				if (needRepack)
+				{
+					// tightly pack each attribute at a 4 byte aligned offset
+					uint32 dst = 0;
+					for (size_t k = 0; k < a.size(); k++)
+					{
+						si.repack.push_back({(uint32)a[k].offset, dst, attrSizes[k]});
+						a[k].offset = dst;
+						dst += AlignUp(attrSizes[k], 4);
+					}
+					si.dstStride = std::max<uint32>(dst, 4);
+					if (stride == 0)
+						si.dstStride = 0;
+				}
+				attrs.push_back(std::move(a));
+				WGPUVertexBufferLayout l = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+				l.arrayStride = si.dstStride;
+				l.stepMode = instance ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+				l.attributeCount = attrs.back().size();
+				l.attributes = attrs.back().data();
+				vbl.push_back(l);
+				slotMap.push_back(std::move(si));
+			}
+		}
+		if (!valid || vbl.size() > 8)
+		{
+			LogErr("unsupported vertex layout (more than 8 buffers)");
+			m_pipelines[h] = nullptr;
+			return nullptr;
+		}
+
+		// color targets
+		WGPUColorTargetState targets[8];
+		WGPUBlendState blends[8];
+		uint32 targetCount = 0;
+		uint32 colorControl = regs[Latte::REGADDR::CB_COLOR_CONTROL];
+		uint32 blendEnableMask = (colorControl >> 8) & 0xFF;
+		uint32 targetMask = regs[Latte::REGADDR::CB_TARGET_MASK];
+		uint32 psOutMask = ps ? ps->pixelColorOutputMask : 0;
+		for (int i = 0; i < 8; i++)
+		{
+			targets[i] = WGPU_COLOR_TARGET_STATE_INIT;
+			targets[i].format = WGPUTextureFormat_Undefined;
+			if (!fbo || !fbo->colorBuffer[i].texture)
+				continue;
+			auto* bt = (WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture;
+			targets[i].format = bt->fi.format;
+			if (wps && wps->outputKind[i])
+			{
+				char want = bt->fi.kind == FormatInfo::Kind::Uint ? 'u' : bt->fi.kind == FormatInfo::Kind::Sint ? 'i' : 'f';
+				if (want != wps->outputKind[i])
+				{
+					LogErr(fmt::format("skipping draw: PS output {} type '{}' does not match target format {}", i, wps->outputKind[i], (int)bt->fi.format));
+					m_pipelines[h] = nullptr;
+					return nullptr;
+				}
+			}
+			uint32 m = (targetMask >> (i * 4)) & 0xF;
+			if (((psOutMask >> i) & 1) == 0)
+				m = 0;
+			targets[i].writeMask = m;
+			if (((blendEnableMask >> i) & 1) && bt->fi.kind == FormatInfo::Kind::Float && bt->fi.format != WGPUTextureFormat_R32Float && bt->fi.format != WGPUTextureFormat_RG32Float && bt->fi.format != WGPUTextureFormat_RGBA32Float)
+			{
+				Latte::LATTE_CB_BLENDN_CONTROL bc;
+				bc = (Latte::LATTE_CB_BLENDN_CONTROL&)regs[Latte::REGADDR::CB_BLEND0_CONTROL + i];
+				blends[i].color.operation = GetBlendOp(bc.get_COLOR_COMB_FCN());
+				blends[i].color.srcFactor = GetBlendFactor(bc.get_COLOR_SRCBLEND());
+				blends[i].color.dstFactor = GetBlendFactor(bc.get_COLOR_DSTBLEND());
+				if (bc.get_SEPARATE_ALPHA_BLEND())
+				{
+					blends[i].alpha.operation = GetBlendOp(bc.get_ALPHA_COMB_FCN());
+					blends[i].alpha.srcFactor = GetBlendFactor(bc.get_ALPHA_SRCBLEND());
+					blends[i].alpha.dstFactor = GetBlendFactor(bc.get_ALPHA_DSTBLEND());
+				}
+				else
+					blends[i].alpha = blends[i].color;
+				auto fixAlpha = [](WGPUBlendFactor f) {
+					// src/dst color factors are not valid for the alpha component in WebGPU? (they are) keep as is
+					return f;
+				};
+				blends[i].alpha.srcFactor = fixAlpha(blends[i].alpha.srcFactor);
+				if (blends[i].color.operation == WGPUBlendOperation_Min || blends[i].color.operation == WGPUBlendOperation_Max)
+					blends[i].color.srcFactor = blends[i].color.dstFactor = WGPUBlendFactor_One;
+				if (blends[i].alpha.operation == WGPUBlendOperation_Min || blends[i].alpha.operation == WGPUBlendOperation_Max)
+					blends[i].alpha.srcFactor = blends[i].alpha.dstFactor = WGPUBlendFactor_One;
+				targets[i].blend = &blends[i];
+			}
+			targetCount = i + 1;
+		}
+
+		// depth stencil
+		WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+		bool hasDepth = fbo && fbo->depthBuffer.texture;
+		if (hasDepth)
+		{
+			auto* dt = (WebGPUTexture*)fbo->depthBuffer.texture->baseTexture;
+			ds.format = dt->fi.format;
+			uint32 dc = regs[Latte::REGADDR::DB_DEPTH_CONTROL];
+			bool depthEnable = (dc >> 1) & 1;
+			bool depthWrite = (dc >> 2) & 1;
+			uint32 depthFunc = (dc >> 4) & 7;
+			ds.depthWriteEnabled = (depthEnable && depthWrite) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+			ds.depthCompare = depthEnable ? GetCompare(depthFunc) : WGPUCompareFunction_Always;
+			bool stencilEnable = dc & 1;
+			bool backfaceEnable = (dc >> 7) & 1;
+			if (stencilEnable && dt->fi.hasStencil)
+			{
+				ds.stencilFront.compare = GetCompare((dc >> 8) & 7);
+				ds.stencilFront.failOp = GetStencilOp((dc >> 11) & 7);
+				ds.stencilFront.passOp = GetStencilOp((dc >> 14) & 7);
+				ds.stencilFront.depthFailOp = GetStencilOp((dc >> 17) & 7);
+				if (backfaceEnable)
+				{
+					ds.stencilBack.compare = GetCompare((dc >> 20) & 7);
+					ds.stencilBack.failOp = GetStencilOp((dc >> 23) & 7);
+					ds.stencilBack.passOp = GetStencilOp((dc >> 26) & 7);
+					ds.stencilBack.depthFailOp = GetStencilOp((dc >> 29) & 7);
+				}
+				else
+					ds.stencilBack = ds.stencilFront;
+				uint32 srm = regs[mmDB_STENCILREFMASK];
+				ds.stencilReadMask = (srm >> 8) & 0xFF;
+				ds.stencilWriteMask = (srm >> 16) & 0xFF;
+			}
+			else
+			{
+				ds.stencilReadMask = 0;
+				ds.stencilWriteMask = 0;
+			}
+		}
+
+		// rasterizer
+		uint32 sc = regs[Latte::REGADDR::PA_SU_SC_MODE_CNTL];
+		bool cullFront = sc & 1;
+		bool cullBack = (sc >> 1) & 1;
+		bool frontCW = (sc >> 2) & 1;
+
+		WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		WGPUBindGroupLayout bgls[2] = {GetBGL(wvs, 0, WGPUShaderStage_Vertex), wps ? GetBGL(wps, 1, WGPUShaderStage_Fragment) : m_emptyBGL};
+		pld.bindGroupLayoutCount = 2;
+		pld.bindGroupLayouts = bgls;
+		WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(m_device, &pld);
+
+		WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+		rpd.layout = pl;
+		rpd.vertex.module = wvs->module;
+		rpd.vertex.entryPoint = SV("main");
+		rpd.vertex.bufferCount = vbl.size();
+		rpd.vertex.buffers = vbl.data();
+		rpd.primitive.topology = topology;
+		rpd.primitive.stripIndexFormat = stripFormat;
+		rpd.primitive.frontFace = frontCW ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
+		rpd.primitive.cullMode = (cullFront && cullBack) ? WGPUCullMode_None : cullFront ? WGPUCullMode_Front : cullBack ? WGPUCullMode_Back : WGPUCullMode_None;
+		if (hasDepth)
+			rpd.depthStencil = &ds;
+		WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+		if (wps && wps->module)
+		{
+			fs.module = wps->module;
+			uint32 missing = wps->ioMask & ~wvs->ioMask;
+			if (missing)
+			{
+				// GPU7/Vulkan tolerate PS inputs the VS does not write, WebGPU does not
+				auto vit = wps->variants.find(missing);
+				if (vit == wps->variants.end())
+				{
+					std::string v = RemoveFragmentInputs(wps->wgsl, missing);
+					vit = wps->variants.emplace(missing, CreateModule(v, "latte_psvariant")).first;
+				}
+				fs.module = vit->second;
+			}
+			fs.entryPoint = SV("main");
+			fs.targetCount = targetCount;
+			fs.targets = targets;
+			rpd.fragment = &fs;
+		}
+		// compile asynchronously: draws using this pipeline are skipped until it is ready (like Cemu's async
+		// shader compilation). Errors arrive through the callback, so invalid pipelines never reach a command buffer.
+		struct PendingCtx
+		{
+			WebGPURenderer* r;
+			uint64 key;
+		};
+		WGPUCreateRenderPipelineAsyncCallbackInfo acb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+		acb.mode = WGPUCallbackMode_AllowSpontaneous;
+		acb.userdata1 = new PendingCtx{this, h};
+		acb.callback = [](WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline pipeline, WGPUStringView msg, void* ud, void*) {
+			auto* ctx = (PendingCtx*)ud;
+			if (status == WGPUCreatePipelineAsyncStatus_Success)
+				ctx->r->m_pipelines[ctx->key] = pipeline;
+			else
+			{
+				LogErr(fmt::format("pipeline creation: {}", std::string_view(msg.data, msg.length == WGPU_STRLEN ? strlen(msg.data) : msg.length)));
+				if (pipeline)
+					wgpuRenderPipelineRelease(pipeline);
+			}
+			ctx->r->m_pendingPipelines--;
+			delete ctx;
+		};
+		m_pendingPipelines++;
+		wgpuDeviceCreateRenderPipelineAsync(m_device, &rpd, acb);
+		wgpuPipelineLayoutRelease(pl);
+		WGPURenderPipeline p = nullptr; // not ready yet
+		m_pipelines[h] = nullptr;
+		m_pipelineSlots[h] = slotMap;
+		slots = &m_pipelineSlots[h];
+		return p;
+	}
+
+	void draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext) override
+	{
+		WgrScopedTimer _t(m_tDraw);
+		m_reportDraws++;
+		if ((m_reportDraws & 63) == 0)
+			ReportTimers();
+		m_drawCount++;
+		if (m_drawSequenceSkip || !m_device)
+			return;
+		if (LatteGPUState.contextNew.GetSpecialStateValues()[8] != 0)
+		{
+			LatteDraw_handleSpecialState8_clearAsDepth();
+			return;
+		}
+		if (LatteGPUState.contextNew.GetSpecialStateValues()[5] != 0)
+			return;
+		LattePrimitiveMode primitiveMode = LatteGPUState.contextNew.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
+		if (primitiveMode == LattePrimitiveMode::RECTS)
+			return; // todo: RECT fallback
+
+		LatteDecompilerShader* vs = LatteSHRC_GetActiveVertexShader();
+		LatteDecompilerShader* ps = LatteSHRC_GetActivePixelShader();
+		LatteDecompilerShader* gs = LatteSHRC_GetActiveGeometryShader();
+		LatteFetchShader* fetchShader = LatteSHRC_GetActiveFetchShader();
+		if (!vs || gs)
+			return;
+		auto* wvs = (WebGPUShader*)vs->shader;
+		auto* wps = ps ? (WebGPUShader*)ps->shader : nullptr;
+		if (!wvs || !wvs->module || (ps && (!wps || !wps->module)))
+			return;
+		if (!m_boundFBO || !IsFBORenderable(m_boundFBO))
+			return;
+		if (m_rtStatsEnabled)
+		{
+			uint64 key = 0;
+			if (m_boundFBO->colorBuffer[0].texture)
+			{
+				auto* bt = (WebGPUTexture*)m_boundFBO->colorBuffer[0].texture->baseTexture;
+				key = ((uint64)bt->fi.format << 40) | ((uint64)bt->width << 20) | bt->height;
+			}
+			if (m_boundFBO->depthBuffer.texture)
+				key |= 1ull << 63;
+			m_rtStats[key]++;
+			// debug: remember the last color buffer of the requested format (shown instead of the TV image)
+			if (!m_debugShow.empty() && m_boundFBO->colorBuffer[0].texture)
+			{
+				auto* bt = (WebGPUTexture*)m_boundFBO->colorBuffer[0].texture->baseTexture;
+				for (auto& d : m_debugShow)
+					if ((uint32)bt->fi.format == d.format && bt->width == d.width && bt->tex != d.tex)
+					{
+						if (d.tex)
+							wgpuTextureRelease(d.tex);
+						d.tex = bt->tex;
+						wgpuTextureAddRef(d.tex);
+					}
+			}
+		}
+
+		// indices
+		Renderer::INDEX_TYPE hostIndexType;
+		uint32 hostIndexCount;
+		uint32 indexMax = 0;
+		Renderer::IndexAllocation indexAllocation{};
+		LatteIndices_decode(memory_getPointerFromVirtualOffset(indexDataMPTR), indexType, count, primitiveMode, indexMax, hostIndexType, hostIndexCount, indexAllocation);
+
+		uint8 stageUniformModifiedMask = 0;
+		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
+
+		WGPUPrimitiveTopology topology;
+		bool needsFanConversion = false;
+		switch (primitiveMode)
+		{
+		case LattePrimitiveMode::POINTS: topology = WGPUPrimitiveTopology_PointList; break;
+		case LattePrimitiveMode::LINES: topology = WGPUPrimitiveTopology_LineList; break;
+		case LattePrimitiveMode::LINE_STRIP: topology = WGPUPrimitiveTopology_LineStrip; break;
+		case LattePrimitiveMode::TRIANGLE_STRIP: topology = WGPUPrimitiveTopology_TriangleStrip; break;
+		case LattePrimitiveMode::TRIANGLE_FAN: topology = WGPUPrimitiveTopology_TriangleList; needsFanConversion = true; break;
+		default: topology = WGPUPrimitiveTopology_TriangleList; break;
+		}
+
+		// index buffer (converted fans become a U32 index list)
+		uint32 drawIndexCount = hostIndexCount;
+		WGPUIndexFormat indexFormat = WGPUIndexFormat_Undefined;
+		uint32 indexOffset = 0;
+		bool indexed = hostIndexType != INDEX_TYPE::NONE;
+		std::vector<uint32> fanIndices;
+		if (needsFanConversion)
+		{
+			uint32 n = indexed ? hostIndexCount : count;
+			auto idx = [&](uint32 i) -> uint32 {
+				if (!indexed)
+					return i;
+				return hostIndexType == INDEX_TYPE::U16 ? ((uint16*)indexAllocation.mem)[i] : ((uint32*)indexAllocation.mem)[i];
+			};
+			for (uint32 i = 2; i < n; i++)
+			{
+				fanIndices.push_back(idx(0));
+				fanIndices.push_back(idx(i - 1));
+				fanIndices.push_back(idx(i));
+			}
+			if (fanIndices.empty())
+				return;
+			uint32 bytes = fanIndices.size() * 4;
+			indexOffset = AlignUp(m_indexRingPos, 4);
+			if (indexOffset + bytes > INDEX_RING_SIZE)
+			{
+				Submit();
+				indexOffset = 0;
+				m_indexRingGeneration++;
+			}
+			m_indexRingPos = indexOffset + bytes;
+			wgpuQueueWriteBuffer(m_queue, m_indexRing, indexOffset, fanIndices.data(), bytes);
+			indexFormat = WGPUIndexFormat_Uint32;
+			drawIndexCount = fanIndices.size();
+			indexed = true;
+		}
+		else if (indexed)
+		{
+			indexFormat = hostIndexType == INDEX_TYPE::U16 ? WGPUIndexFormat_Uint16 : WGPUIndexFormat_Uint32;
+			indexOffset = GetIndexOffset(indexAllocation);
+		}
+		WGPUIndexFormat stripFormat = (topology == WGPUPrimitiveTopology_TriangleStrip || topology == WGPUPrimitiveTopology_LineStrip) && indexed ? indexFormat : WGPUIndexFormat_Undefined;
+
+		std::vector<SlotInfo>* slots = nullptr;
+		WGPURenderPipeline pipeline = GetPipeline(fetchShader, vs, ps, wvs, wps, topology, stripFormat, slots);
+		if (!pipeline)
+			return;
+
+		WGPUBindGroup bgVS = CreateStageBindGroup(vs, wvs, 0, WGPUShaderStage_Vertex);
+		WGPUBindGroup bgPS = ps ? CreateStageBindGroup(ps, wps, 1, WGPUShaderStage_Fragment) : nullptr;
+
+		BeginPassForFBO(m_boundFBO);
+		wgpuRenderPassEncoderSetPipeline(m_pass, pipeline);
+		if (bgVS)
+			wgpuRenderPassEncoderSetBindGroup(m_pass, 0, bgVS, 0, nullptr);
+		if (bgPS)
+			wgpuRenderPassEncoderSetBindGroup(m_pass, 1, bgPS, 0, nullptr);
+		else
+		{
+			WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+			d.layout = m_emptyBGL;
+			bgPS = wgpuDeviceCreateBindGroup(m_device, &d);
+			wgpuRenderPassEncoderSetBindGroup(m_pass, 1, bgPS, 0, nullptr);
+		}
+		for (size_t s = 0; slots && s < slots->size(); s++)
+		{
+			SlotInfo& si = (*slots)[s];
+			auto& vb = m_vertexBindings[si.bufferIndex];
+			if (!vb.valid)
+				continue;
+			if (si.repack.empty() && (vb.offset & 3) == 0)
+			{
+				wgpuRenderPassEncoderSetVertexBuffer(m_pass, s, m_bufferCache, vb.offset, std::min<uint64>(vb.size, (uint64)m_bufferCacheSize - vb.offset));
+				continue;
+			}
+			// repack / realign from guest memory
+			const uint32* regs = LatteGPUState.contextRegister;
+			MPTR addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + si.bufferIndex * 7 + 0];
+			uint32 size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + si.bufferIndex * 7 + 1] + 1;
+			if (addr == MPTR_NULL)
+				continue;
+			const uint8* src = (const uint8*)memory_getPointerFromPhysicalOffset(addr);
+			uint32 bytes;
+			if (si.repack.empty())
+			{
+				bytes = AlignUp(size, 4);
+				m_uploadBuffer.assign(src, src + size);
+				m_uploadBuffer.resize(bytes, 0);
+			}
+			else
+			{
+				uint32 n = si.srcStride ? size / si.srcStride : 1;
+				n = std::min<uint32>(n, VERTEX_RING_SIZE / 2 / std::max<uint32>(si.dstStride, 4));
+				bytes = std::max<uint32>(n * si.dstStride, 4);
+				m_uploadBuffer.assign(bytes, 0);
+				for (uint32 v = 0; v < n; v++)
+					for (auto& ra : si.repack)
+					{
+						uint32 so = v * si.srcStride + ra.srcOffset;
+						uint32 len = std::min<uint32>(ra.size, so < size ? size - so : 0);
+						memcpy(m_uploadBuffer.data() + v * si.dstStride + ra.dstOffset, src + so, len);
+					}
+			}
+			if (bytes > VERTEX_RING_SIZE)
+				continue;
+			uint32 off = AlignUp(m_vertexRingPos, 4);
+			if (off + bytes > VERTEX_RING_SIZE)
+			{
+				EndPass();
+				Submit();
+				BeginPassForFBO(m_boundFBO);
+				wgpuRenderPassEncoderSetPipeline(m_pass, pipeline);
+				if (bgVS)
+					wgpuRenderPassEncoderSetBindGroup(m_pass, 0, bgVS, 0, nullptr);
+				wgpuRenderPassEncoderSetBindGroup(m_pass, 1, bgPS, 0, nullptr);
+				m_vertexRingPos = 0;
+				s = (size_t)-1; // ring wrapped: restart binding all slots in the new pass
+				continue;
+			}
+			m_vertexRingPos = off + bytes;
+			wgpuQueueWriteBuffer(m_queue, m_vertexRing, off, m_uploadBuffer.data(), bytes);
+			wgpuRenderPassEncoderSetVertexBuffer(m_pass, s, m_vertexRing, off, bytes);
+		}
+		// viewport / scissor clamped to the attachment size
+		Vector2i rtSize((sint32)m_passW, (sint32)m_passH);
+		float vx = m_viewport[0], vy = m_viewport[1], vw = m_viewport[2], vh = m_viewport[3];
+		float vmin = std::clamp(m_viewport[4], 0.0f, 1.0f), vmax = std::clamp(m_viewport[5], 0.0f, 1.0f);
+		if (vmin > vmax)
+			std::swap(vmin, vmax);
+		if (vw <= 0 || vh <= 0)
+			return;
+		wgpuRenderPassEncoderSetViewport(m_pass, vx, vy, vw, vh, vmin, vmax);
+		sint32 sx = std::clamp(m_scissor[0], 0, rtSize.x), sy = std::clamp(m_scissor[1], 0, rtSize.y);
+		sint32 sw = std::clamp(m_scissor[2], 0, rtSize.x - sx), sh = std::clamp(m_scissor[3], 0, rtSize.y - sy);
+		wgpuRenderPassEncoderSetScissorRect(m_pass, sx, sy, sw, sh);
+		uint32 srm = LatteGPUState.contextRegister[mmDB_STENCILREFMASK];
+		wgpuRenderPassEncoderSetStencilReference(m_pass, srm & 0xFF);
+		WGPUColor bc = {
+			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_RED], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_GREEN],
+			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_BLUE], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_ALPHA]};
+		wgpuRenderPassEncoderSetBlendConstant(m_pass, &bc);
+		if (indexed)
+		{
+			wgpuRenderPassEncoderSetIndexBuffer(m_pass, m_indexRing, indexFormat, indexOffset, WGPU_WHOLE_SIZE);
+			wgpuRenderPassEncoderDrawIndexed(m_pass, drawIndexCount, instanceCount, 0, baseVertex, baseInstance);
+		}
+		else
+			wgpuRenderPassEncoderDraw(m_pass, count, instanceCount, baseVertex, baseInstance);
+		m_submittedDraws++;
+		if (bgVS)
+			wgpuBindGroupRelease(bgVS);
+		if (bgPS)
+			wgpuBindGroupRelease(bgPS);
+	}
+
+	// index allocations may be reused by LatteIndices' cache across many draws, after the ring wrapped.
+	// Each one remembers the ring generation it was uploaded in and is re-uploaded when stale.
+	struct IndexAllocInfo
+	{
+		uint32 size;
+		uint32 offset;
+		uint64 generation;
+	};
+	uint64 m_indexRingGeneration = 1;
+
+	IndexAllocation indexData_reserveIndexMemory(uint32 size) override
+	{
+		IndexAllocation a;
+		a.mem = malloc(AlignUp(size, 4) + 4);
+		a.rendererInternal = new IndexAllocInfo{AlignUp(size, 4), 0, 0};
+		return a;
+	}
+	void indexData_releaseIndexMemory(IndexAllocation& allocation) override
+	{
+		free(allocation.mem);
+		delete (IndexAllocInfo*)allocation.rendererInternal;
+	}
+	void indexData_uploadIndexMemory(IndexAllocation& allocation) override
+	{
+		auto* info = (IndexAllocInfo*)allocation.rendererInternal;
+		uint32 off = AlignUp(m_indexRingPos, 4);
+		if (off + info->size > INDEX_RING_SIZE)
+		{
+			Submit();
+			off = 0;
+			m_indexRingGeneration++;
+		}
+		m_indexRingPos = off + info->size;
+		wgpuQueueWriteBuffer(m_queue, m_indexRing, off, allocation.mem, info->size);
+		info->offset = off;
+		info->generation = m_indexRingGeneration;
+	}
+	uint32 GetIndexOffset(IndexAllocation& allocation)
+	{
+		auto* info = (IndexAllocInfo*)allocation.rendererInternal;
+		if (info->generation != m_indexRingGeneration)
+			indexData_uploadIndexMemory(allocation);
+		return info->offset;
+	}
+
+	LatteQueryObject* occlusionQuery_create() override { return new WebGPUQuery(); }
+	void occlusionQuery_destroy(LatteQueryObject* queryObj) override { delete queryObj; }
+	void occlusionQuery_flush() override {}
+	void occlusionQuery_updateState() override {}
+};
+
+// ------------------------------------------------------------------------------------ texture impl
+
+WebGPUTexture::~WebGPUTexture()
+{
+	// only release: the texture may still be referenced by recorded or in-flight commands,
+	// WebGPU keeps it alive until those are done
+	if (tex)
+		wgpuTextureRelease(tex);
+}
+
+void WebGPUTexture::AllocateOnHost()
+{
+	if (!s_wgr || !s_wgr->m_device)
+		return;
+	if (fi.blockSize == 4 && !s_wgr->m_hasBC)
+	{
+		LogErr("BC textures not supported by this device");
+		return;
+	}
+	WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+	td.format = fi.format;
+	uint32 w = std::max<uint32>(1, width), h = std::max<uint32>(1, height);
+	if (fi.blockSize == 4)
+	{
+		w = (w + 3) & ~3u;
+		h = (h + 3) & ~3u;
+	}
+	td.size = {w, h, std::max<uint32>(1, depth)};
+	switch (dim)
+	{
+	case Latte::E_DIM::DIM_3D:
+		hostDim = WGPUTextureDimension_3D;
+		break;
+	case Latte::E_DIM::DIM_1D:
+		hostDim = WGPUTextureDimension_1D; // WebGPU 1D textures: single mip, single layer, not renderable
+		break;
+	default:
+		hostDim = WGPUTextureDimension_2D;
+		break;
+	}
+	td.dimension = hostDim;
+	hostDepthOrLayers = td.size.depthOrArrayLayers;
+	uint32 maxMips = 1;
+	for (uint32 s = std::max(w, h); s > 1; s >>= 1)
+		maxMips++;
+	td.mipLevelCount = std::clamp<uint32>(mipLevels, 1, maxMips);
+	if (hostDim == WGPUTextureDimension_1D)
+	{
+		td.size = {w, 1, 1};
+		td.mipLevelCount = 1;
+	}
+	td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+	if (fi.renderable && hostDim == WGPUTextureDimension_2D)
+		td.usage |= WGPUTextureUsage_RenderAttachment;
+	WGPUTextureFormat viewFormats[2] = {fi.format, StripSrgb(fi.format)};
+	if (viewFormats[1] != viewFormats[0])
+	{
+		td.viewFormatCount = 2;
+		td.viewFormats = viewFormats;
+	}
+	tex = wgpuDeviceCreateTexture(s_wgr->m_device, &td);
+}
+
+LatteTextureView* WebGPUTexture::CreateView(Latte::E_DIM dim, Latte::E_GX2SURFFMT format, sint32 firstMip, sint32 mipCount, sint32 firstSlice, sint32 sliceCount)
+{
+	return new WebGPUTextureView(this, dim, format, firstMip, mipCount, firstSlice, sliceCount);
+}
+
+WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord)
+{
+	auto* t = (WebGPUTexture*)baseTexture;
+	if (!t->tex)
+		return nullptr;
+	uint32 sw = s_wgr->m_hasSwizzle ? (swizzleWord & 0x0FFF0000) : 0;
+	uint64 key = ((uint64)viewDim << 32) | sw;
+	auto it = m_views.find(key);
+	if (it != m_views.end())
+		return it->second;
+	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+	vd.format = t->fi.format;
+	vd.baseMipLevel = std::min<uint32>(firstMip, 15);
+	uint32 texMips = wgpuTextureGetMipLevelCount(t->tex);
+	vd.baseMipLevel = std::min<uint32>(vd.baseMipLevel, texMips - 1);
+	vd.mipLevelCount = std::clamp<uint32>(numMip, 1, texMips - vd.baseMipLevel);
+	uint32 layers = t->hostDim == WGPUTextureDimension_3D ? 1 : t->hostDepthOrLayers;
+	vd.aspect = t->fi.isDepth ? WGPUTextureAspect_DepthOnly : WGPUTextureAspect_All;
+	WGPUTextureViewDimension d = viewDim;
+	// the view must have exactly the dimension the shader declares, otherwise the bind group is invalid
+	bool compatible;
+	if (t->hostDim == WGPUTextureDimension_3D)
+		compatible = d == WGPUTextureViewDimension_3D;
+	else if (t->hostDim == WGPUTextureDimension_1D)
+		compatible = d == WGPUTextureViewDimension_1D;
+	else
+		compatible = d != WGPUTextureViewDimension_3D && d != WGPUTextureViewDimension_1D;
+	if (!compatible)
+		return nullptr;
+	vd.dimension = d;
+	uint32 base = std::min<uint32>(firstSlice, layers - 1);
+	switch (d)
+	{
+	case WGPUTextureViewDimension_2D:
+		vd.baseArrayLayer = base;
+		vd.arrayLayerCount = 1;
+		break;
+	case WGPUTextureViewDimension_2DArray:
+		vd.baseArrayLayer = base;
+		vd.arrayLayerCount = std::clamp<uint32>(numSlice, 1, layers - base);
+		break;
+	case WGPUTextureViewDimension_Cube:
+		if (layers < 6)
+			return nullptr;
+		vd.baseArrayLayer = std::min<uint32>(base, layers - 6);
+		vd.arrayLayerCount = 6;
+		break;
+	case WGPUTextureViewDimension_CubeArray:
+		if (layers < 6)
+			return nullptr;
+		vd.baseArrayLayer = 0;
+		vd.arrayLayerCount = (layers / 6) * 6;
+		break;
+	default:
+		vd.baseArrayLayer = 0;
+		vd.arrayLayerCount = 1;
+		break;
+	}
+	WGPUTextureComponentSwizzleDescriptor swz = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
+	if (sw)
+	{
+		static const WGPUComponentSwizzle tbl[8] = {WGPUComponentSwizzle_R, WGPUComponentSwizzle_G, WGPUComponentSwizzle_B, WGPUComponentSwizzle_A,
+													WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_One, WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_Zero};
+		swz.swizzle.r = tbl[(sw >> 16) & 7];
+		swz.swizzle.g = tbl[(sw >> 19) & 7];
+		swz.swizzle.b = tbl[(sw >> 22) & 7];
+		swz.swizzle.a = tbl[(sw >> 25) & 7];
+		vd.nextInChain = &swz.chain;
+	}
+	WGPUTextureView v = wgpuTextureCreateView(t->tex, &vd);
+	m_views[key] = v;
+	return v;
+}
+
+WGPUTextureView WebGPUTextureView::GetRenderTargetView()
+{
+	if (m_rtView)
+		return m_rtView;
+	auto* t = (WebGPUTexture*)baseTexture;
+	if (!t->tex || !t->fi.renderable || t->hostDim != WGPUTextureDimension_2D)
+		return nullptr;
+	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+	vd.format = t->fi.format;
+	vd.dimension = WGPUTextureViewDimension_2D;
+	uint32 texMips = wgpuTextureGetMipLevelCount(t->tex);
+	vd.baseMipLevel = std::min<uint32>(firstMip, texMips - 1);
+	vd.mipLevelCount = 1;
+	vd.baseArrayLayer = std::min<uint32>(firstSlice, t->hostDepthOrLayers - 1);
+	vd.arrayLayerCount = 1;
+	m_rtView = wgpuTextureCreateView(t->tex, &vd);
+	return m_rtView;
+}
+
+// ------------------------------------------------------------------------------------ entry points
+
+void WebCreateWebGPURenderer()
+{
+	g_renderer = std::make_unique<WebGPURenderer>();
+}
+
+uint64 WebGetWebGPURendererStats(uint64& draws)
+{
+	if (!s_wgr)
+		return 0;
+	draws = s_wgr->m_submittedDraws;
+	return s_wgr->m_swapCount;
+}

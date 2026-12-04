@@ -1,0 +1,225 @@
+// Cemu web entry point.
+// Usage (node, NODERAWFS build):  node cemu_node.js <path-to-game-folder-or-rpx>
+// In the browser, the page calls callMain([path]) after the game was imported into the virtual FS.
+#include "interface/WindowSystem.h"
+#include "util/crypto/aes128.h"
+#include "Cafe/CafeSystem.h"
+#include "Cafe/TitleList/TitleList.h"
+#include "Cafe/TitleList/SaveList.h"
+#include "Cafe/TitleList/TitleInfo.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
+#include "Cafe/HW/Espresso/PPCState.h"
+#include "config/CemuConfig.h"
+#include "config/ActiveSettings.h"
+#include "config/LaunchSettings.h"
+#include "input/InputManager.h"
+#include "audio/IAudioAPI.h"
+#include "audio/IAudioInputAPI.h"
+#include "Common/ExceptionHandler/ExceptionHandler.h"
+#include <emscripten.h>
+
+std::atomic_bool g_isGPUInitFinished = false;
+std::atomic<uint64> g_webGuestCycles{0};
+extern std::atomic<uint64> g_webFiberSwitches;
+extern std::atomic<uint64> g_webVsyncSignals;
+extern std::atomic<uint64> g_webVsyncPolls;
+std::wstring executablePath;
+
+void PPCTimer_init();
+void WebCreateNullRenderer();
+void WebDumpThreads();
+uint64 WebGetNullRendererStats(uint64& draws);
+#if defined(CEMU_WEB_WEBGPU)
+void WebCreateWebGPURenderer();
+uint64 WebGetWebGPURendererStats(uint64& draws);
+#endif
+static bool s_useWebGPU = false;
+
+static void WebDeterminePaths(const fs::path& root)
+{
+	std::set<fs::path> failedWriteAccess;
+	std::error_code ec;
+	fs::create_directories(root, ec);
+	ActiveSettings::SetPaths(true, root / "Cemu", root, root, root / "cache", root, failedWriteAccess);
+	for (auto& p : failedWriteAccess)
+		fprintf(stderr, "[Cemu] no write access: %s\n", _pathToUtf8(p).c_str());
+}
+
+// keyboard input from the page (JS keyCode values)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_key(int keyCode, int down)
+{
+	WindowSystem::GetWindowInfo().set_keystate((uint32)keyCode, down != 0);
+}
+
+// default GamePad profile: keyboard mapping (VPAD button id -> JS keyCode)
+static void WebWriteDefaultControllerProfile()
+{
+	fs::path p = ActiveSettings::GetConfigPath("controllerProfiles/controller0.xml");
+	std::error_code ec;
+	if (fs::exists(p, ec))
+		return;
+	fs::create_directories(p.parent_path(), ec);
+	static const std::pair<int, int> map[] = {
+		{1, 88 /*X -> A*/}, {2, 90 /*Z -> B*/}, {3, 83 /*S -> X*/}, {4, 65 /*A -> Y*/},
+		{5, 81 /*Q -> L*/}, {6, 69 /*E -> R*/}, {7, 49 /*1 -> ZL*/}, {8, 51 /*3 -> ZR*/},
+		{9, 13 /*Enter -> +*/}, {10, 8 /*Backspace -> -*/},
+		{11, 84 /*T*/}, {12, 71 /*G*/}, {13, 70 /*F*/}, {14, 72 /*H -> dpad*/},
+		{17, 38}, {18, 40}, {19, 37}, {20, 39}, // arrows -> left stick
+		{21, 73}, {22, 75}, {23, 74}, {24, 76}, // IJKL -> right stick
+	};
+	std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<emulated_controller>
+<type>Wii U GamePad</type>
+<controller>
+<api>Keyboard</api>
+<uuid>keyboard</uuid>
+<display_name>Keyboard</display_name>
+<mappings>
+)";
+	for (auto& m : map)
+		xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", m.first, m.second);
+	xml += R"(</mappings>
+</controller>
+</emulated_controller>
+)";
+	if (FILE* f = fopen(_pathToUtf8(p).c_str(), "wb"))
+	{
+		fwrite(xml.data(), 1, xml.size(), f);
+		fclose(f);
+	}
+}
+
+static void CemuWebInit(const fs::path& userRoot)
+{
+	AES128_init();
+	PPCTimer_init();
+	ExceptionHandler_Init();
+	WebDeterminePaths(userRoot);
+	GetConfigHandle().Load();
+	ActiveSettings::Init();
+	// headless defaults
+	GetConfig().graphic_api = GraphicAPI::kVulkan; // replaced by the web renderer at runtime
+	IAudioAPI::InitializeStatic();
+	IAudioInputAPI::InitializeStatic();
+	GraphicPack2::LoadAll();
+	WebWriteDefaultControllerProfile();
+	InputManager::instance().load();
+	CafeSystem::Initialize();
+	CafeTitleList::Initialize(ActiveSettings::GetUserDataPath("title_list_cache.xml"));
+	fs::path mlcPath = ActiveSettings::GetMlcPath();
+	if (!mlcPath.empty())
+		CafeTitleList::SetMLCPath(mlcPath);
+	CafeSaveList::Initialize();
+}
+
+static bool CemuWebLaunch(const fs::path& launchPath)
+{
+	TitleInfo launchTitle{launchPath};
+	if (launchTitle.IsValid())
+	{
+		// make sibling folders (update / DLC) visible to the title list
+		CafeTitleList::AddScanPath(launchPath.parent_path());
+		CafeTitleList::Refresh();
+		CafeTitleList::WaitForMandatoryScan();
+		CafeTitleList::AddTitleFromPath(launchPath);
+		TitleId baseTitleId;
+		if (!CafeTitleList::FindBaseTitleId(launchTitle.GetAppTitleId(), baseTitleId))
+		{
+			fprintf(stderr, "[Cemu] base title not found\n");
+			return false;
+		}
+		auto r = CafeSystem::PrepareForegroundTitle(baseTitleId);
+		if (r != CafeSystem::PREPARE_STATUS_CODE::SUCCESS)
+		{
+			fprintf(stderr, "[Cemu] PrepareForegroundTitle failed (%d)\n", (int)r);
+			return false;
+		}
+	}
+	else
+	{
+		auto r = CafeSystem::PrepareForegroundTitleFromStandaloneRPX(launchPath);
+		if (r != CafeSystem::PREPARE_STATUS_CODE::SUCCESS)
+		{
+			fprintf(stderr, "[Cemu] unable to load %s\n", _pathToUtf8(launchPath).c_str());
+			return false;
+		}
+	}
+	printf("[Cemu] launching %s\n", CafeSystem::GetForegroundTitleName().c_str());
+#if defined(CEMU_WEB_WEBGPU)
+	if (getenv("CEMU_WEB_CANVAS"))
+	{
+		s_useWebGPU = true;
+		WebCreateWebGPURenderer();
+	}
+	else
+#endif
+		WebCreateNullRenderer();
+	CafeSystem::LaunchForegroundTitle();
+	return true;
+}
+
+#if defined(CEMU_WEB_WASMFS)
+#include <emscripten/wasmfs.h>
+// mount the origin private file system at /opfs (game files are imported there by the page)
+static void WebMountOPFS()
+{
+	backend_t opfs = wasmfs_create_opfs_backend();
+	int r = wasmfs_create_directory("/opfs", 0777, opfs);
+	printf("[Cemu] OPFS mounted at /opfs (%d)\n", r);
+}
+
+int WebHttpFS_Mount(const char* baseUrl, const char* mountPoint);
+#endif
+
+int main(int argc, char* argv[])
+{
+	printf("[Cemu] Cemu Web starting\n");
+#if defined(CEMU_WEB_WASMFS)
+	WebMountOPFS();
+	// game files served over HTTP (dev server /rom/ or the service worker /local/)
+	if (const char* gameUrl = getenv("CEMU_GAME_URL"))
+	{
+		int n = WebHttpFS_Mount(gameUrl, "/game");
+		printf("[Cemu] %s mounted at /game (%d files)\n", gameUrl, n);
+	}
+#endif
+	WindowSystem::Create();
+	fs::path userRoot = "/cemu";
+	if (const char* env = getenv("CEMU_USER_DIR"))
+		userRoot = env;
+	CemuWebInit(userRoot);
+	if (argc < 2)
+	{
+		printf("[Cemu] no game given\n");
+		return 0;
+	}
+	if (!CemuWebLaunch(_utf8ToPath(argv[1])))
+		return 1;
+	// keep the runtime alive, emulation runs on its own threads
+	uint64 lastSwaps = 0;
+	uint64 lastCycles = 0;
+	uint64 lastSwitches = 0;
+	while (true)
+	{
+		std::this_thread::sleep_for(std::chrono::seconds(1));
+		uint64 draws = 0;
+		uint64 swaps = 0;
+#if defined(CEMU_WEB_WEBGPU)
+		if (s_useWebGPU)
+			swaps = WebGetWebGPURendererStats(draws);
+		else
+#endif
+			swaps = WebGetNullRendererStats(draws);
+		uint64 cycles = g_webGuestCycles.load();
+		printf("[Cemu] frames/s: %llu  total frames: %llu  draws: %llu  guest MHz: %.1f\n", (unsigned long long)(swaps - lastSwaps), (unsigned long long)swaps, (unsigned long long)draws, (double)(cycles - lastCycles) / 1e6);
+		lastSwaps = swaps;
+		lastCycles = cycles;
+		uint64 sw = g_webFiberSwitches.load();
+		printf("[Cemu] fiber switches/s: %llu  vsync signals: %llu polls: %llu\n", (unsigned long long)(sw - lastSwitches), (unsigned long long)g_webVsyncSignals.load(), (unsigned long long)g_webVsyncPolls.load());
+		lastSwitches = sw;
+		static int s_tick = 0;
+		if (getenv("CEMU_DUMP_THREADS") && (++s_tick % 10) == 0)
+			WebDumpThreads();
+	}
+	return 0;
+}

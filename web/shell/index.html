@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Cemu Web</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; background: #111; color: #ddd; display: grid; grid-template-columns: 1fr 360px; height: 100vh; }
+  main { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+  canvas { background: #000; width: min(100%, 1280px); aspect-ratio: 16 / 9; }
+  aside { border-left: 1px solid #333; padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  button { padding: 6px 10px; }
+  #games li { margin: 4px 0; }
+  #log { flex: 1; font: 11px/1.3 monospace; white-space: pre-wrap; background: #000; padding: 6px; overflow: auto; min-height: 200px; }
+  #stats { font: 13px monospace; }
+  progress { width: 100%; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="canvas" width="1280" height="720"></canvas>
+  <div id="stats">chưa chạy</div>
+</main>
+<aside>
+  <h3 style="margin:0">Cemu Web</h3>
+  <div>
+    <button id="importBtn">Nạp thư mục game…</button>
+    <button id="importDevBtn" hidden>Nạp từ dev server</button>
+  </div>
+  <progress id="progress" value="0" max="1" hidden></progress>
+  <div id="importStatus"></div>
+  <div>Game đã nạp:</div>
+  <ul id="games"></ul>
+  <div id="log"></div>
+</aside>
+<script src="/build/cemu_web.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

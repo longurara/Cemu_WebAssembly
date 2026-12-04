@@ -1,0 +1,20 @@
+# toolchains / third-party / build outputs (not in the repo)
+/emsdk/
+/deps/
+/Cemu/
+/build-web/
+/build-*/
+/run/
+/.claude/
+web/naga-shim/target/
+*.wasm
+web/proto/gpu_proto.js
+web/shell/gpu_proto.js
+web/tests/memwrap.js
+*.log
+# never commit game data
+*.rpx
+*.wud
+*.wux
+*.wua
+*.iso
