@@ -291,7 +291,102 @@ pub unsafe extern "C" fn shim_preprocess_only(ptr: *const u8, len: usize) {
     *std::ptr::addr_of_mut!(RESULT) = preprocess(&src).into_bytes();
 }
 
+// Transform feedback emulation (WebGPU has none): every XfbBlock becomes a private int array, and its
+// contents leave the vertex shader as flat ivec4 varyings at locations 15, 14, ... (one per 16 bytes,
+// buffers in ascending order). The vertex is placed as a point on texel (vertexIndex * T + instanceIndex)
+// of a 4096x1 RGBA32Uint target; the renderer draws T instances and its fragment shader picks group
+// (x % T). T = total number of 16 byte groups over all streamout buffers.
+fn rewrite_xfb(src: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut groups: Vec<(String, u32)> = Vec::new(); // (array name, group index within array)
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i].trim();
+        if l.starts_with("XFB_BLOCK_LAYOUT(") && l.contains(" out XfbBlock") {
+            // XFB_BLOCK_LAYOUT(b, stride, loc) out XfbBlockN / { / layout(...) int sbN[K]; / };
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].trim().starts_with("};") {
+                let t = lines[j].trim();
+                if let Some(p) = t.find(" int ") {
+                    let decl = &t[p + 5..]; // sbN[K];
+                    if let (Some(a), Some(b)) = (decl.find('['), decl.find(']')) {
+                        let name = decl[..a].to_string();
+                        let n: u32 = decl[a + 1..b].trim().parse().unwrap_or(4);
+                        out.push(format!("int {}[{}];", name, n));
+                        for g in 0..(n + 3) / 4 {
+                            groups.push((format!("{}:{}", name, n), g));
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    if groups.is_empty() {
+        return src.to_string();
+    }
+    let t = groups.len();
+    let mut decls = String::new();
+    let mut assigns = String::new();
+    for (k, (key, g)) in groups.iter().enumerate() {
+        let mut it = key.split(':');
+        let name = it.next().unwrap();
+        let n: u32 = it.next().unwrap().parse().unwrap();
+        decls.push_str(&format!("layout(location = {}) flat out ivec4 cemu_xfb{};\n", 15 - k, k));
+        let comp: Vec<String> = (0..4)
+            .map(|c| {
+                let idx = g * 4 + c;
+                if idx < n { format!("{}[{}]", name, idx) } else { "0".to_string() }
+            })
+            .collect();
+        assigns.push_str(&format!("cemu_xfb{} = ivec4({});\n", k, comp.join(", ")));
+    }
+    // column = instance, row = vertex inside a 16 row band; the band (16 byte group) is chosen by the renderer viewport
+    let _ = t;
+    assigns.push_str(
+        "gl_Position = vec4(((float(gl_InstanceIndex) + 0.5) / 4096.0) * 2.0 - 1.0, 1.0 - (float(gl_VertexIndex) + 0.5) / 8.0, 0.5, 1.0);\n",
+    );
+    let mut s = out.join("\n");
+    // declarations before main, assignments before the closing brace of main
+    if let Some(mp) = s.find("void main()") {
+        s.insert_str(mp, &decls);
+        let mp = mp + decls.len();
+        if let Some(open) = s[mp..].find('{').map(|o| o + mp) {
+            let mut depth = 0i32;
+            let bytes = s.as_bytes();
+            let mut close = None;
+            for (p, &ch) in bytes.iter().enumerate().skip(open) {
+                if ch == b'{' {
+                    depth += 1;
+                } else if ch == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(p);
+                        break;
+                    }
+                }
+            }
+            if let Some(c) = close {
+                s.insert_str(c, &assigns);
+            }
+        }
+    }
+    s
+}
+
 fn translate(src: &str, stage: u32) -> Result<String, String> {
+    let xfb;
+    let src = if stage == 0 && src.contains(" out XfbBlock") {
+        xfb = rewrite_xfb(src);
+        &xfb
+    } else {
+        src
+    };
     let mut pre = preprocess(src);
     if stage == 0 && pre.contains("texture(") {
         pre = pre.lines().map(rewrite_texture_to_lod).collect::<Vec<_>>().join("\n");

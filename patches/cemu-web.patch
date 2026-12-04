@@ -97,6 +97,38 @@ index 3851700..f046a0c 100644
  	if (LaunchSettings::ForceInterpreter() || LaunchSettings::ForceMultiCoreInterpreter())
  	{
  		cemuLog_log(LogType::Force, "Recompiler disabled. Command line --force-interpreter or force-multicore-interpreter was passed");
+diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
+index a561a20..3635472 100644
+--- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
+@@ -1499,6 +1499,9 @@ public:
+ 				if (!newRange->allocateCacheMemory())
+ 				{
+ 					cemuLog_log(LogType::Force, "Failed to free enough memory in GPU buffer");
++#ifdef __EMSCRIPTEN__
++				fprintf(stderr, "[BufferCache] out of memory: range %08x-%08x (%u KB)\n", rangeBegin, rangeEnd, (rangeEnd - rangeBegin + 1023) / 1024);
++#endif
+ 					cemu_assert(false);
+ 				}
+ 			}
+@@ -1579,9 +1582,17 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
+ 	range->flagInUse();
+ 
+ 	g_renderer->bufferCache_copyStreamoutToMainBuffer(streamoutBufferOffset, range->getBufferOffset(physAddress), size);
++#if defined(__EMSCRIPTEN__)
++	extern void WebGPU_NoteStreamoutRange(MPTR physAddress, uint32 size, uint32 cacheOffset);
++	WebGPU_NoteStreamoutRange(physAddress, size, range->getBufferOffset(physAddress));
++#endif
+ 
+ 	// write streamout signatures, flag affected pages
++#if !defined(__EMSCRIPTEN__)
++	// web: streamout data never reaches guest RAM (no host memory import), so the signatures would be
++	// read by the guest CPU as real data; keep RAM untouched instead
+ 	range->writeStreamout(physAddress, (physAddress + size));
++#endif
+ }
+ 
+ void LatteBufferCache_invalidate(MPTR physAddress, uint32 size)
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferData.cpp b/src/Cafe/HW/Latte/Core/LatteBufferData.cpp
 index c08c98b..31b5c11 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferData.cpp

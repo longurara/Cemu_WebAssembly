@@ -6,7 +6,15 @@ const logEl = $("log");
 const LOG_MAX = 400;
 let logLines = [];
 
+// warnings/errors are also kept separately (the visible log is trimmed), see window.cemuErrors
+window.cemuErrors = [];
 function log(msg) {
+  if (typeof msg === "string" && /error|dummy|skipping|failed|invalid|readback|streamout range|small RT|pipeline/i.test(msg) && window.cemuErrors.length < 2000)
+    window.cemuErrors.push(msg);
+  if (typeof msg === "string" && msg.startsWith("[trace]")) {
+    (window.cemuTrace = window.cemuTrace || []).push(msg);
+    return;
+  }
   logLines.push(msg);
   if (logLines.length > LOG_MAX) logLines = logLines.slice(-LOG_MAX);
   logEl.textContent = logLines.join("\n");
