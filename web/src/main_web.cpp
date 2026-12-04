@@ -28,6 +28,7 @@ std::wstring executablePath;
 void PPCTimer_init();
 void WebCreateNullRenderer();
 void WebDumpThreads();
+uint64 WasmJit_GetStats(uint64& bytes, uint64& failed, uint64& enters, uint64& calls);
 uint64 WebGetNullRendererStats(uint64& draws);
 #if defined(CEMU_WEB_WEBGPU)
 void WebCreateWebGPURenderer();
@@ -220,6 +221,14 @@ int main(int argc, char* argv[])
 		uint64 sw = g_webFiberSwitches.load();
 		printf("[Cemu] fiber switches/s: %llu  vsync signals: %llu polls: %llu\n", (unsigned long long)(sw - lastSwitches), (unsigned long long)g_webVsyncSignals.load(), (unsigned long long)g_webVsyncPolls.load());
 		lastSwitches = sw;
+		{
+			static uint64 s_lastEnters = 0, s_lastCalls = 0;
+			uint64 jbytes, jfailed, jenters, jcalls;
+			uint64 jmods = WasmJit_GetStats(jbytes, jfailed, jenters, jcalls);
+			printf("[Cemu] jit funcs: %llu in %llu modules (%llu KB, %llu failed)  enters/s: %llu  calls/s: %llu\n", (unsigned long long)(jmods & 0xFFFFFFFF), (unsigned long long)(jmods >> 32), (unsigned long long)(jbytes / 1024), (unsigned long long)jfailed, (unsigned long long)(jenters - s_lastEnters), (unsigned long long)(jcalls - s_lastCalls));
+			s_lastEnters = jenters;
+			s_lastCalls = jcalls;
+		}
 		static int s_tick = 0;
 		if ((getenv("CEMU_DUMP_THREADS") && (++s_tick % 10) == 0) || s_dumpThreadsRequest.exchange(false))
 			WebDumpThreads();

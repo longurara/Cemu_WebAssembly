@@ -11,6 +11,7 @@
 #include "util/Fiber/Fiber.h"
 #include <pthread.h>
 #include <emscripten/threading.h>
+#include <emscripten.h>
 #include <atomic>
 #include <vector>
 #include <cstring>
@@ -44,6 +45,20 @@ namespace
 		}
 		void acquire()
 		{
+			// fiber switches are often short ping-pongs between two threads: spin briefly before sleeping,
+			// waking a thread from the futex costs tens of microseconds in browsers
+			const double t0 = emscripten_get_now();
+			for (uint32 i = 0; i < 1u << 20; i++)
+			{
+				if (state.load(std::memory_order_relaxed) != 0)
+				{
+					uint32 expected = 1;
+					if (state.compare_exchange_strong(expected, 0, std::memory_order_acquire))
+						return;
+				}
+				if ((i & 255) == 255 && emscripten_get_now() - t0 > 0.02)
+					break;
+			}
 			while (true)
 			{
 				uint32 expected = 1;

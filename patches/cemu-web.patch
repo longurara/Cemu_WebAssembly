@@ -82,21 +82,1924 @@ index 257973a..85cca7e 100644
  	std::thread t(PPCTimer_initThread);
  	t.detach();
  	_rdtscLastMeasure = __rdtsc();
+diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
+new file mode 100644
+index 0000000..fcc5c65
+--- /dev/null
++++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
+@@ -0,0 +1,1688 @@
++// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
++#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
++#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
++#include "Cafe/HW/Espresso/Recompiler/PPCRecompilerIml.h"
++#include "Cafe/HW/Espresso/Recompiler/IML/IML.h"
++#include "Cafe/HW/MMU/MMU.h"
++#include "BackendWasm.h"
++#include <emscripten.h>
++#include <mutex>
++
++// ---------------------------------------------------------------------------------------------------- runtime
++
++struct WasmJitModule
++{
++	std::vector<uint8> bytes;
++	uint32 slotBase;
++	uint32 numEntries;
++};
++
++static std::mutex s_modMutex;
++static std::vector<WasmJitModule*> s_modules;
++static std::atomic<uint32> s_numModules{0};
++static uint32 s_tableBase = 0;
++static uint32 s_nextSlot = 0;
++static std::atomic<uint64> s_statModules{0}, s_statBytes{0}, s_statFailed{0}, s_statInstFailed{0}, s_statEnters{0}, s_statCalls{0}, s_statFuncs{0};
++
++static thread_local uint32 t_loadedModules = 0;
++static thread_local uint32 t_slotLimit = 0; // entries below this index are instantiated on this worker
++
++static uint32 WasmJit_FailStub(PPCInterpreter_t* hCPU)
++{
++	return 3;
++}
++
++static void WasmJit_HLE(PPCInterpreter_t* hCPU, uint32 hleFuncId)
++{
++	if (hleFuncId == 0xFFD0)
++	{
++		hCPU->remainingCycles -= 500;
++		hCPU->gpr[3] = 0;
++		PPCInterpreter_nextInstruction(hCPU);
++		return;
++	}
++	auto hleCall = PPCInterpreter_getHLECall(hleFuncId);
++	cemu_assert(hleCall != nullptr);
++	hleCall(hCPU);
++}
++
++EM_JS(int, wasmjit_table_length, (), {
++	return wasmTable.length;
++});
++
++EM_JS(int, wasmjit_validate, (const uint8* p, int len), {
++	try
++	{
++		return WebAssembly.validate(HEAPU8.slice(p, p + len)) ? 1 : 0;
++	}
++	catch (e)
++	{
++		return 0;
++	}
++});
++
++EM_JS(int, wasmjit_instantiate, (const uint8* p, int len, int slotBase, int n, int failStub), {
++	var need = slotBase + n;
++	if (wasmTable.length < need)
++		wasmTable.grow(need - wasmTable.length);
++	try
++	{
++		var mod = new WebAssembly.Module(HEAPU8.slice(p, p + len));
++		var inst = new WebAssembly.Instance(mod, {e : {m : wasmMemory, t : wasmTable}});
++		for (var i = 0; i < n; i++)
++			wasmTable.set(slotBase + i, inst.exports[i.toString()]);
++		return 1;
++	}
++	catch (e)
++	{
++		if (!globalThis.__wasmjitErrs)
++			globalThis.__wasmjitErrs = 0;
++		if (globalThis.__wasmjitErrs++ < 10)
++			err('[wasmjit] instantiate failed: ' + e);
++		var stub = wasmTable.get(failStub);
++		for (var i = 0; i < n; i++)
++			wasmTable.set(slotBase + i, stub);
++		return 0;
++	}
++});
++
++// instantiate all modules registered so far on the calling worker
++static void WasmJit_Sync()
++{
++	uint32 count = s_numModules.load(std::memory_order_acquire);
++	while (t_loadedModules < count)
++	{
++		WasmJitModule* m;
++		{
++			std::lock_guard _l(s_modMutex);
++			m = s_modules[t_loadedModules];
++		}
++		if (!wasmjit_instantiate(m->bytes.data(), (int)m->bytes.size(), (int)m->slotBase, (int)m->numEntries, (int)(uintptr_t)&WasmJit_FailStub))
++			s_statInstFailed++;
++		t_slotLimit = m->slotBase + m->numEntries;
++		t_loadedModules++;
++	}
++}
++
++void PPCRecompiler_visitAddressNoBlock(uint32 enterAddress);
++
++typedef uint32 (*WasmJitEntry)(PPCInterpreter_t*);
++
++void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
++{
++	uint32 e = (uint32)(uintptr_t)funcPtr;
++	uint32 calls = 0;
++	while (true)
++	{
++		calls++;
++		if (e >= t_slotLimit) [[unlikely]]
++		{
++			WasmJit_Sync();
++			if (e >= t_slotLimit)
++				break;
++		}
++		uint32 r = ((WasmJitEntry)(uintptr_t)e)(hCPU);
++		if (r == 3) [[unlikely]]
++			break;
++		uint32 ip;
++		if (r & 1)
++		{
++			hCPU->instructionPointer = r & ~3u;
++			break;
++		}
++		if (r == 2)
++			ip = hCPU->instructionPointer;
++		else
++		{
++			ip = r;
++			hCPU->instructionPointer = ip;
++		}
++		if (hCPU->remainingCycles <= 0)
++			break;
++		if (ip >= PPC_REC_CODE_AREA_END)
++			break;
++		e = (uint32)(uintptr_t)ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[ip / 4];
++		if (e < s_tableBase)
++			break; // unvisited or visited (not recompiled yet)
++	}
++	s_statEnters.fetch_add(1, std::memory_order_relaxed);
++	s_statCalls.fetch_add(calls, std::memory_order_relaxed);
++	if (hCPU->remainingCycles > 0)
++		PPCRecompiler_visitAddressNoBlock(hCPU->instructionPointer);
++}
++
++void PPCRecompilerWasm_init()
++{
++	PPCRecompiler_leaveRecompilerCode_unvisited = nullptr;
++	PPCRecompiler_leaveRecompilerCode_visited = (decltype(PPCRecompiler_leaveRecompilerCode_visited))(uintptr_t)1;
++	s_tableBase = ((uint32)wasmjit_table_length() + 1024 + 255) & ~255u;
++	s_nextSlot = s_tableBase;
++	cemuLog_log(LogType::Force, "WebAssembly recompiler initialized (table base {})", s_tableBase);
++}
++
++uint64 WasmJit_GetStats(uint64& bytes, uint64& failed, uint64& enters, uint64& calls)
++{
++	enters = s_statEnters.load();
++	calls = s_statCalls.load();
++	bytes = s_statBytes.load();
++	failed = s_statFailed.load() + s_statInstFailed.load();
++	return s_statFuncs.load() | (s_statModules.load() << 32);
++}
++
++// ---------------------------------------------------------------------------------------------------- wasm encoding
++
++namespace
++{
++	enum : uint8
++	{
++		T_I32 = 0x7F,
++		T_I64 = 0x7E,
++		T_F32 = 0x7D,
++		T_F64 = 0x7C,
++		T_VOID = 0x40,
++	};
++
++	enum : uint8
++	{
++		OP_UNREACHABLE = 0x00,
++		OP_BLOCK = 0x02,
++		OP_LOOP = 0x03,
++		OP_IF = 0x04,
++		OP_ELSE = 0x05,
++		OP_END = 0x0B,
++		OP_BR = 0x0C,
++		OP_BR_IF = 0x0D,
++		OP_BR_TABLE = 0x0E,
++		OP_RETURN = 0x0F,
++		OP_CALL = 0x10,
++		OP_CALL_INDIRECT = 0x11,
++		OP_DROP = 0x1A,
++		OP_SELECT = 0x1B,
++		OP_LGET = 0x20,
++		OP_LSET = 0x21,
++		OP_LTEE = 0x22,
++		OP_I32_LOAD = 0x28,
++		OP_I64_LOAD = 0x29,
++		OP_F64_LOAD = 0x2B,
++		OP_I32_LOAD8_S = 0x2C,
++		OP_I32_LOAD8_U = 0x2D,
++		OP_I32_LOAD16_S = 0x2E,
++		OP_I32_LOAD16_U = 0x2F,
++		OP_I32_STORE = 0x36,
++		OP_I64_STORE = 0x37,
++		OP_F64_STORE = 0x39,
++		OP_I32_STORE8 = 0x3A,
++		OP_I32_STORE16 = 0x3B,
++		OP_I32_CONST = 0x41,
++		OP_I64_CONST = 0x42,
++		OP_F64_CONST = 0x44,
++		OP_I32_EQZ = 0x45,
++		OP_I32_EQ = 0x46,
++		OP_I32_NE = 0x47,
++		OP_I32_LT_S = 0x48,
++		OP_I32_LT_U = 0x49,
++		OP_I32_GT_S = 0x4A,
++		OP_I32_GT_U = 0x4B,
++		OP_F64_EQ = 0x61,
++		OP_F64_NE = 0x62,
++		OP_F64_LT = 0x63,
++		OP_F64_GT = 0x64,
++		OP_F64_GE = 0x66,
++		OP_I32_CLZ = 0x67,
++		OP_I32_ADD = 0x6A,
++		OP_I32_SUB = 0x6B,
++		OP_I32_MUL = 0x6C,
++		OP_I32_DIV_S = 0x6D,
++		OP_I32_DIV_U = 0x6E,
++		OP_I32_AND = 0x71,
++		OP_I32_OR = 0x72,
++		OP_I32_XOR = 0x73,
++		OP_I32_SHL = 0x74,
++		OP_I32_SHR_S = 0x75,
++		OP_I32_SHR_U = 0x76,
++		OP_I32_ROTL = 0x77,
++		OP_I32_ROTR = 0x78,
++		OP_I64_ADD = 0x7C,
++		OP_I64_MUL = 0x7E,
++		OP_I64_AND = 0x83,
++		OP_I64_OR = 0x84,
++		OP_I64_SHL = 0x86,
++		OP_I64_SHR_U = 0x88,
++		OP_I64_ROTL = 0x89,
++		OP_F64_ABS = 0x99,
++		OP_F64_NEG = 0x9A,
++		OP_F64_ADD = 0xA0,
++		OP_F64_SUB = 0xA1,
++		OP_F64_MUL = 0xA2,
++		OP_F64_DIV = 0xA3,
++		OP_I32_WRAP_I64 = 0xA7,
++		OP_I64_EXTEND_I32_S = 0xAC,
++		OP_I64_EXTEND_I32_U = 0xAD,
++		OP_F32_DEMOTE_F64 = 0xB6,
++		OP_F64_CONVERT_I32_S = 0xB7,
++		OP_F64_PROMOTE_F32 = 0xBB,
++		OP_I32_REINTERPRET_F32 = 0xBC,
++		OP_I64_REINTERPRET_F64 = 0xBD,
++		OP_F32_REINTERPRET_I32 = 0xBE,
++		OP_F64_REINTERPRET_I64 = 0xBF,
++		OP_I32_EXTEND8_S = 0xC0,
++		OP_I32_EXTEND16_S = 0xC1,
++	};
++
++	struct WasmBuf
++	{
++		std::vector<uint8> b;
++
++		void u8(uint8 v) { b.push_back(v); }
++		void uleb(uint64 v)
++		{
++			do
++			{
++				uint8 c = v & 0x7F;
++				v >>= 7;
++				if (v)
++					c |= 0x80;
++				b.push_back(c);
++			} while (v);
++		}
++		void sleb(sint64 v)
++		{
++			while (true)
++			{
++				uint8 c = v & 0x7F;
++				v >>= 7;
++				bool done = (v == 0 && !(c & 0x40)) || (v == -1 && (c & 0x40));
++				if (!done)
++					c |= 0x80;
++				b.push_back(c);
++				if (done)
++					break;
++			}
++		}
++		void str(const char* s)
++		{
++			size_t l = strlen(s);
++			uleb(l);
++			b.insert(b.end(), s, s + l);
++		}
++		void append(const WasmBuf& o) { b.insert(b.end(), o.b.begin(), o.b.end()); }
++		void section(uint8 id, const WasmBuf& content)
++		{
++			u8(id);
++			uleb(content.b.size());
++			append(content);
++		}
++	};
++
++	// function signature: params + results
++	struct WasmSig
++	{
++		std::vector<uint8> params;
++		std::vector<uint8> results;
++		bool operator==(const WasmSig& o) const { return params == o.params && results == o.results; }
++	};
++
++	class WasmGen
++	{
++	public:
++		WasmBuf c; // body code
++		std::vector<WasmSig>& types; // shared by all functions of a batch module
++
++		WasmGen(std::vector<WasmSig>& t) : types(t) {}
++
++		// locals
++		static constexpr uint32 L_HCPU = 0;
++		static constexpr uint32 L_SEG = 1;
++		static constexpr uint32 L_GPR = 2;                                      // 32x i32
++		static constexpr uint32 L_TI = L_GPR + IMLArchWasm::PHYSREG_GPR_COUNT; // 4x i32 temporaries
++		static constexpr uint32 NUM_TI = 4;
++		static constexpr uint32 L_TL = L_TI + NUM_TI; // 2x i64 temporaries
++		static constexpr uint32 NUM_TL = 2;
++		static constexpr uint32 L_FPR = L_TL + NUM_TL; // 32x f64
++		static constexpr uint32 L_TF = L_FPR + IMLArchWasm::PHYSREG_FPR_COUNT; // 2x f64 temporaries
++		static constexpr uint32 NUM_TF = 2;
++
++		uint32 memBase = (uint32)(uintptr_t)memory_base;
++
++		uint32 TypeIndex(const WasmSig& sig)
++		{
++			for (size_t i = 0; i < types.size(); i++)
++				if (types[i] == sig)
++					return (uint32)i;
++			types.push_back(sig);
++			return (uint32)types.size() - 1;
++		}
++
++		void op(uint8 o) { c.u8(o); }
++		void lget(uint32 l) { c.u8(OP_LGET); c.uleb(l); }
++		void lset(uint32 l) { c.u8(OP_LSET); c.uleb(l); }
++		void ltee(uint32 l) { c.u8(OP_LTEE); c.uleb(l); }
++		void i32c(sint32 v) { c.u8(OP_I32_CONST); c.sleb(v); }
++		void i32cu(uint32 v) { i32c((sint32)v); }
++		void i64c(sint64 v) { c.u8(OP_I64_CONST); c.sleb(v); }
++		void f64c(double v)
++		{
++			c.u8(OP_F64_CONST);
++			uint8 tmp[8];
++			memcpy(tmp, &v, 8);
++			c.b.insert(c.b.end(), tmp, tmp + 8);
++		}
++		void mem(uint8 o, uint32 align, uint32 offset) { c.u8(o); c.uleb(align); c.uleb(offset); }
++		void blockStart(uint8 opc, uint8 type) { c.u8(opc); c.u8(type); }
++		void end() { c.u8(OP_END); }
++		void br(uint32 depth) { c.u8(OP_BR); c.uleb(depth); }
++
++		uint32 gpr(const IMLReg& r)
++		{
++			auto id = r.GetRegID();
++			cemu_assert_debug(id >= IMLArchWasm::PHYSREG_GPR_BASE && id < IMLArchWasm::PHYSREG_GPR_BASE + IMLArchWasm::PHYSREG_GPR_COUNT);
++			return L_GPR + (id - IMLArchWasm::PHYSREG_GPR_BASE);
++		}
++		uint32 fpr(const IMLReg& r)
++		{
++			auto id = r.GetRegID();
++			cemu_assert_debug(id >= IMLArchWasm::PHYSREG_FPR_BASE && id < IMLArchWasm::PHYSREG_FPR_BASE + IMLArchWasm::PHYSREG_FPR_COUNT);
++			return L_FPR + (id - IMLArchWasm::PHYSREG_FPR_BASE);
++		}
++
++		// stack: i32 -> i32 (byte swapped)
++		void bswap32()
++		{
++			ltee(L_TI + 3);
++			i32c(8);
++			op(OP_I32_ROTL);
++			i32cu(0x00FF00FF);
++			op(OP_I32_AND);
++			lget(L_TI + 3);
++			i32c(8);
++			op(OP_I32_ROTR);
++			i32cu(0xFF00FF00);
++			op(OP_I32_AND);
++			op(OP_I32_OR);
++		}
++
++		// stack: i64 -> i64 (byte swapped)
++		void bswap64()
++		{
++			ltee(L_TL + 0);
++			i64c(8);
++			op(OP_I64_SHL);
++			i64c((sint64)0xFF00FF00FF00FF00ull);
++			op(OP_I64_AND);
++			lget(L_TL + 0);
++			i64c(8);
++			op(OP_I64_SHR_U);
++			i64c((sint64)0x00FF00FF00FF00FFull);
++			op(OP_I64_AND);
++			op(OP_I64_OR);
++			ltee(L_TL + 0);
++			i64c(16);
++			op(OP_I64_SHL);
++			i64c((sint64)0xFFFF0000FFFF0000ull);
++			op(OP_I64_AND);
++			lget(L_TL + 0);
++			i64c(16);
++			op(OP_I64_SHR_U);
++			i64c((sint64)0x0000FFFF0000FFFFull);
++			op(OP_I64_AND);
++			op(OP_I64_OR);
++			i64c(32);
++			op(OP_I64_ROTL);
++		}
++
++		// push host address of guest effective address (memReg + imm [+ memReg2])
++		void ea(const IMLReg& memReg, sint32 imm, const IMLReg* memReg2)
++		{
++			lget(gpr(memReg));
++			if (imm)
++			{
++				i32c(imm);
++				op(OP_I32_ADD);
++			}
++			if (memReg2)
++			{
++				lget(gpr(*memReg2));
++				op(OP_I32_ADD);
++			}
++			i32cu(memBase);
++			op(OP_I32_ADD);
++		}
++
++		void hcpuLoad32(uint32 offset) { lget(L_HCPU); mem(OP_I32_LOAD, 2, offset); }
++
++		// ---- instructions
++
++		bool r_name(IMLInstruction* inst);
++		bool name_r(IMLInstruction* inst);
++		bool r_r(IMLInstruction* inst);
++		bool r_s32(IMLInstruction* inst);
++		bool r_r_s32(IMLInstruction* inst);
++		bool r_r_s32_carry(IMLInstruction* inst);
++		bool r_r_r(IMLInstruction* inst);
++		bool r_r_r_carry(IMLInstruction* inst);
++		bool compare(IMLInstruction* inst);
++		bool compare_s32(IMLInstruction* inst);
++		bool macro(IMLInstruction* inst);
++		bool load(IMLInstruction* inst, bool indexed);
++		bool store(IMLInstruction* inst, bool indexed);
++		bool atomic_cmp_store(IMLInstruction* inst);
++		bool call_imm(IMLInstruction* inst);
++		bool fpr_load(IMLInstruction* inst, bool indexed);
++		bool fpr_store(IMLInstruction* inst, bool indexed);
++		bool fpr_r_r(IMLInstruction* inst);
++		bool fpr_r_r_r(IMLInstruction* inst);
++		bool fpr_r_r_r_r(IMLInstruction* inst);
++		bool fpr_r(IMLInstruction* inst);
++		bool fpr_compare(IMLInstruction* inst);
++	};
++
++	// offset into PPCInterpreter_t for a GPR-class name, or -1
++	sint32 GprNameOffset(uint32 name, uint32& width)
++	{
++		width = 4;
++		if (name >= PPCREC_NAME_R0 && name < PPCREC_NAME_R0 + 32)
++			return offsetof(PPCInterpreter_t, gpr) + sizeof(uint32) * (name - PPCREC_NAME_R0);
++		if (name >= PPCREC_NAME_SPR0 && name < PPCREC_NAME_SPR0 + 999)
++		{
++			uint32 sprIndex = name - PPCREC_NAME_SPR0;
++			if (sprIndex == SPR_LR)
++				return offsetof(PPCInterpreter_t, spr.LR);
++			if (sprIndex == SPR_CTR)
++				return offsetof(PPCInterpreter_t, spr.CTR);
++			if (sprIndex == SPR_XER)
++				return offsetof(PPCInterpreter_t, spr.XER);
++			if (sprIndex >= SPR_UGQR0 && sprIndex <= SPR_UGQR7)
++				return offsetof(PPCInterpreter_t, spr.UGQR) + sizeof(PPCInterpreter_t::spr.UGQR[0]) * (sprIndex - SPR_UGQR0);
++			return -1;
++		}
++		if (name >= PPCREC_NAME_TEMPORARY && name < PPCREC_NAME_TEMPORARY + 4)
++			return offsetof(PPCInterpreter_t, temporaryGPR_reg) + sizeof(uint32) * (name - PPCREC_NAME_TEMPORARY);
++		if (name == PPCREC_NAME_CPU_MEMRES_EA)
++			return offsetof(PPCInterpreter_t, reservedMemAddr);
++		if (name == PPCREC_NAME_CPU_MEMRES_VAL)
++			return offsetof(PPCInterpreter_t, reservedMemValue);
++		width = 1;
++		if (name == PPCREC_NAME_XER_CA)
++			return offsetof(PPCInterpreter_t, xer_ca);
++		if (name == PPCREC_NAME_XER_SO)
++			return offsetof(PPCInterpreter_t, xer_so);
++		if (name >= PPCREC_NAME_CR && name <= PPCREC_NAME_CR_LAST)
++			return offsetof(PPCInterpreter_t, cr) + (name - PPCREC_NAME_CR);
++		return -1;
++	}
++
++	sint32 FprNameOffset(uint32 name)
++	{
++		if (name >= PPCREC_NAME_FPR_HALF && name < PPCREC_NAME_FPR_HALF + 64)
++		{
++			uint32 regIndex = (name - PPCREC_NAME_FPR_HALF) / 2;
++			uint32 pairIndex = (name - PPCREC_NAME_FPR_HALF) % 2;
++			return offsetof(PPCInterpreter_t, fpr) + sizeof(FPR_t) * regIndex + pairIndex * sizeof(double);
++		}
++		if (name >= PPCREC_NAME_TEMPORARY_FPR0 && name < PPCREC_NAME_TEMPORARY_FPR0 + 8)
++			return offsetof(PPCInterpreter_t, temporaryFPR) + sizeof(FPR_t) * (name - PPCREC_NAME_TEMPORARY_FPR0);
++		return -1;
++	}
++
++	bool WasmGen::r_name(IMLInstruction* inst)
++	{
++		uint32 name = inst->op_r_name.name;
++		auto& regR = inst->op_r_name.regR;
++		if (regR.GetBaseFormat() == IMLRegFormat::I64)
++		{
++			uint32 width;
++			sint32 off = GprNameOffset(name, width);
++			if (off < 0)
++				return false;
++			lget(L_HCPU);
++			mem(width == 1 ? OP_I32_LOAD8_U : OP_I32_LOAD, width == 1 ? 0 : 2, (uint32)off);
++			lset(gpr(regR));
++			return true;
++		}
++		if (regR.GetBaseFormat() == IMLRegFormat::F64)
++		{
++			sint32 off = FprNameOffset(name);
++			if (off < 0)
++				return false;
++			lget(L_HCPU);
++			mem(OP_F64_LOAD, 3, (uint32)off);
++			lset(fpr(regR));
++			return true;
++		}
++		return false;
++	}
++
++	bool WasmGen::name_r(IMLInstruction* inst)
++	{
++		uint32 name = inst->op_r_name.name;
++		auto& regR = inst->op_r_name.regR;
++		if (regR.GetBaseFormat() == IMLRegFormat::I64)
++		{
++			uint32 width;
++			sint32 off = GprNameOffset(name, width);
++			if (off < 0)
++				return false;
++			lget(L_HCPU);
++			lget(gpr(regR));
++			mem(width == 1 ? OP_I32_STORE8 : OP_I32_STORE, width == 1 ? 0 : 2, (uint32)off);
++			return true;
++		}
++		if (regR.GetBaseFormat() == IMLRegFormat::F64)
++		{
++			sint32 off = FprNameOffset(name);
++			if (off < 0)
++				return false;
++			lget(L_HCPU);
++			lget(fpr(regR));
++			mem(OP_F64_STORE, 3, (uint32)off);
++			return true;
++		}
++		return false;
++	}
++
++	bool WasmGen::r_r(IMLInstruction* inst)
++	{
++		uint32 r = gpr(inst->op_r_r.regR);
++		uint32 a = gpr(inst->op_r_r.regA);
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_ASSIGN:
++			lget(a);
++			break;
++		case IMLOperation::OP_ENDIAN_SWAP:
++			lget(a);
++			bswap32();
++			break;
++		case IMLOperation::OP_ASSIGN_S8_TO_S32:
++			lget(a);
++			op(OP_I32_EXTEND8_S);
++			break;
++		case IMLOperation::OP_ASSIGN_S16_TO_S32:
++			lget(a);
++			op(OP_I32_EXTEND16_S);
++			break;
++		case IMLOperation::OP_NOT:
++			lget(a);
++			i32c(-1);
++			op(OP_I32_XOR);
++			break;
++		case IMLOperation::OP_NEG:
++			i32c(0);
++			lget(a);
++			op(OP_I32_SUB);
++			break;
++		case IMLOperation::OP_CNTLZW:
++			lget(a);
++			op(OP_I32_CLZ);
++			break;
++		default:
++			return false;
++		}
++		lset(r);
++		return true;
++	}
++
++	bool WasmGen::r_s32(IMLInstruction* inst)
++	{
++		uint32 r = gpr(inst->op_r_immS32.regR);
++		sint32 imm = inst->op_r_immS32.immS32;
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_ASSIGN:
++			i32c(imm);
++			break;
++		case IMLOperation::OP_LEFT_ROTATE:
++			lget(r);
++			i32c(imm & 0x1F);
++			op(OP_I32_ROTL);
++			break;
++		default:
++			return false;
++		}
++		lset(r);
++		return true;
++	}
++
++	bool WasmGen::r_r_s32(IMLInstruction* inst)
++	{
++		uint32 r = gpr(inst->op_r_r_s32.regR);
++		uint32 a = gpr(inst->op_r_r_s32.regA);
++		sint32 imm = inst->op_r_r_s32.immS32;
++		lget(a);
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_ADD:
++			i32c(imm);
++			op(OP_I32_ADD);
++			break;
++		case IMLOperation::OP_SUB:
++			i32c(imm);
++			op(OP_I32_SUB);
++			break;
++		case IMLOperation::OP_AND:
++			i32c(imm);
++			op(OP_I32_AND);
++			break;
++		case IMLOperation::OP_OR:
++			i32c(imm);
++			op(OP_I32_OR);
++			break;
++		case IMLOperation::OP_XOR:
++			i32c(imm);
++			op(OP_I32_XOR);
++			break;
++		case IMLOperation::OP_MULTIPLY_SIGNED:
++			i32c(imm);
++			op(OP_I32_MUL);
++			break;
++		case IMLOperation::OP_LEFT_SHIFT:
++			i32c(imm & 0x1F);
++			op(OP_I32_SHL);
++			break;
++		case IMLOperation::OP_RIGHT_SHIFT_U:
++			i32c(imm & 0x1F);
++			op(OP_I32_SHR_U);
++			break;
++		case IMLOperation::OP_RIGHT_SHIFT_S:
++			i32c(imm & 0x1F);
++			op(OP_I32_SHR_S);
++			break;
++		case IMLOperation::OP_LEFT_ROTATE:
++			i32c(imm & 0x1F);
++			op(OP_I32_ROTL);
++			break;
++		default:
++			return false;
++		}
++		lset(r);
++		return true;
++	}
++
++	bool WasmGen::r_r_s32_carry(IMLInstruction* inst)
++	{
++		uint32 r = gpr(inst->op_r_r_s32_carry.regR);
++		uint32 a = gpr(inst->op_r_r_s32_carry.regA);
++		uint32 carry = gpr(inst->op_r_r_s32_carry.regCarry);
++		sint32 imm = inst->op_r_r_s32_carry.immS32;
++		if (inst->operation != IMLOperation::OP_ADD && inst->operation != IMLOperation::OP_ADD_WITH_CARRY)
++			return false;
++		lget(a);
++		op(OP_I64_EXTEND_I32_U);
++		i64c((sint64)(uint32)imm);
++		op(OP_I64_ADD);
++		if (inst->operation == IMLOperation::OP_ADD_WITH_CARRY)
++		{
++			lget(carry);
++			op(OP_I64_EXTEND_I32_U);
++			op(OP_I64_ADD);
++		}
++		ltee(L_TL + 1);
++		op(OP_I32_WRAP_I64);
++		lset(r);
++		lget(L_TL + 1);
++		i64c(32);
++		op(OP_I64_SHR_U);
++		op(OP_I32_WRAP_I64);
++		lset(carry);
++		return true;
++	}
++
++	bool WasmGen::r_r_r(IMLInstruction* inst)
++	{
++		uint32 r = gpr(inst->op_r_r_r.regR);
++		uint32 a = gpr(inst->op_r_r_r.regA);
++		uint32 b = gpr(inst->op_r_r_r.regB);
++		auto simple = [&](uint8 o) {
++			lget(a);
++			lget(b);
++			op(o);
++		};
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_ADD: simple(OP_I32_ADD); break;
++		case IMLOperation::OP_SUB: simple(OP_I32_SUB); break;
++		case IMLOperation::OP_OR: simple(OP_I32_OR); break;
++		case IMLOperation::OP_AND: simple(OP_I32_AND); break;
++		case IMLOperation::OP_XOR: simple(OP_I32_XOR); break;
++		case IMLOperation::OP_MULTIPLY_SIGNED: simple(OP_I32_MUL); break;
++		case IMLOperation::OP_LEFT_ROTATE: simple(OP_I32_ROTL); break;
++		case IMLOperation::OP_RIGHT_SHIFT_S: simple(OP_I32_SHR_S); break;
++		case IMLOperation::OP_RIGHT_SHIFT_U: simple(OP_I32_SHR_U); break;
++		case IMLOperation::OP_LEFT_SHIFT: simple(OP_I32_SHL); break;
++		case IMLOperation::OP_SLW:
++		case IMLOperation::OP_SRW:
++			// shift by up to 63 bits, result is 0 if bit 5 of the amount is set
++			simple(inst->operation == IMLOperation::OP_SLW ? OP_I32_SHL : OP_I32_SHR_U);
++			i32c(0);
++			lget(b);
++			i32c(32);
++			op(OP_I32_AND);
++			op(OP_I32_EQZ);
++			op(OP_SELECT);
++			break;
++		case IMLOperation::OP_DIVIDE_SIGNED:
++			// divw: zero divisor -> sign of dividend, 0x80000000/-1 -> -1 (wasm would trap on both)
++			lget(b);
++			op(OP_I32_EQZ);
++			blockStart(OP_IF, T_I32);
++			lget(a);
++			i32c(31);
++			op(OP_I32_SHR_S);
++			op(OP_ELSE);
++			lget(a);
++			i32cu(0x80000000);
++			op(OP_I32_EQ);
++			lget(b);
++			i32c(-1);
++			op(OP_I32_EQ);
++			op(OP_I32_AND);
++			blockStart(OP_IF, T_I32);
++			i32c(-1);
++			op(OP_ELSE);
++			simple(OP_I32_DIV_S);
++			end();
++			end();
++			break;
++		case IMLOperation::OP_DIVIDE_UNSIGNED:
++			lget(b);
++			op(OP_I32_EQZ);
++			blockStart(OP_IF, T_I32);
++			i32c(0);
++			op(OP_ELSE);
++			simple(OP_I32_DIV_U);
++			end();
++			break;
++		case IMLOperation::OP_MULTIPLY_HIGH_SIGNED:
++		case IMLOperation::OP_MULTIPLY_HIGH_UNSIGNED:
++		{
++			uint8 ext = inst->operation == IMLOperation::OP_MULTIPLY_HIGH_SIGNED ? OP_I64_EXTEND_I32_S : OP_I64_EXTEND_I32_U;
++			lget(a);
++			op(ext);
++			lget(b);
++			op(ext);
++			op(OP_I64_MUL);
++			i64c(32);
++			op(OP_I64_SHR_U);
++			op(OP_I32_WRAP_I64);
++			break;
++		}
++		default:
++			return false;
++		}
++		lset(r);
++		return true;
++	}
++
++	bool WasmGen::r_r_r_carry(IMLInstruction* inst)
++	{
++		uint32 r = gpr(inst->op_r_r_r_carry.regR);
++		uint32 a = gpr(inst->op_r_r_r_carry.regA);
++		uint32 b = gpr(inst->op_r_r_r_carry.regB);
++		uint32 carry = gpr(inst->op_r_r_r_carry.regCarry);
++		if (inst->operation != IMLOperation::OP_ADD && inst->operation != IMLOperation::OP_ADD_WITH_CARRY)
++			return false;
++		lget(a);
++		op(OP_I64_EXTEND_I32_U);
++		lget(b);
++		op(OP_I64_EXTEND_I32_U);
++		op(OP_I64_ADD);
++		if (inst->operation == IMLOperation::OP_ADD_WITH_CARRY)
++		{
++			lget(carry);
++			op(OP_I64_EXTEND_I32_U);
++			op(OP_I64_ADD);
++		}
++		ltee(L_TL + 1);
++		op(OP_I32_WRAP_I64);
++		lset(r);
++		lget(L_TL + 1);
++		i64c(32);
++		op(OP_I64_SHR_U);
++		op(OP_I32_WRAP_I64);
++		lset(carry);
++		return true;
++	}
++
++	bool IntCondOp(IMLCondition cond, uint8& o)
++	{
++		switch (cond)
++		{
++		case IMLCondition::EQ: o = OP_I32_EQ; return true;
++		case IMLCondition::NEQ: o = OP_I32_NE; return true;
++		case IMLCondition::SIGNED_GT: o = OP_I32_GT_S; return true;
++		case IMLCondition::SIGNED_LT: o = OP_I32_LT_S; return true;
++		case IMLCondition::UNSIGNED_GT: o = OP_I32_GT_U; return true;
++		case IMLCondition::UNSIGNED_LT: o = OP_I32_LT_U; return true;
++		default: return false;
++		}
++	}
++
++	bool WasmGen::compare(IMLInstruction* inst)
++	{
++		uint8 o;
++		if (!IntCondOp(inst->op_compare.cond, o))
++			return false;
++		lget(gpr(inst->op_compare.regA));
++		lget(gpr(inst->op_compare.regB));
++		op(o);
++		lset(gpr(inst->op_compare.regR));
++		return true;
++	}
++
++	bool WasmGen::compare_s32(IMLInstruction* inst)
++	{
++		uint8 o;
++		if (!IntCondOp(inst->op_compare_s32.cond, o))
++			return false;
++		lget(gpr(inst->op_compare_s32.regA));
++		i32c(inst->op_compare_s32.immS32);
++		op(o);
++		lset(gpr(inst->op_compare_s32.regR));
++		return true;
++	}
++
++	bool WasmGen::macro(IMLInstruction* inst)
++	{
++		switch (inst->operation)
++		{
++		case IMLOperation::MACRO_B_TO_REG:
++			lget(gpr(inst->op_macro.paramReg));
++			i32c(~3);
++			op(OP_I32_AND);
++			op(OP_RETURN);
++			return true;
++		case IMLOperation::MACRO_BL:
++			lget(L_HCPU);
++			i32cu(inst->op_macro.param + 4);
++			mem(OP_I32_STORE, 2, offsetof(PPCInterpreter_t, spr.LR));
++			i32cu(inst->op_macro.param2);
++			op(OP_RETURN);
++			return true;
++		case IMLOperation::MACRO_B_FAR:
++			i32cu(inst->op_macro.param2);
++			op(OP_RETURN);
++			return true;
++		case IMLOperation::MACRO_LEAVE:
++			i32cu(inst->op_macro.param | 1);
++			op(OP_RETURN);
++			return true;
++		case IMLOperation::MACRO_DEBUGBREAK:
++			i32cu(inst->op_macro.param2 | 1);
++			op(OP_RETURN);
++			return true;
++		case IMLOperation::MACRO_COUNT_CYCLES:
++			lget(L_HCPU);
++			hcpuLoad32(offsetof(PPCInterpreter_t, remainingCycles));
++			i32cu(inst->op_macro.param);
++			op(OP_I32_SUB);
++			mem(OP_I32_STORE, 2, offsetof(PPCInterpreter_t, remainingCycles));
++			return true;
++		case IMLOperation::MACRO_HLE:
++		{
++			lget(L_HCPU);
++			i32cu(inst->op_macro.param);
++			mem(OP_I32_STORE, 2, offsetof(PPCInterpreter_t, instructionPointer));
++			lget(L_HCPU);
++			i32cu(inst->op_macro.param2);
++			i32cu((uint32)(uintptr_t)&WasmJit_HLE);
++			uint32 t = TypeIndex({{T_I32, T_I32}, {}});
++			c.u8(OP_CALL_INDIRECT);
++			c.uleb(t);
++			c.uleb(0);
++			i32c(2);
++			op(OP_RETURN);
++			return true;
++		}
++		default:
++			return false;
++		}
++	}
++
++	bool WasmGen::load(IMLInstruction* inst, bool indexed)
++	{
++		auto& sl = inst->op_storeLoad;
++		ea(sl.registerMem, sl.immS32, indexed ? &sl.registerMem2 : nullptr);
++		bool signExtend = sl.flags2.signExtend;
++		bool swap = sl.flags2.swapEndian;
++		if (sl.copyWidth == 32)
++		{
++			mem(OP_I32_LOAD, 0, 0);
++			if (swap)
++				bswap32();
++		}
++		else if (sl.copyWidth == 16)
++		{
++			if (swap)
++			{
++				mem(OP_I32_LOAD16_U, 0, 0);
++				ltee(L_TI + 0);
++				i32c(8);
++				op(OP_I32_SHL);
++				lget(L_TI + 0);
++				i32c(8);
++				op(OP_I32_SHR_U);
++				op(OP_I32_OR);
++				if (signExtend)
++					op(OP_I32_EXTEND16_S);
++				else
++				{
++					i32c(0xFFFF);
++					op(OP_I32_AND);
++				}
++			}
++			else
++				mem(signExtend ? OP_I32_LOAD16_S : OP_I32_LOAD16_U, 0, 0);
++		}
++		else if (sl.copyWidth == 8)
++			mem(signExtend ? OP_I32_LOAD8_S : OP_I32_LOAD8_U, 0, 0);
++		else
++			return false;
++		lset(gpr(sl.registerData));
++		return true;
++	}
++
++	bool WasmGen::store(IMLInstruction* inst, bool indexed)
++	{
++		auto& sl = inst->op_storeLoad;
++		ea(sl.registerMem, sl.immS32, indexed ? &sl.registerMem2 : nullptr);
++		uint32 d = gpr(sl.registerData);
++		bool swap = sl.flags2.swapEndian;
++		lget(d);
++		if (sl.copyWidth == 32)
++		{
++			if (swap)
++				bswap32();
++			mem(OP_I32_STORE, 0, 0);
++		}
++		else if (sl.copyWidth == 16)
++		{
++			if (swap)
++			{
++				ltee(L_TI + 0);
++				i32c(8);
++				op(OP_I32_SHR_U);
++				i32c(0xFF);
++				op(OP_I32_AND);
++				lget(L_TI + 0);
++				i32c(8);
++				op(OP_I32_SHL);
++				op(OP_I32_OR);
++			}
++			mem(OP_I32_STORE16, 0, 0);
++		}
++		else if (sl.copyWidth == 8)
++			mem(OP_I32_STORE8, 0, 0);
++		else
++			return false;
++		return true;
++	}
++
++	bool WasmGen::atomic_cmp_store(IMLInstruction* inst)
++	{
++		auto& a = inst->op_atomic_compare_store;
++		lget(gpr(a.regEA));
++		i32cu(memBase);
++		op(OP_I32_ADD);
++		lget(gpr(a.regCompareValue));
++		lget(gpr(a.regWriteValue));
++		c.u8(0xFE); // atomic prefix
++		c.uleb(0x48); // i32.atomic.rmw.cmpxchg
++		c.uleb(2);
++		c.uleb(0);
++		lget(gpr(a.regCompareValue));
++		op(OP_I32_EQ);
++		lset(gpr(a.regBoolOut));
++		return true;
++	}
++
++	bool WasmGen::call_imm(IMLInstruction* inst)
++	{
++		auto& ci = inst->op_call_imm;
++		WasmSig sig;
++		for (const IMLReg* p : {&ci.regParam0, &ci.regParam1, &ci.regParam2})
++		{
++			if (!p->IsValid())
++				continue;
++			if (p->GetBaseFormat() == IMLRegFormat::I64)
++			{
++				lget(gpr(*p));
++				sig.params.push_back(T_I32);
++			}
++			else if (p->GetBaseFormat() == IMLRegFormat::F64)
++			{
++				lget(fpr(*p));
++				sig.params.push_back(T_F64);
++			}
++			else
++				return false;
++		}
++		if (ci.regReturn.IsValid())
++			sig.results.push_back(ci.regReturn.GetBaseFormat() == IMLRegFormat::F64 ? T_F64 : T_I32);
++		i32cu((uint32)ci.callAddress);
++		c.u8(OP_CALL_INDIRECT);
++		c.uleb(TypeIndex(sig));
++		c.uleb(0);
++		if (ci.regReturn.IsValid())
++			lset(ci.regReturn.GetBaseFormat() == IMLRegFormat::F64 ? fpr(ci.regReturn) : gpr(ci.regReturn));
++		return true;
++	}
++
++	bool WasmGen::fpr_load(IMLInstruction* inst, bool indexed)
++	{
++		auto& sl = inst->op_storeLoad;
++		ea(sl.registerMem, sl.immS32, indexed ? &sl.registerMem2 : nullptr);
++		if (sl.mode == PPCREC_FPR_LD_MODE_SINGLE)
++		{
++			mem(OP_I32_LOAD, 0, 0);
++			bswap32();
++			if (sl.flags2.notExpanded)
++			{
++				// keep raw single in the low 32 bits
++				op(OP_I64_EXTEND_I32_U);
++				op(OP_F64_REINTERPRET_I64);
++			}
++			else
++			{
++				op(OP_F32_REINTERPRET_I32);
++				op(OP_F64_PROMOTE_F32);
++			}
++		}
++		else if (sl.mode == PPCREC_FPR_LD_MODE_DOUBLE)
++		{
++			mem(OP_I64_LOAD, 0, 0);
++			bswap64();
++			op(OP_F64_REINTERPRET_I64);
++		}
++		else
++			return false;
++		lset(fpr(sl.registerData));
++		return true;
++	}
++
++	bool WasmGen::fpr_store(IMLInstruction* inst, bool indexed)
++	{
++		auto& sl = inst->op_storeLoad;
++		uint32 d = fpr(sl.registerData);
++		ea(sl.registerMem, sl.immS32, indexed ? &sl.registerMem2 : nullptr);
++		if (sl.mode == PPCREC_FPR_ST_MODE_SINGLE || sl.mode == PPCREC_FPR_ST_MODE_SINGLE_FTZ)
++		{
++			if (sl.flags2.notExpanded)
++			{
++				lget(d);
++				op(OP_I64_REINTERPRET_F64);
++				op(OP_I32_WRAP_I64);
++			}
++			else if (sl.mode == PPCREC_FPR_ST_MODE_SINGLE_FTZ)
++			{
++				lget(d);
++				op(OP_F32_DEMOTE_F64);
++				op(OP_I32_REINTERPRET_F32);
++			}
++			else
++			{
++				// stfs truncates instead of rounding: build the single directly from the double bits
++				lget(d);
++				op(OP_I64_REINTERPRET_F64);
++				ltee(L_TL + 1);
++				i64c(52);
++				op(OP_I64_SHR_U);
++				op(OP_I32_WRAP_I64);
++				i32c(0x7FF);
++				op(OP_I32_AND);
++				i32c(874);
++				op(OP_I32_SUB);
++				i32c(23);
++				op(OP_I32_LT_U);
++				blockStart(OP_IF, T_I32);
++				{
++					// denormal result: scale before extracting the mantissa
++					lget(d);
++					f64c(0x1p149);
++					op(OP_F64_MUL);
++					op(OP_F64_ABS);
++					c.u8(0xFC);
++					c.uleb(2); // i32.trunc_sat_f64_s
++					lget(L_TL + 1);
++					i64c(63);
++					op(OP_I64_SHR_U);
++					op(OP_I32_WRAP_I64);
++					i32c(31);
++					op(OP_I32_SHL);
++					op(OP_I32_OR);
++				}
++				op(OP_ELSE);
++				{
++					lget(L_TL + 1);
++					i64c(29);
++					op(OP_I64_SHR_U);
++					op(OP_I32_WRAP_I64);
++					i32c(0x3FFFFFFF);
++					op(OP_I32_AND);
++					lget(L_TL + 1);
++					i64c(62);
++					op(OP_I64_SHR_U);
++					op(OP_I32_WRAP_I64);
++					i32c(30);
++					op(OP_I32_SHL);
++					op(OP_I32_OR);
++				}
++				end();
++			}
++			bswap32();
++			mem(OP_I32_STORE, 0, 0);
++		}
++		else if (sl.mode == PPCREC_FPR_ST_MODE_DOUBLE)
++		{
++			lget(d);
++			op(OP_I64_REINTERPRET_F64);
++			bswap64();
++			mem(OP_I64_STORE, 0, 0);
++		}
++		else if (sl.mode == PPCREC_FPR_ST_MODE_UI32_FROM_PS0)
++		{
++			lget(d);
++			op(OP_I64_REINTERPRET_F64);
++			op(OP_I32_WRAP_I64);
++			bswap32();
++			mem(OP_I32_STORE, 0, 0);
++		}
++		else
++			return false;
++		return true;
++	}
++
++	bool WasmGen::fpr_r_r(IMLInstruction* inst)
++	{
++		auto& rR = inst->op_fpr_r_r.regR;
++		auto& rA = inst->op_fpr_r_r.regA;
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_FPR_FLOAT_TO_INT:
++			lget(fpr(rA));
++			c.u8(0xFC);
++			c.uleb(2); // i32.trunc_sat_f64_s
++			lset(gpr(rR));
++			return true;
++		case IMLOperation::OP_FPR_INT_TO_FLOAT:
++			lget(gpr(rA));
++			op(OP_F64_CONVERT_I32_S);
++			lset(fpr(rR));
++			return true;
++		case IMLOperation::OP_FPR_BITCAST_INT_TO_FLOAT:
++			if (rA.GetRegFormat() != IMLRegFormat::I32)
++				return false;
++			lget(gpr(rA));
++			op(OP_F32_REINTERPRET_I32);
++			op(OP_F64_PROMOTE_F32);
++			lset(fpr(rR));
++			return true;
++		default:
++			break;
++		}
++		uint32 r = fpr(rR);
++		uint32 a = fpr(rA);
++		auto binop = [&](uint8 o) {
++			lget(r);
++			lget(a);
++			op(o);
++		};
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_FPR_ASSIGN: lget(a); break;
++		case IMLOperation::OP_FPR_MULTIPLY: binop(OP_F64_MUL); break;
++		case IMLOperation::OP_FPR_DIVIDE: binop(OP_F64_DIV); break;
++		case IMLOperation::OP_FPR_ADD: binop(OP_F64_ADD); break;
++		case IMLOperation::OP_FPR_SUB: binop(OP_F64_SUB); break;
++		case IMLOperation::OP_FPR_FCTIWZ:
++			// 32bit truncated integer in the low word (zero extended)
++			lget(a);
++			c.u8(0xFC);
++			c.uleb(2);
++			op(OP_I64_EXTEND_I32_U);
++			op(OP_F64_REINTERPRET_I64);
++			break;
++		default:
++			return false;
++		}
++		lset(r);
++		return true;
++	}
++
++	bool WasmGen::fpr_r_r_r(IMLInstruction* inst)
++	{
++		uint8 o;
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_FPR_MULTIPLY: o = OP_F64_MUL; break;
++		case IMLOperation::OP_FPR_ADD: o = OP_F64_ADD; break;
++		case IMLOperation::OP_FPR_SUB: o = OP_F64_SUB; break;
++		case IMLOperation::OP_FPR_DIVIDE: o = OP_F64_DIV; break;
++		default: return false;
++		}
++		lget(fpr(inst->op_fpr_r_r_r.regA));
++		lget(fpr(inst->op_fpr_r_r_r.regB));
++		op(o);
++		lset(fpr(inst->op_fpr_r_r_r.regR));
++		return true;
++	}
++
++	bool WasmGen::fpr_r_r_r_r(IMLInstruction* inst)
++	{
++		if (inst->operation != IMLOperation::OP_FPR_SELECT)
++			return false;
++		// R = (A >= 0.0) ? C : B
++		lget(fpr(inst->op_fpr_r_r_r_r.regC));
++		lget(fpr(inst->op_fpr_r_r_r_r.regB));
++		lget(fpr(inst->op_fpr_r_r_r_r.regA));
++		f64c(0.0);
++		op(OP_F64_GE);
++		op(OP_SELECT);
++		lset(fpr(inst->op_fpr_r_r_r_r.regR));
++		return true;
++	}
++
++	bool WasmGen::fpr_r(IMLInstruction* inst)
++	{
++		uint32 r = fpr(inst->op_fpr_r.regR);
++		switch (inst->operation)
++		{
++		case IMLOperation::OP_FPR_NEGATE:
++			lget(r);
++			op(OP_F64_NEG);
++			break;
++		case IMLOperation::OP_FPR_LOAD_ONE:
++			f64c(1.0);
++			break;
++		case IMLOperation::OP_FPR_ABS:
++			lget(r);
++			op(OP_F64_ABS);
++			break;
++		case IMLOperation::OP_FPR_NEGATIVE_ABS:
++			lget(r);
++			op(OP_F64_ABS);
++			op(OP_F64_NEG);
++			break;
++		case IMLOperation::OP_FPR_ROUND_TO_SINGLE_PRECISION_BOTTOM:
++			lget(r);
++			op(OP_F32_DEMOTE_F64);
++			op(OP_F64_PROMOTE_F32);
++			break;
++		case IMLOperation::OP_FPR_EXPAND_F32_TO_F64:
++			lget(r);
++			op(OP_I64_REINTERPRET_F64);
++			op(OP_I32_WRAP_I64);
++			op(OP_F32_REINTERPRET_I32);
++			op(OP_F64_PROMOTE_F32);
++			break;
++		default:
++			return false;
++		}
++		lset(r);
++		return true;
++	}
++
++	bool WasmGen::fpr_compare(IMLInstruction* inst)
++	{
++		uint32 a = fpr(inst->op_fpr_compare.regA);
++		uint32 b = fpr(inst->op_fpr_compare.regB);
++		switch (inst->op_fpr_compare.cond)
++		{
++		case IMLCondition::UNORDERED_GT:
++			lget(a);
++			lget(b);
++			op(OP_F64_GT);
++			break;
++		case IMLCondition::UNORDERED_LT:
++			lget(a);
++			lget(b);
++			op(OP_F64_LT);
++			break;
++		case IMLCondition::UNORDERED_EQ:
++			lget(a);
++			lget(b);
++			op(OP_F64_EQ);
++			break;
++		case IMLCondition::UNORDERED_U:
++			lget(a);
++			lget(a);
++			op(OP_F64_NE);
++			lget(b);
++			lget(b);
++			op(OP_F64_NE);
++			op(OP_I32_OR);
++			break;
++		default:
++			return false;
++		}
++		lset(gpr(inst->op_fpr_compare.regR));
++		return true;
++	}
++
++	bool EmitInstruction(WasmGen& g, IMLInstruction* inst)
++	{
++		switch (inst->type)
++		{
++		case IMLType::R_NAME: return g.r_name(inst);
++		case IMLType::NAME_R: return g.name_r(inst);
++		case IMLType::R_R: return g.r_r(inst);
++		case IMLType::R_S32: return g.r_s32(inst);
++		case IMLType::R_R_S32: return g.r_r_s32(inst);
++		case IMLType::R_R_S32_CARRY: return g.r_r_s32_carry(inst);
++		case IMLType::R_R_R: return g.r_r_r(inst);
++		case IMLType::R_R_R_CARRY: return g.r_r_r_carry(inst);
++		case IMLType::COMPARE: return g.compare(inst);
++		case IMLType::COMPARE_S32: return g.compare_s32(inst);
++		case IMLType::MACRO: return g.macro(inst);
++		case IMLType::LOAD: return g.load(inst, false);
++		case IMLType::LOAD_INDEXED: return g.load(inst, true);
++		case IMLType::STORE: return g.store(inst, false);
++		case IMLType::STORE_INDEXED: return g.store(inst, true);
++		case IMLType::ATOMIC_CMP_STORE: return g.atomic_cmp_store(inst);
++		case IMLType::CALL_IMM: return g.call_imm(inst);
++		case IMLType::NO_OP: return true;
++		case IMLType::FPR_LOAD: return g.fpr_load(inst, false);
++		case IMLType::FPR_LOAD_INDEXED: return g.fpr_load(inst, true);
++		case IMLType::FPR_STORE: return g.fpr_store(inst, false);
++		case IMLType::FPR_STORE_INDEXED: return g.fpr_store(inst, true);
++		case IMLType::FPR_R_R: return g.fpr_r_r(inst);
++		case IMLType::FPR_R_R_R: return g.fpr_r_r_r(inst);
++		case IMLType::FPR_R_R_R_R: return g.fpr_r_r_r_r(inst);
++		case IMLType::FPR_R: return g.fpr_r(inst);
++		case IMLType::FPR_COMPARE: return g.fpr_compare(inst);
++		default: return false;
++		}
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------- function generation
++
++// Functions are collected into batch modules: a module per function costs too much memory per worker
++// (every V8 module has its own code space and metadata, and every worker that runs PPC code instantiates them).
++// Jump table entries of a pending batch already point to their final table slots. Until the batch is flushed
++// and instantiated the dispatcher sees an unavailable slot and falls back to the interpreter.
++struct WasmBatch
++{
++	std::vector<WasmSig> types;
++	std::vector<std::vector<uint8>> bodies;              // locals + code + end
++	std::vector<std::pair<uint32, uint32>> entries;      // (body index, segment index)
++	uint32 slotBase{};
++	size_t byteSize{};
++};
++static WasmBatch s_batch;
++static std::mutex s_batchMutex;
++static constexpr size_t kBatchMaxEntries = 512;
++static constexpr size_t kBatchMaxBytes = 1024 * 1024;
++
++static uint32 SigIndex(std::vector<WasmSig>& types, const WasmSig& sig)
++{
++	for (size_t i = 0; i < types.size(); i++)
++		if (types[i] == sig)
++			return (uint32)i;
++	types.push_back(sig);
++	return (uint32)types.size() - 1;
++}
++
++static void WasmJit_FlushLocked()
++{
++	WasmBatch& b = s_batch;
++	if (b.entries.empty())
++	{
++		b = WasmBatch();
++		return;
++	}
++	const uint32 typeEntry = SigIndex(b.types, {{T_I32}, {T_I32}});
++	const uint32 typeBody = SigIndex(b.types, {{T_I32, T_I32}, {T_I32}});
++	const uint32 numBodies = (uint32)b.bodies.size();
++	const uint32 numEntries = (uint32)b.entries.size();
++
++	WasmBuf mod;
++	const uint8 header[] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
++	mod.b.insert(mod.b.end(), header, header + sizeof(header));
++	{
++		WasmBuf s;
++		s.uleb(b.types.size());
++		for (auto& t : b.types)
++		{
++			s.u8(0x60);
++			s.uleb(t.params.size());
++			for (auto p : t.params)
++				s.u8(p);
++			s.uleb(t.results.size());
++			for (auto r : t.results)
++				s.u8(r);
++		}
++		mod.section(1, s);
++	}
++	{
++		WasmBuf s;
++		s.uleb(2);
++		s.str("e");
++		s.str("m");
++		s.u8(0x02); // memory
++		s.u8(0x03); // shared, has max
++		s.uleb(0);
++		s.uleb(65536);
++		s.str("e");
++		s.str("t");
++		s.u8(0x01); // table
++		s.u8(0x70); // funcref
++		s.u8(0x00);
++		s.uleb(0);
++		mod.section(2, s);
++	}
++	{
++		WasmBuf s;
++		s.uleb(numBodies + numEntries);
++		for (uint32 i = 0; i < numBodies; i++)
++			s.uleb(typeBody);
++		for (uint32 i = 0; i < numEntries; i++)
++			s.uleb(typeEntry);
++		mod.section(3, s);
++	}
++	{
++		WasmBuf s;
++		s.uleb(numEntries);
++		for (uint32 i = 0; i < numEntries; i++)
++		{
++			char name[16];
++			snprintf(name, sizeof(name), "%u", (unsigned)i);
++			s.str(name);
++			s.u8(0x00);
++			s.uleb(numBodies + i);
++		}
++		mod.section(7, s);
++	}
++	{
++		WasmBuf s;
++		s.uleb(numBodies + numEntries);
++		for (auto& body : b.bodies)
++		{
++			s.uleb(body.size());
++			s.b.insert(s.b.end(), body.begin(), body.end());
++		}
++		// entries: body(hCPU, segIndex)
++		for (auto& e : b.entries)
++		{
++			WasmBuf ef;
++			ef.uleb(0);
++			ef.u8(OP_LGET);
++			ef.uleb(0);
++			ef.u8(OP_I32_CONST);
++			ef.sleb(e.second);
++			ef.u8(OP_CALL);
++			ef.uleb(e.first);
++			ef.u8(OP_END);
++			s.uleb(ef.b.size());
++			s.append(ef);
++		}
++		mod.section(10, s);
++	}
++
++	if (!wasmjit_validate(mod.b.data(), (int)mod.b.size()))
++	{
++		// workers will fill the slots with the interpreter fallback stub
++		cemuLog_log(LogType::Force, "[wasmjit] batch module failed validation ({} functions, {} bytes)", numBodies, mod.b.size());
++		s_statFailed += numBodies;
++	}
++
++	auto* m = new WasmJitModule();
++	m->bytes = std::move(mod.b);
++	m->numEntries = numEntries;
++	m->slotBase = b.slotBase;
++	{
++		std::lock_guard _l(s_modMutex);
++		cemu_assert_debug(s_modules.empty() || s_modules.back()->slotBase + s_modules.back()->numEntries == m->slotBase);
++		s_modules.push_back(m);
++		s_numModules.store((uint32)s_modules.size(), std::memory_order_release);
++	}
++	s_statModules++;
++	s_statBytes += m->bytes.size();
++	b = WasmBatch();
++}
++
++void PPCRecompilerWasm_flush()
++{
++	std::lock_guard _l(s_batchMutex);
++	WasmJit_FlushLocked();
++}
++
++bool PPCRecompiler_generateWasmCode(PPCRecFunction_t* PPCRecFunction, ppcImlGenContext_t* ppcImlGenContext)
++{
++	std::lock_guard _batchLock(s_batchMutex);
++	WasmGen g(s_batch.types);
++	auto& segs = ppcImlGenContext->segmentList2;
++	const uint32 numSegs = (uint32)segs.size();
++	if (numSegs == 0)
++		return false;
++	std::unordered_map<IMLSegment*, uint32> segIndex;
++	for (uint32 i = 0; i < numSegs; i++)
++		segIndex[segs[i]] = i;
++
++	const uint32 typeEntry = g.TypeIndex({{T_I32}, {T_I32}});
++	const uint32 typeBody = g.TypeIndex({{T_I32, T_I32}, {T_I32}});
++
++	// body: loop { block*N { br_table } seg0 ... segN-1 }
++	g.blockStart(OP_LOOP, T_VOID);
++	for (uint32 i = 0; i < numSegs; i++)
++		g.blockStart(OP_BLOCK, T_VOID);
++	g.lget(WasmGen::L_SEG);
++	g.c.u8(OP_BR_TABLE);
++	g.c.uleb(numSegs);
++	for (uint32 i = 0; i < numSegs; i++)
++		g.c.uleb(i);
++	g.c.uleb(numSegs - 1);
++
++	for (uint32 si = 0; si < numSegs; si++)
++	{
++		g.end(); // end of block si -> code of segment si follows
++		IMLSegment* seg = segs[si];
++		const uint32 loopDepth = numSegs - 1 - si;
++		auto gotoSeg = [&](IMLSegment* target, uint32 extraDepth) {
++			if (!target)
++			{
++				g.op(OP_UNREACHABLE);
++				return;
++			}
++			g.i32c((sint32)segIndex[target]);
++			g.lset(WasmGen::L_SEG);
++			g.br(loopDepth + extraDepth);
++		};
++		auto gotoOrFallthrough = [&](IMLSegment* target) {
++			if (target && si + 1 < numSegs && segs[si + 1] == target)
++				return; // falls into the next segment
++			gotoSeg(target, 0);
++		};
++
++		bool endsWithReturn = false;
++		bool handledEnd = false;
++		for (size_t i = 0; i < seg->imlList.size(); i++)
++		{
++			IMLInstruction* inst = seg->imlList.data() + i;
++			if (inst->type == IMLType::CONDITIONAL_JUMP)
++			{
++				g.lget(g.gpr(inst->op_conditional_jump.registerBool));
++				if (!inst->op_conditional_jump.mustBeTrue)
++					g.op(OP_I32_EQZ);
++				g.blockStart(OP_IF, T_VOID);
++				gotoSeg(seg->nextSegmentBranchTaken, 1);
++				g.end();
++				gotoOrFallthrough(seg->nextSegmentBranchNotTaken);
++				handledEnd = true;
++			}
++			else if (inst->type == IMLType::JUMP)
++			{
++				gotoSeg(seg->nextSegmentBranchTaken, 0);
++				handledEnd = true;
++			}
++			else if (inst->type == IMLType::CJUMP_CYCLE_CHECK)
++			{
++				g.hcpuLoad32(offsetof(PPCInterpreter_t, remainingCycles));
++				g.i32c(0);
++				g.op(OP_I32_LT_S);
++				g.blockStart(OP_IF, T_VOID);
++				gotoSeg(seg->nextSegmentBranchTaken, 1);
++				g.end();
++				gotoOrFallthrough(seg->nextSegmentBranchNotTaken);
++				handledEnd = true;
++			}
++			else
++			{
++				if (!EmitInstruction(g, inst))
++				{
++					cemuLog_log(LogType::Force, "[wasmjit] unsupported IML type {} op {} in 0x{:08x}", (uint32)inst->type, (uint32)inst->operation, PPCRecFunction->ppcAddress);
++					s_statFailed++;
++					return false;
++				}
++				if (inst->type == IMLType::MACRO && inst->operation != IMLOperation::MACRO_COUNT_CYCLES)
++					endsWithReturn = true;
++			}
++		}
++		if (!handledEnd && !endsWithReturn)
++			gotoOrFallthrough(seg->nextSegmentBranchNotTaken);
++	}
++	g.end(); // loop
++	g.op(OP_UNREACHABLE);
++	g.end(); // function
++
++	// entry points
++	std::vector<IMLSegment*> entries;
++	for (uint32 i = 0; i < numSegs; i++)
++		if (segs[i]->isEnterable)
++			entries.push_back(segs[i]);
++	if (entries.empty())
++		return false;
++
++	// local declarations + code
++	WasmBuf f;
++	f.uleb(3);
++	f.uleb(IMLArchWasm::PHYSREG_GPR_COUNT + WasmGen::NUM_TI);
++	f.u8(T_I32);
++	f.uleb(WasmGen::NUM_TL);
++	f.u8(T_I64);
++	f.uleb(IMLArchWasm::PHYSREG_FPR_COUNT + WasmGen::NUM_TF);
++	f.u8(T_F64);
++	f.append(g.c);
++
++	// add to batch
++	if (s_batch.bodies.empty())
++		s_batch.slotBase = s_nextSlot;
++	const uint32 bodyIndex = (uint32)s_batch.bodies.size();
++	const uint32 firstSlot = s_batch.slotBase + (uint32)s_batch.entries.size();
++	s_batch.byteSize += f.b.size();
++	s_batch.bodies.push_back(std::move(f.b));
++	for (auto* e : entries)
++		s_batch.entries.emplace_back(bodyIndex, segIndex[e]);
++	s_nextSlot = firstSlot + (uint32)entries.size();
++	s_statFuncs++;
++
++	// entry point i is at table index slotBase + i. x86Code + x64Offset forms the jump table value
++	PPCRecFunction->x86Code = (void*)(uintptr_t)firstSlot;
++	PPCRecFunction->x86Size = s_batch.bodies.back().size();
++	for (auto* seg : segs)
++		seg->x64Offset = 0;
++	for (size_t i = 0; i < entries.size(); i++)
++		entries[i]->x64Offset = (uint32)i;
++	if (s_batch.entries.size() >= kBatchMaxEntries || s_batch.byteSize >= kBatchMaxBytes)
++		WasmJit_FlushLocked();
++	return true;
++}
+diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h
+new file mode 100644
+index 0000000..db766d4
+--- /dev/null
++++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++// PPC -> WebAssembly backend (IML -> wasm module per recompiled function)
++//
++// Every recompiled PPC function becomes a small wasm module that imports the shared linear memory
++// and the main module's function table. Its entry points are written into the main function table at
++// fixed indices (identical on every worker), so a jump table entry is simply a C function pointer of type
++// uint32(*)(PPCInterpreter_t*). Each worker instantiates the modules lazily before calling them.
++//
++// Return value protocol of generated entry points:
++//   addr (4-byte aligned)  continue at addr
++//   addr | 1               leave recompiler, interpret instruction at addr
++//   2                      continue at hCPU->instructionPointer (after HLE calls)
++//   3                      leave recompiler, hCPU->instructionPointer unchanged (instantiation failure stub)
++
++namespace IMLArchWasm
++{
++	static constexpr int PHYSREG_GPR_BASE = 0;
++	static constexpr int PHYSREG_GPR_COUNT = 32;
++	static constexpr int PHYSREG_FPR_BASE = 32;
++	static constexpr int PHYSREG_FPR_COUNT = 32;
++};
++
++bool PPCRecompiler_generateWasmCode(struct PPCRecFunction_t* PPCRecFunction, struct ppcImlGenContext_t* ppcImlGenContext);
++void PPCRecompilerWasm_init();
++void PPCRecompilerWasm_flush();
+diff --git a/src/Cafe/HW/Espresso/Recompiler/IML/IMLRegisterAllocator.cpp b/src/Cafe/HW/Espresso/Recompiler/IML/IMLRegisterAllocator.cpp
+index 6fe2e98..34877ff 100644
+--- a/src/Cafe/HW/Espresso/Recompiler/IML/IMLRegisterAllocator.cpp
++++ b/src/Cafe/HW/Espresso/Recompiler/IML/IMLRegisterAllocator.cpp
+@@ -147,6 +147,13 @@ static void GetInstructionFixedRegisters(IMLInstruction* instruction, IMLFixedRe
+ 		SetupCallingConvention(instruction, fixedRegs, intParamToPhysReg, floatParamToPhysReg, IMLArchAArch64::PHYSREG_GPR_BASE + 0, IMLArchAArch64::PHYSREG_FPR_BASE + 0, volatileRegs);
+ 	}
+ }
++#elif defined(__EMSCRIPTEN__)
++// wasm: calls take their arguments from any local and locals survive calls, no constraints
++static void GetInstructionFixedRegisters(IMLInstruction* instruction, IMLFixedRegisters& fixedRegs)
++{
++	fixedRegs.listInput.clear();
++	fixedRegs.listOutput.clear();
++}
+ #else
+ // x86-64
+ static void GetInstructionFixedRegisters(IMLInstruction* instruction, IMLFixedRegisters& fixedRegs)
 diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
-index 3851700..f046a0c 100644
+index 3851700..2a0e525 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
 +++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
-@@ -673,6 +673,10 @@ void PPCRecompiler_init()
+@@ -18,6 +18,9 @@
+ #ifdef __aarch64__
+ #include "BackendAArch64/BackendAArch64.h"
+ #endif
++#if defined(__EMSCRIPTEN__)
++#include "BackendWasm/BackendWasm.h"
++#endif
+ #include "util/highresolutiontimer/HighResolutionTimer.h"
+ 
+ #define PPCREC_FORCE_SYNCHRONOUS_COMPILATION	0 // if 1, then function recompilation will block and execute on the thread that called PPCRecompiler_visitAddressNoBlock
+@@ -114,6 +117,23 @@ void PPCRecompiler_recompileIfUnvisited(uint32 enterAddress)
+ 	PPCRecompiler_visitAddressNoBlock(enterAddress);
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++// see BackendWasm.cpp
++void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr);
++
++PPCREC_JUMP_ENTRY* PPCRecWebJumpTable::AllocBlock(size_t b)
++{
++	static std::mutex s_allocMutex;
++	std::lock_guard _l(s_allocMutex);
++	PPCREC_JUMP_ENTRY* p = blocks[b].load(std::memory_order_acquire);
++	if (!p)
++	{
++		p = (PPCREC_JUMP_ENTRY*)calloc((size_t)1 << kBlockShift, sizeof(PPCREC_JUMP_ENTRY)); // nullptr == unvisited
++		blocks[b].store(p, std::memory_order_release);
++	}
++	return p;
++}
++#else
+ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
+ {
+ #if BOOST_OS_WINDOWS
+@@ -141,6 +161,7 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
+ 		PPCRecompiler_visitAddressNoBlock(hCPU->instructionPointer);
+ 	}
+ }
++#endif
+ 
+ void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 enterAddress)
+ {
+@@ -248,7 +269,14 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
+ 	{
+ 		return nullptr;
+ 	}
++#elif defined(__EMSCRIPTEN__)
++	if (!PPCRecompiler_generateWasmCode(ppcRecFunc, &ppcImlGenContext))
++	{
++		delete ppcRecFunc;
++		return nullptr;
++	}
+ #endif
++#if !defined(__EMSCRIPTEN__)
+ 	if (ActiveSettings::DumpRecompilerFunctionsEnabled())
+ 	{
+ 		FileStream* fs = FileStream::createFile2(ActiveSettings::GetUserDataPath(fmt::format("dump/recompiler/ppc_{:08x}.bin", ppcRecFunc->ppcAddress)));
+@@ -258,6 +286,7 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
+ 			delete fs;
+ 		}
+ 	}
++#endif
+ 
+ 	// collect list of PPC-->x64 entry points
+ 	entryPointsOut.clear();
+@@ -337,6 +366,14 @@ void PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext_t& ppcImlGenCont
+ 	auto& fprPhysPool = raParam.GetPhysRegPool(IMLRegFormat::F64);
+ 	for (auto i = IMLArchAArch64::PHYSREG_FPR_BASE; i < IMLArchAArch64::PHYSREG_FPR_BASE + IMLArchAArch64::PHYSREG_FPR_COUNT; i++)
+ 		fprPhysPool.SetAvailable(i);
++#elif defined(__EMSCRIPTEN__)
++	// wasm locals: no real register pressure
++	auto& gprPhysPool = raParam.GetPhysRegPool(IMLRegFormat::I64);
++	for (int i = 0; i < IMLArchWasm::PHYSREG_GPR_COUNT; i++)
++		gprPhysPool.SetAvailable(IMLArchWasm::PHYSREG_GPR_BASE + i);
++	auto& fprPhysPool = raParam.GetPhysRegPool(IMLRegFormat::F64);
++	for (int i = 0; i < IMLArchWasm::PHYSREG_FPR_COUNT; i++)
++		fprPhysPool.SetAvailable(IMLArchWasm::PHYSREG_FPR_BASE + i);
+ #endif
+ 
+ 	IMLRegisterAllocator_AllocateRegisters(&ppcImlGenContext, raParam);
+@@ -494,6 +531,9 @@ void PPCRecompiler_thread()
+ 			if(s_ppcRecompilerState.workerThreadStopSignal)
+ 				return;
+ 		}
++#if defined(__EMSCRIPTEN__)
++		PPCRecompilerWasm_flush(); // publish everything compiled in this round
++#endif
+ 	}
+ }
+ 
+@@ -571,7 +611,11 @@ extern "C" DLLEXPORT uintptr_t* PPCRecompiler_getJumpTableBase()
+ {
+ 	if (ppcRecompilerInstanceData == nullptr)
+ 		return nullptr;
++#if defined(__EMSCRIPTEN__)
++	return nullptr;
++#else
+ 	return (uintptr_t*)ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable;
++#endif
+ }
+ 
+ void PPCRecompiler_deleteFunction(PPCRecFunction_t* func)
+@@ -673,6 +717,13 @@ void PPCRecompiler_init()
  		cemuLog_log(LogType::Force, "Using singlecore interpreter");
  		return;
  	}
-+#if defined(__EMSCRIPTEN__) && !defined(CEMU_WEB_RECOMPILER)
-+	cemuLog_log(LogType::Force, "Recompiler disabled (no WebAssembly backend yet)");
-+	return;
++#if defined(__EMSCRIPTEN__)
++	if (getenv("CEMU_NOJIT"))
++	{
++		cemuLog_log(LogType::Force, "Recompiler disabled (CEMU_NOJIT)");
++		return;
++	}
 +#endif
  	if (LaunchSettings::ForceInterpreter() || LaunchSettings::ForceMultiCoreInterpreter())
  	{
  		cemuLog_log(LogType::Force, "Recompiler disabled. Command line --force-interpreter or force-multicore-interpreter was passed");
+@@ -690,6 +741,8 @@ void PPCRecompiler_init()
+ 	PPCRecompilerX64Gen_generateRecompilerInterfaceFunctions();
+ #elif defined(__aarch64__)
+ 	PPCRecompilerAArch64Gen_generateRecompilerInterfaceFunctions();
++#elif defined(__EMSCRIPTEN__)
++	PPCRecompilerWasm_init();
+ #endif
+     PPCRecompiler_allocateRange(0, 0x1000); // the first entry is used for fallback to interpreter
+     PPCRecompiler_allocateRange(mmuRange_TRAMPOLINE_AREA.getBase(), mmuRange_TRAMPOLINE_AREA.getSize());
+diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h
+index 2460e8b..f4c0ea5 100644
+--- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h
++++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h
+@@ -125,9 +125,39 @@ struct ppcImlGenContext_t
+ 
+ typedef void ATTR_MS_ABI (*PPCREC_JUMP_ENTRY)();
+ 
+-typedef struct  
++#if defined(__EMSCRIPTEN__)
++// wasm32: a flat table would need 256MB of real memory (mmap is not lazy), use 4MB blocks allocated on first access
++struct PPCRecWebJumpTable
+ {
++	static constexpr uint32 kBlockShift = 20; // 1M entries per block (4MB of PPC code)
++	static constexpr uint32 kNumBlocks = (PPC_REC_CODE_AREA_SIZE / 4) >> kBlockShift;
++	std::atomic<PPCREC_JUMP_ENTRY*> blocks[kNumBlocks];
++	PPCREC_JUMP_ENTRY dummy;
++
++	PPCREC_JUMP_ENTRY& operator[](size_t idx)
++	{
++		size_t b = idx >> kBlockShift;
++		if (b >= kNumBlocks) [[unlikely]]
++		{
++			dummy = nullptr;
++			return dummy;
++		}
++		PPCREC_JUMP_ENTRY* p = blocks[b].load(std::memory_order_acquire);
++		if (!p) [[unlikely]]
++			p = AllocBlock(b);
++		return p[idx & ((1u << kBlockShift) - 1)];
++	}
++	PPCREC_JUMP_ENTRY* AllocBlock(size_t b);
++};
++#endif
++
++typedef struct
++{
++#if defined(__EMSCRIPTEN__)
++	PPCRecWebJumpTable ppcRecompilerDirectJumpTable;
++#else
+ 	PPCREC_JUMP_ENTRY ppcRecompilerDirectJumpTable[PPC_REC_ALIGN_TO_4MB(PPC_REC_CODE_AREA_SIZE/4)]; // lookup table for ppc offset to native code function
++#endif
+ 	// x64 data
+ 	alignas(16) uint64 _x64XMM_xorNegateMaskBottom[2];
+ 	alignas(16) uint64 _x64XMM_xorNegateMaskPair[2];
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 index a561a20..3635472 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp

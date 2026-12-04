@@ -98,6 +98,7 @@ set(CEMU_ALL_SRC ${SRC_CAFE} ${SRC_COMMON} ${SRC_UTIL} ${SRC_CEMU} ${SRC_CONFIG}
 
 # Remove things that cannot exist in a browser (native JIT backends, sockets, native APIs)
 list(FILTER CEMU_ALL_SRC EXCLUDE REGEX "Recompiler/BackendX64/")
+list(APPEND CEMU_ALL_SRC ${CEMU_SRC}/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp)
 list(FILTER CEMU_ALL_SRC EXCLUDE REGEX "Cemu/DiscordPresence/")
 list(FILTER CEMU_ALL_SRC EXCLUDE REGEX "imgui_impl_null")
 
@@ -129,7 +130,7 @@ set(CEMU_LINK_FLAGS ${WEB_COMMON_FLAGS}
   --use-port=boost_headers --use-port=zlib --use-port=libpng
   -sINITIAL_MEMORY=4294901760 -sALLOW_MEMORY_GROWTH=0
   -sPTHREAD_POOL_SIZE=48 -sPROXY_TO_PTHREAD=1 -sSTACK_SIZE=4MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB
-  -sEXIT_RUNTIME=0 -sASSERTIONS=1 -sSTACK_OVERFLOW_CHECK=1
+  -sEXIT_RUNTIME=0 -sASSERTIONS=1 -sSTACK_OVERFLOW_CHECK=1 -sALLOW_TABLE_GROWTH=1
   )
 
 # node build for headless testing: direct host filesystem access
