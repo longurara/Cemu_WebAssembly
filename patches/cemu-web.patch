@@ -84,10 +84,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..1209e64
+index 0000000..76697ed
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,1712 @@
+@@ -0,0 +1,1789 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -122,6 +122,15 @@ index 0000000..1209e64
 +	return 3;
 +}
 +
++// table slots of modules this worker has not instantiated yet hold this stub: JIT code that chains into such a slot
++// (see EmitChainExit) comes back to the dispatcher, which loads the module and continues at instructionPointer
++static uint32 WasmJit_UnloadedStub(PPCInterpreter_t* hCPU)
++{
++	return 2;
++}
++
++static bool s_chainEnabled = true;
++
 +static void WasmJit_HLE(PPCInterpreter_t* hCPU, uint32 hleFuncId)
 +{
 +	if (hleFuncId == 0xFFD0)
@@ -151,10 +160,10 @@ index 0000000..1209e64
 +	}
 +});
 +
-+EM_JS(int, wasmjit_instantiate, (const uint8* p, int len, int slotBase, int n, int failStub), {
++EM_JS(int, wasmjit_instantiate, (const uint8* p, int len, int slotBase, int n, int failStub, int unloadedStub), {
 +	var need = slotBase + n;
 +	if (wasmTable.length < need)
-+		wasmTable.grow(need - wasmTable.length);
++		wasmTable.grow(need - wasmTable.length, wasmTable.get(unloadedStub));
 +	try
 +	{
 +		var mod = new WebAssembly.Module(HEAPU8.slice(p, p + len));
@@ -196,7 +205,7 @@ index 0000000..1209e64
 +	}
 +	if (e >= m->slotBase + m->numEntries)
 +		return false;
-+	if (!wasmjit_instantiate(m->bytes.data(), (int)m->bytes.size(), (int)m->slotBase, (int)m->numEntries, (int)(uintptr_t)&WasmJit_FailStub))
++	if (!wasmjit_instantiate(m->bytes.data(), (int)m->bytes.size(), (int)m->slotBase, (int)m->numEntries, (int)(uintptr_t)&WasmJit_FailStub, (int)(uintptr_t)&WasmJit_UnloadedStub))
 +		s_statInstFailed++;
 +	s_statInstances++;
 +	s_statInstBytes += m->bytes.size();
@@ -264,6 +273,7 @@ index 0000000..1209e64
 +	PPCRecompiler_leaveRecompilerCode_unvisited = nullptr;
 +	PPCRecompiler_leaveRecompilerCode_visited = (decltype(PPCRecompiler_leaveRecompilerCode_visited))(uintptr_t)1;
 +	s_tableBase = ((uint32)wasmjit_table_length() + 1024 + 255) & ~255u;
++	s_chainEnabled = getenv("CEMU_NOCHAIN") == nullptr;
 +	s_nextSlot = s_tableBase;
 +	cemuLog_log(LogType::Force, "WebAssembly recompiler initialized (table base {})", s_tableBase);
 +}
@@ -563,6 +573,73 @@ index 0000000..1209e64
 +		}
 +
 +		void hcpuLoad32(uint32 offset) { lget(L_HCPU); mem(OP_I32_LOAD, 2, offset); }
++
++		// stack: guest address to continue at -> (function returns)
++		// Instead of returning to the dispatcher (PPCRecompiler_enter), look the target up in the jump table and
++		// tail-call it directly while there are cycles left. Each return to the dispatcher costs a C round trip
++		// plus a cross-instance call_indirect; BotW runs ~35M blocks per second.
++		void chainExit()
++		{
++			if (!s_chainEnabled)
++			{
++				op(OP_RETURN);
++				return;
++			}
++			const uint32 ip = L_TI + 0, blk = L_TI + 1, e = L_TI + 2;
++			lset(ip);
++			hcpuLoad32(offsetof(PPCInterpreter_t, remainingCycles));
++			i32c(0);
++			op(OP_I32_GT_S);
++			lget(ip);
++			i32cu(PPC_REC_CODE_AREA_END);
++			op(OP_I32_LT_U);
++			op(OP_I32_AND);
++			blockStart(OP_IF, T_VOID);
++			{
++				// two level table: blocks[ip >> 22][(ip >> 2) & 0xFFFFF]
++				lget(ip);
++				i32c(22);
++				op(OP_I32_SHR_U);
++				i32c(2);
++				op(OP_I32_SHL);
++				mem(OP_I32_LOAD, 2, (uint32)(uintptr_t)&ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable.blocks[0]);
++				ltee(blk);
++				blockStart(OP_IF, T_VOID);
++				{
++					lget(blk);
++					lget(ip);
++					i32cu(0x3FFFFC);
++					op(OP_I32_AND);
++					op(OP_I32_ADD);
++					mem(OP_I32_LOAD, 2, 0);
++					ltee(e);
++					i32cu(s_tableBase);
++					op(0x4F); // i32.ge_u
++					lget(e);
++					c.u8(0xFC); // table.size 0
++					c.uleb(16);
++					c.uleb(0);
++					op(OP_I32_LT_U);
++					op(OP_I32_AND);
++					blockStart(OP_IF, T_VOID);
++					{
++						lget(L_HCPU);
++						lget(ip);
++						mem(OP_I32_STORE, 2, offsetof(PPCInterpreter_t, instructionPointer));
++						lget(L_HCPU);
++						lget(e);
++						c.u8(0x13); // return_call_indirect
++						c.uleb(TypeIndex({{T_I32}, {T_I32}}));
++						c.uleb(0);
++					}
++					end();
++				}
++				end();
++			}
++			end();
++			lget(ip);
++			op(OP_RETURN);
++		}
 +
 +		// ---- instructions
 +
@@ -1003,18 +1080,18 @@ index 0000000..1209e64
 +			lget(gpr(inst->op_macro.paramReg));
 +			i32c(~3);
 +			op(OP_I32_AND);
-+			op(OP_RETURN);
++			chainExit();
 +			return true;
 +		case IMLOperation::MACRO_BL:
 +			lget(L_HCPU);
 +			i32cu(inst->op_macro.param + 4);
 +			mem(OP_I32_STORE, 2, offsetof(PPCInterpreter_t, spr.LR));
 +			i32cu(inst->op_macro.param2);
-+			op(OP_RETURN);
++			chainExit();
 +			return true;
 +		case IMLOperation::MACRO_B_FAR:
 +			i32cu(inst->op_macro.param2);
-+			op(OP_RETURN);
++			chainExit();
 +			return true;
 +		case IMLOperation::MACRO_LEAVE:
 +			i32cu(inst->op_macro.param | 1);
@@ -1623,7 +1700,7 @@ index 0000000..1209e64
 +			ef.uleb(0);
 +			ef.u8(OP_I32_CONST);
 +			ef.sleb(e.second);
-+			ef.u8(OP_CALL);
++			ef.u8(s_chainEnabled ? 0x12 : OP_CALL); // return_call: chained blocks must not grow the stack
 +			ef.uleb(e.first);
 +			ef.u8(OP_END);
 +			s.uleb(ef.b.size());

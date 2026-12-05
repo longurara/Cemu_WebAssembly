@@ -1419,6 +1419,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		m_vertexMirror.Flush(m_queue, m_vertexRing);
 		wgpuQueueSubmit(m_queue, 1, &cb);
 		m_submitSerial++;
+		ClearBufferCacheUse();
 		wgpuCommandBufferRelease(cb);
 		wgpuCommandEncoderRelease(m_encoder);
 		m_encoder = nullptr;
@@ -1759,6 +1760,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				(double)(dd - s_lastDD) / 1000.0, (unsigned long long)(ddc - s_lastDDCalls), (double)(vs - s_lastVs) / 1000.0);
 			printf("[WebGPU] passes/s: %llu (fbo passes %llu, proxied attachments %llu, feedback copies %u reused %u)\n", (unsigned long long)(m_passSerial - m_statLastPassSerial), (unsigned long long)m_statFboPasses, (unsigned long long)m_statProxyPasses, m_feedbackCopiesMade, m_feedbackCopiesReused);
 			m_feedbackCopiesMade = m_feedbackCopiesReused = 0;
+			printf("[WebGPU] passes buffer cache uploads/s: direct %u, in command stream %u\n", m_bcDirectUploads, m_bcStagedUploads);
+			m_bcDirectUploads = m_bcStagedUploads = 0;
 			{
 				std::vector<std::pair<uint32, WebGPUTexture*>> v;
 				for (auto& [t, n] : m_feedbackByTex)
@@ -2394,6 +2397,62 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		m_bufferCacheSize = (uint32)bufferSize;
 		m_bufferCache = CreateBuffer((uint64)bufferSize + UBO_BINDING_SIZE, WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "bufferCache");
 	}
+	// 64KB pages of the buffer cache that commands recorded in the current (not yet submitted) encoder read or
+	// write. An upload to untouched pages can go through queue.writeBuffer directly: it lands before the encoder's
+	// commands, which never look at those bytes. Otherwise the upload must be ordered into the command stream,
+	// which ends the render pass.
+	static constexpr uint32 BC_PAGE_SHIFT = 16;
+	std::vector<uint64> m_bcUsed;
+	bool m_bcAnyUsed = false;
+	uint32 m_bcDirectUploads = 0, m_bcStagedUploads = 0;
+	void MarkBufferCacheUse(uint64 offset, uint64 size)
+	{
+		if (size == 0)
+			return;
+		uint64 p0 = offset >> BC_PAGE_SHIFT, p1 = (offset + size - 1) >> BC_PAGE_SHIFT;
+		if (m_bcUsed.size() * 64 <= p1)
+			m_bcUsed.resize(p1 / 64 + 1, 0);
+		for (uint64 p = p0; p <= p1; p++)
+			m_bcUsed[p >> 6] |= 1ull << (p & 63);
+		m_bcAnyUsed = true;
+	}
+	bool BufferCacheRangeUsed(uint64 offset, uint64 size)
+	{
+		if (!m_bcAnyUsed)
+			return false;
+		uint64 p0 = offset >> BC_PAGE_SHIFT, p1 = (offset + size - 1) >> BC_PAGE_SHIFT;
+		for (uint64 p = p0; p <= p1; p++)
+			if ((p >> 6) < m_bcUsed.size() && (m_bcUsed[p >> 6] >> (p & 63)) & 1)
+				return true;
+		return false;
+	}
+	void ClearBufferCacheUse()
+	{
+		if (m_bcAnyUsed)
+			std::fill(m_bcUsed.begin(), m_bcUsed.end(), 0);
+		m_bcAnyUsed = false;
+	}
+	void BufferCacheWrite(uint32 start, const void* data, uint32 size)
+	{
+		uint32 sizeAligned = AlignUp(size, 4);
+		if (!BufferCacheRangeUsed(start, sizeAligned) && (uint64)start + sizeAligned <= (uint64)m_bufferCacheSize + UBO_BINDING_SIZE)
+		{
+			m_bcDirectUploads++;
+			if (size == sizeAligned)
+				wgpuQueueWriteBuffer(m_queue, m_bufferCache, start, data, size);
+			else
+			{
+				m_uploadBuffer.resize(sizeAligned);
+				memcpy(m_uploadBuffer.data(), data, size);
+				memset(m_uploadBuffer.data() + size, 0, sizeAligned - size);
+				wgpuQueueWriteBuffer(m_queue, m_bufferCache, start, m_uploadBuffer.data(), sizeAligned);
+			}
+			return;
+		}
+		m_bcStagedUploads++;
+		StagedBufferWrite(m_bufferCache, start, data, size);
+		MarkBufferCacheUse(start, sizeAligned);
+	}
 	void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) override
 	{
 		if (size <= 0)
@@ -2401,12 +2460,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		uint32 start = bufferOffset & ~3u;
 		uint32 pre = bufferOffset - start;
 		if (pre == 0)
-			StagedBufferWrite(m_bufferCache, start, buffer, size);
+			BufferCacheWrite(start, buffer, size);
 		else
 		{
 			// keep 4 byte alignment: rewrite the leading bytes from guest-independent cache content is not possible,
 			// so we widen the upload using the bytes before 'buffer' (they belong to the same guest range)
-			StagedBufferWrite(m_bufferCache, start, buffer - pre, size + pre);
+			BufferCacheWrite(start, buffer - pre, size + pre);
 		}
 	}
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override
@@ -2419,6 +2478,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		EndPass();
 		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_bufferCache, srcOffset, m_stagingRing, off, sizeAligned);
 		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_stagingRing, off, m_bufferCache, dstOffset, sizeAligned);
+		MarkBufferCacheUse(srcOffset, sizeAligned);
+		MarkBufferCacheUse(dstOffset, sizeAligned);
 	}
 	void bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size) override
 	{
@@ -2429,6 +2490,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			return;
 		EndPass();
 		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_xfbRing, srcOffset, m_bufferCache, dstOffset, sz);
+		MarkBufferCacheUse(dstOffset, sz);
 	}
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override
@@ -2906,6 +2968,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					continue;
 				EndPass();
 				wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_bufferCache, r.cacheOffset + (a - r.phys), m_uniformRing, off + (a - physAddr), (b - a) & ~3u);
+				MarkBufferCacheUse(r.cacheOffset + (a - r.phys), (b - a) & ~3u);
 			}
 		}
 		return (sint32)off;
@@ -4338,6 +4401,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			else if (si.repack.empty() && (vb.offset & 3) == 0)
 			{
 				PSSetVertexBuffer(s, m_bufferCache, vb.offset, std::min<uint64>(vb.size, (uint64)m_bufferCacheSize - vb.offset));
+				MarkBufferCacheUse(vb.offset, std::min<uint64>(vb.size, (uint64)m_bufferCacheSize - vb.offset));
 				continue;
 			}
 			else
