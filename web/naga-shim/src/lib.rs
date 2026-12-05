@@ -174,9 +174,16 @@ fn rewrite_texture_to_lod(line: &str) -> String {
             break;
         }
         let args = rewrite_texture_to_lod(&line[start..j - 1]);
-        out.push_str("textureLod(");
-        out.push_str(&args);
-        out.push_str(", 0.0)");
+        if args.trim_start().starts_with("sampler2DArrayShadow(") {
+            // naga has no textureLod for sampler2DArrayShadow; textureGrad on shadow samplers samples level 0
+            out.push_str("textureGrad(");
+            out.push_str(&args);
+            out.push_str(", vec2(0.0), vec2(0.0))");
+        } else {
+            out.push_str("textureLod(");
+            out.push_str(&args);
+            out.push_str(", 0.0)");
+        }
         i = j;
     }
     out

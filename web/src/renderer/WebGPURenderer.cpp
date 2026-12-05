@@ -2439,15 +2439,15 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			{
 				size_t p = 0;
 				int shown = 0;
-				while (p < source.size() && shown < 12)
+				while (p < source.size() && shown < 40)
 				{
 					size_t e = source.find('\n', p);
 					if (e == std::string::npos)
 						e = source.size();
 					std::string_view line(source.data() + p, e - p);
-					if (line.find("sampler") != std::string_view::npos || line.find("textureLod") != std::string_view::npos)
+					if (line.find("sampler") != std::string_view::npos || line.find("texture") != std::string_view::npos)
 					{
-						LogErr(fmt::format("  glsl: {}", line.substr(0, 200)));
+						printf("[WebGPU]   glsl: %.*s\n", (int)std::min<size_t>(line.size(), 240), line.data());
 						shown++;
 					}
 					p = e + 1;
