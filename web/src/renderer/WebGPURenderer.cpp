@@ -638,6 +638,72 @@ class WebGPUFBO : public LatteCachedFBO
 	WebGPUFBO(uint64 key) : LatteCachedFBO(key) {}
 };
 
+static std::mutex s_psovrMutex;
+static std::string s_psovrRuntime;
+static bool s_psovrRuntimeSet = false;
+static std::atomic<uint32> s_psovrGen{0};
+static std::string GetPsOverrideSpec()
+{
+	std::lock_guard<std::mutex> lock(s_psovrMutex);
+	if (s_psovrRuntimeSet)
+		return s_psovrRuntime;
+	const char* e = getenv("CEMU_WEB_PSOVR");
+	return e ? e : "";
+}
+static char s_psovrBuf[65536];
+extern "C" EMSCRIPTEN_KEEPALIVE char* cemu_web_debug_psovr_buf() { return s_psovrBuf; } // JS writes the spec here (no malloc export)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_set_psovr(const char* spec)
+{
+	{
+		std::lock_guard<std::mutex> lock(s_psovrMutex);
+		s_psovrRuntime = spec ? spec : "";
+		s_psovrRuntimeSet = true;
+	}
+	s_psovrGen++;
+}
+
+// debug: replaces the fragment output of pixel shaders. spec: "<hash hex>|<wgsl cond>|<wgsl expr>", several separated
+// by ";;". The expression may use the registers of main_1 (R0f...) and dbgFC (the fragment position).
+static void ApplyPsOverride(std::string& wgsl, uint64 baseHash, const std::string& all)
+{
+	for (size_t s0 = 0; s0 < all.size();)
+	{
+		size_t s1 = all.find(";;", s0);
+		if (s1 == std::string::npos)
+			s1 = all.size();
+		std::string o = all.substr(s0, s1 - s0);
+		s0 = s1 + 2;
+		size_t c = o.find('|'), c2 = c == std::string::npos ? c : o.find('|', c + 1);
+		if (c2 == std::string::npos || strtoull(o.substr(0, c).c_str(), nullptr, 16) != baseHash)
+			continue;
+		const std::string cond = o.substr(c + 1, c2 - c - 1), expr = o.substr(c2 + 1);
+		size_t r = wgsl.rfind("passPixelColor0_ = ");
+		size_t e = r == std::string::npos ? r : wgsl.find(";\n", r);
+		size_t m = wgsl.find("fn main(");
+		size_t me = m == std::string::npos ? m : wgsl.find(") -> FragmentOutput", m);
+		size_t call = m == std::string::npos ? m : wgsl.find("main_1();", m);
+		if (e == std::string::npos || me == std::string::npos || call == std::string::npos || r > m)
+			continue;
+		std::string sig = wgsl.substr(m, me - m);
+		std::string fc = "FC";
+		size_t bp = sig.find("@builtin(position) ");
+		if (bp != std::string::npos)
+		{
+			size_t ns = bp + 19;
+			fc = sig.substr(ns, sig.find(':', ns) - ns);
+		}
+		// edit from the end so earlier offsets stay valid
+		wgsl.insert(call, "dbgFC = " + fc + ";\n    ");
+		if (bp == std::string::npos)
+			wgsl.insert(me, ", @builtin(position) FC: vec4<f32>");
+		const std::string orig = wgsl.substr(r + 19, e - (r + 19));
+		wgsl.replace(r, e - r, "passPixelColor0_ = select(" + orig + ", " + expr + ", " + cond + ")");
+		size_t d = wgsl.find('\n');
+		wgsl.insert(d + 1, "var<private> dbgFC: vec4<f32>;\n");
+		printf("[WebGPU] debug PS override applied to %016llx\n", (unsigned long long)baseHash);
+	}
+}
+
 class WebGPUShader : public RendererShader
 {
   public:
@@ -655,6 +721,9 @@ class WebGPUShader : public RendererShader
 	std::vector<WgslBinding> bindings;
 	char outputKind[8] = {0,0,0,0,0,0,0,0}; // fragment outputs: 0 none, 'f' float, 'u' uint, 'i' sint
 	std::string wgsl;
+	std::string wgslBase; // PS: before the debug output override
+	uint32 ovrGen = 0;
+	uint64 BaseHash() const { return m_baseHash; }
 	uint32 ioMask = 0; // VS: output locations, PS: input locations
 	// streamout (VS only): per buffer: index, stride (bytes), first 16 byte group in the xfb texel row, group count
 	struct XfbBuf
@@ -2967,50 +3036,13 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		// naga prints FLT_MAX with a rounded mantissa that WGSL rejects as out of range
 		for (size_t p = 0; (p = wgsl.find("340282350000000000000000000000000000000f", p)) != std::string::npos;)
 			wgsl.replace(p, 40, "3.4028234e38f");
-		// debug: CEMU_WEB_PSOVR="<hash hex>|<wgsl cond>|<wgsl expr>" replaces the fragment output of one pixel shader (e.g. to show varyings)
+		// debug: CEMU_WEB_PSOVR / cemu_web_debug_set_psovr() replace the fragment output of one pixel shader (e.g. to show varyings)
 		if (stage == 1)
-			if (const char* ovr = getenv("CEMU_WEB_PSOVR"))
-			{
-				// several overrides separated by ";;". The expression may use the registers of main_1 (R0f...) and
-				// dbgFC (the fragment position) to show several values side by side.
-				std::string all = ovr;
-				for (size_t s0 = 0; s0 < all.size();)
-				{
-					size_t s1 = all.find(";;", s0);
-					if (s1 == std::string::npos)
-						s1 = all.size();
-					std::string o = all.substr(s0, s1 - s0);
-					s0 = s1 + 2;
-					size_t c = o.find('|'), c2 = c == std::string::npos ? c : o.find('|', c + 1);
-					if (c2 == std::string::npos || strtoull(o.substr(0, c).c_str(), nullptr, 16) != baseHash)
-						continue;
-					const std::string cond = o.substr(c + 1, c2 - c - 1), expr = o.substr(c2 + 1);
-					size_t r = wgsl.rfind("passPixelColor0_ = ");
-					size_t e = r == std::string::npos ? r : wgsl.find(";\n", r);
-					size_t m = wgsl.find("fn main(");
-					size_t me = m == std::string::npos ? m : wgsl.find(") -> FragmentOutput", m);
-					size_t call = m == std::string::npos ? m : wgsl.find("main_1();", m);
-					if (e == std::string::npos || me == std::string::npos || call == std::string::npos || r > m)
-						continue;
-					std::string sig = wgsl.substr(m, me - m);
-					std::string fc = "FC";
-					size_t bp = sig.find("@builtin(position) ");
-					if (bp != std::string::npos)
-					{
-						size_t ns = bp + 19;
-						fc = sig.substr(ns, sig.find(':', ns) - ns);
-					}
-					// edit from the end so earlier offsets stay valid
-					wgsl.insert(call, "dbgFC = " + fc + ";\n    ");
-					if (bp == std::string::npos)
-						wgsl.insert(me, ", @builtin(position) FC: vec4<f32>");
-					const std::string orig = wgsl.substr(r + 19, e - (r + 19));
-					wgsl.replace(r, e - r, "passPixelColor0_ = select(" + orig + ", " + expr + ", " + cond + ")");
-					size_t d = wgsl.find('\n');
-					wgsl.insert(d + 1, "var<private> dbgFC: vec4<f32>;\n");
-					printf("[WebGPU] debug PS override applied to %016llx\n", (unsigned long long)baseHash);
-				}
-			}
+		{
+			sh->wgslBase = wgsl;
+			sh->ovrGen = s_psovrGen.load();
+			ApplyPsOverride(wgsl, baseHash, GetPsOverrideSpec());
+		}
 		sh->module = CreateModule(wgsl, "latte");
 		sh->wgsl = std::move(wgsl);
 		return sh;
@@ -3481,6 +3513,12 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4);
 						}
 					}
+					if (tv && view && !depthAsFloat && b.sampleType == WGPUTextureSampleType_Float && !IsFilterableFormat(((WebGPUTexture*)view->baseTexture)->fi.format))
+					{
+						auto* bt = (WebGPUTexture*)view->baseTexture;
+						if (m_loggedDummy.insert(0xBAD0000000000000ull ^ (shader->baseHash << 8) ^ b.binding).second)
+							LogErr(fmt::format("unfilterable mismatch: shader {:016x} type {} binding {} bi {} mask {:x} tex {:08x} fmt {}", shader->baseHash, (int)shader->shaderType, b.binding, bi, depthMask, (uint32)bt->physAddress, (int)bt->fi.format));
+					}
 					if (int df = s_debugFlags.load())
 					{
 						bool cube = b.viewDim == WGPUTextureViewDimension_Cube || b.viewDim == WGPUTextureViewDimension_CubeArray;
@@ -3751,6 +3789,24 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 	WGPURenderPipeline GetPipeline(LatteFetchShader* fetchShader, LatteDecompilerShader* vs, LatteDecompilerShader* ps, WebGPUShader* wvs, WebGPUShader* wps, WGPUPrimitiveTopology topology, WGPUIndexFormat stripFormat, std::vector<SlotInfo>*& slots, bool rects, uint32 depthMaskVS, uint32 depthMaskPS)
 	{
 		const uint32* regs = LatteGPUState.contextRegister;
+		if (wps && wps->ovrGen != s_psovrGen.load() && !wps->wgslBase.empty())
+		{
+			// debug: the output override changed at runtime, rebuild this pixel shader (new uid -> new pipelines)
+			wps->ovrGen = s_psovrGen.load();
+			std::string w = wps->wgslBase;
+			ApplyPsOverride(w, wps->BaseHash(), GetPsOverrideSpec());
+			if (w != wps->wgsl)
+			{
+				if (wps->module)
+					wgpuShaderModuleRelease(wps->module);
+				for (auto& v : wps->variants)
+					wgpuShaderModuleRelease(v.second);
+				wps->variants.clear();
+				wps->module = CreateModule(w, "latte");
+				wps->wgsl = std::move(w);
+				wps->uid = m_shaderUidCounter++;
+			}
+		}
 		// pipeline key
 		uint64 h = 0xcbf29ce484222325ull;
 		auto mix = [&](uint64 v) { h = (h ^ v) * 0x100000001b3ull; };

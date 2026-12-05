@@ -552,6 +552,13 @@ async function startEmulator(path, gameUrl, info = {}) {
     }],
   });
   window.cemu = module;
+  // debug: replace pixel shader outputs at runtime, same syntax as ?psovr= ("hash|cond|expr;;...", "" = off)
+  window.cemuSetPsOverride = (spec) => {
+    const bytes = new TextEncoder().encode(spec + "\0");
+    const ptr = module._cemu_web_debug_psovr_buf();
+    module.HEAPU8.set(bytes.subarray(0, 65535), ptr);
+    module._cemu_web_debug_set_psovr(ptr);
+  };
   if (audio) audio.module = module;
   input.attach(module, $("canvas"));
   module.callMain([path]);
