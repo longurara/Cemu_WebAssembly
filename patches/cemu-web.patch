@@ -2001,7 +2001,7 @@ index 2460e8b..f4c0ea5 100644
  	alignas(16) uint64 _x64XMM_xorNegateMaskBottom[2];
  	alignas(16) uint64 _x64XMM_xorNegateMaskPair[2];
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
-index a561a20..cd1d2d6 100644
+index a561a20..878115d 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 @@ -1499,6 +1499,9 @@ public:
@@ -2014,13 +2014,14 @@ index a561a20..cd1d2d6 100644
  					cemu_assert(false);
  				}
  			}
-@@ -1531,6 +1534,14 @@ void LatteBufferCache_removeSingleNodeFromTree(BufferCacheNode* node)
+@@ -1531,6 +1534,15 @@ void LatteBufferCache_removeSingleNodeFromTree(BufferCacheNode* node)
  
  BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
  {
 +#if defined(__EMSCRIPTEN__)
 +	// no real GPU buffer is this large; treat it as garbage instead of aborting on out-of-memory
-+	if (size > 256u * 1024 * 1024)
++	// garbage ranges (shaders fetching with bogus stride/index) can also point outside of guest RAM
++	if (size > 256u * 1024 * 1024 || (size > 4096 && !memory_isAddressRangeAccessible(physAddress, size)))
 +	{
 +		fprintf(stderr, "[BufferCache] ignoring oversized range %08x size %u KB\n", physAddress, size / 1024);
 +		size = 4096;
@@ -2029,7 +2030,7 @@ index a561a20..cd1d2d6 100644
  	MPTR rangeStart = physAddress - (physAddress % CACHE_PAGE_SIZE);
  	MPTR rangeEnd = (physAddress + size + CACHE_PAGE_SIZE_M1) & ~CACHE_PAGE_SIZE_M1;
  
-@@ -1579,9 +1590,17 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
+@@ -1579,9 +1591,17 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
  	range->flagInUse();
  
  	g_renderer->bufferCache_copyStreamoutToMainBuffer(streamoutBufferOffset, range->getBufferOffset(physAddress), size);
@@ -2116,6 +2117,18 @@ index a25e771..b0c08a3 100644
  #include "util/helpers/StateHasher.h"
  #ifdef ENABLE_METAL
  #include "Cafe/HW/Latte/Renderer/Metal/LatteToMtl.h"
+diff --git a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
+index f817f75..33427f7 100644
+--- a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
++++ b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
+@@ -22,4 +22,5 @@ struct LatteSurfaceCopyRect
+ 	uint32 height;
+ };
+ 
+-void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
+\ No newline at end of file
++void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
++void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 diff --git a/src/Cafe/HW/Latte/Core/LatteThread.cpp b/src/Cafe/HW/Latte/Core/LatteThread.cpp
 index 743ab67..6aebfc7 100644
 --- a/src/Cafe/HW/Latte/Core/LatteThread.cpp
@@ -2402,6 +2415,27 @@ index 08b93b1..2042a83 100644
 +	}
 +}
 +#endif
+diff --git a/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp b/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp
+index f4933a6..a1b4b8c 100644
+--- a/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp
++++ b/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp
+@@ -276,6 +276,16 @@ void GX2CopySurfaceInternal(GX2Surface* srcSurface, uint32 srcMip, uint32 srcSli
+ 		copyRect.width = copyWidth;
+ 		copyRect.height = copyHeight;
+ 
++#if defined(__EMSCRIPTEN__)
++		if (srcSurface->tileMode == Latte::E_GX2TILEMODE::TM_LINEAR_SPECIAL)
++		{
++			// the source lives in RAM only, so this is a pure (re)tiling copy which the GPU thread would also do in RAM.
++			// Do it right here: the wait below does not reliably block in the wasm build and games like MK8
++			// read the destination back with the CPU immediately after this call
++			LatteSurfaceCopy_CopyInRAM(srcCopy, dstCopy, copyRect);
++			return;
++		}
++#endif
+ 		LatteAsyncCommand_queueTextureCopy(srcCopy, dstCopy, copyRect);
+ 		// cpu copies have to be finished by the time GX2CopySurface returns
+ 		// since we delegate the copy to the Latte thread, we have to wait for it to finish here
 diff --git a/src/Common/GLInclude/GLInclude.h b/src/Common/GLInclude/GLInclude.h
 index e6a4e8c..c6c92b3 100644
 --- a/src/Common/GLInclude/GLInclude.h

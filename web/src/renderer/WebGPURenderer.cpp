@@ -526,6 +526,8 @@ static uint64 s_viewGeneration = 0; // bumped when texture views die: cached bin
 // sampler compare forced to 32 = Always / 64 = Never; 128 = depth test Always (instead of hiding) for PS in the skip set
 static std::atomic<int> s_debugFlags{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_flags(int f) { s_debugFlags = f; s_viewGeneration++; }
+// debug: host pointer of guest physical memory (read it from JS through HEAPU8)
+extern "C" EMSCRIPTEN_KEEPALIVE uint8* cemu_web_debug_phys_ptr(uint32 phys) { return memory_getPointerFromPhysicalOffset(phys); }
 
 class WebGPUTexture : public LatteTexture
 {
@@ -2183,7 +2185,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			if (m_boundFBO->colorBuffer[i].texture)
 			{
 				auto* bt = (WebGPUTexture*)m_boundFBO->colorBuffer[i].texture->baseTexture;
-				r += fmt::format("c{}:{}/{}x{}@{:08x}m{} ", i, (int)bt->fi.format, bt->width, bt->height, (uint32)bt->physAddress, m_boundFBO->colorBuffer[i].texture->firstMip);
+				auto* cv = m_boundFBO->colorBuffer[i].texture;
+				r += fmt::format("c{}:{}/{}x{}@{:08x}m{}", i, (int)bt->fi.format, bt->width, bt->height, (uint32)bt->physAddress, cv->firstMip);
+				if (bt->hostDepthOrLayers > 1)
+					r += fmt::format("s{}/{}", cv->firstSlice, bt->hostDepthOrLayers);
+				r += " ";
 			}
 		if (m_boundFBO->depthBuffer.texture)
 		{
@@ -2775,7 +2781,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 						{
 							auto* bt = (WebGPUTexture*)view->baseTexture;
 							m_traceTex += fmt::format(" t{}={}/{}x{}#{:08x}{}{}", b.binding, (int)bt->fi.format, bt->width, bt->height, (uint32)bt->physAddress, depthAsFloat ? "(D)" : "", tv ? "" : "(DUMMY)");
-							if (bt->width <= 8 && bt->height <= 8)
+							if (bt->width <= 32 && bt->height <= 32)
 								{
 									const uint32* mp = (const uint32*)memory_getPointerFromPhysicalOffset(bt->physAddress);
 									m_traceTex += fmt::format("@{:08x}[gpu{} tile{} mem {:08x} {:08x} {:08x} {:08x}]", (uint32)bt->physAddress, (int)bt->isUpdatedOnGPU, (int)bt->tileMode, _swapEndianU32(mp[0]), _swapEndianU32(mp[1]), _swapEndianU32(mp[2]), _swapEndianU32(mp[3]));
@@ -3048,8 +3054,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			dbgDepthAlways = s_debugSkipPS.count(ps->baseHash) != 0;
 		}
 		mix(dbgDepthAlways ? 0xDEB6 : 0);
-		if (m_trace)
-			h ^= 0x7EAC5ull << 40; // build a fresh pipeline while tracing so its state gets logged
+		if (m_trace && (s_debugFlags & 256))
+			h ^= 0x7EAC5ull << 40; // debug flag 256: build a fresh pipeline while tracing so its state gets logged
 
 		auto it = m_pipelines.find(h);
 		if (it != m_pipelines.end())
