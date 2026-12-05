@@ -2116,19 +2116,22 @@ index c08c98b..315d59a 100644
  			if ( lookupRangeSize == 0 )
  				lookupRangeSize = 1;
 diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-index 2bd0810..60a8208 100644
+index 2bd0810..5287872 100644
 --- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-@@ -165,6 +165,17 @@ void LatteCP_signalEnterWait()
+@@ -165,6 +165,20 @@ void LatteCP_signalEnterWait()
  * Read a U32 from the command buffer
  * If no data is available then wait in a busy loop
  */
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
 +// web profiling: time the GPU thread spends waiting (no commands / semaphore / flip), in ms, reset by the renderer
-+double g_webCPIdleMs = 0, g_webCPSemWaitMs = 0, g_webCPFlipWaitMs = 0;
-+#define WEB_CP_TIMER_BEGIN double _webT0 = emscripten_get_now();
-+#define WEB_CP_TIMER_END(acc) acc += emscripten_get_now() - _webT0;
++double g_webCPIdleMs = 0, g_webCPSemWaitMs = 0, g_webCPFlipWaitMs = 0, g_webCPWaitRegMemMs = 0;
++#include "Cafe/HW/Latte/Core/WebZone.h"
++extern "C" volatile uint32_t g_webZone = 0;
++extern "C" EMSCRIPTEN_KEEPALIVE uint32_t cemu_web_zone_addr() { return (uint32_t)(uintptr_t)&g_webZone; }
++#define WEB_CP_TIMER_BEGIN double _webT0 = emscripten_get_now(); uint32_t _wzPrev = g_webZone; g_webZone = 1;
++#define WEB_CP_TIMER_END(acc) acc += emscripten_get_now() - _webT0; g_webZone = _wzPrev;
 +#else
 +#define WEB_CP_TIMER_BEGIN
 +#define WEB_CP_TIMER_END(acc)
@@ -2137,7 +2140,7 @@ index 2bd0810..60a8208 100644
  uint32 LatteCP_readU32Deprc()
  {
  	// no display list active
-@@ -175,6 +186,7 @@ uint32 LatteCP_readU32Deprc()
+@@ -175,6 +189,7 @@ uint32 LatteCP_readU32Deprc()
  			return cmdWord;
  
  		g_renderer->NotifyLatteCommandProcessorIdle(); // let the renderer know in case it wants to flush any commands
@@ -2145,7 +2148,7 @@ index 2bd0810..60a8208 100644
  		performanceMonitor.gpuTime_idleTime.beginMeasuring();
  		// no command data available, spin in a busy loop for a bit then check again
  		for (sint32 busy = 0; busy < 80; busy++)
-@@ -184,7 +196,10 @@ uint32 LatteCP_readU32Deprc()
+@@ -184,7 +199,10 @@ uint32 LatteCP_readU32Deprc()
  		LatteThread_HandleOSScreen(); // check if new frame was presented via OSScreen API
  
  		if ( TCL::TCLGPUReadRBWord(cmdWord) )
@@ -2156,7 +2159,7 @@ index 2bd0810..60a8208 100644
  		if (Latte_GetStopSignal())
  			LatteThread_Exit();
  
-@@ -193,6 +208,7 @@ uint32 LatteCP_readU32Deprc()
+@@ -193,6 +211,7 @@ uint32 LatteCP_readU32Deprc()
  		LatteAsyncCommands_checkAndExecute();
  		std::this_thread::yield();
  		performanceMonitor.gpuTime_idleTime.endMeasuring();
@@ -2164,7 +2167,34 @@ index 2bd0810..60a8208 100644
  	}
  	UNREACHABLE;
  }
-@@ -633,6 +649,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -480,6 +499,7 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+ 	{
+ 		// wait for memory address
+ 		performanceMonitor.gpuTime_fenceTime.beginMeasuring();
++		WEB_CP_TIMER_BEGIN
+ 		while (true)
+ 		{
+ 			uint32 fenceMemValue = _swapEndianU32(*fencePtr);
+@@ -535,6 +555,18 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+ 			LatteTiming_HandleTimedVsync();
+ 			LatteAsyncCommands_checkAndExecute();
+ 		}
++#ifdef __EMSCRIPTEN__
++		{
++			static uint32 s_logged = 0;
++			double waited = emscripten_get_now() - _webT0;
++			if (waited > 0.5 && s_logged < 40)
++			{
++				s_logged++;
++				printf("[trace]wrm addr %08x op %u ref %08x mask %08x now %08x waited %.2f ms\n", physAddr, compareOp, fenceValue, fenceMask, _swapEndianU32(*fencePtr), waited);
++			}
++		}
++#endif
++		WEB_CP_TIMER_END(g_webCPWaitRegMemMs)
+ 		performanceMonitor.gpuTime_fenceTime.endMeasuring();
+ 	}
+ 	else
+@@ -633,6 +665,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait
  		LatteCP_signalEnterWait();
@@ -2172,7 +2202,7 @@ index 2bd0810..60a8208 100644
  		size_t loopCount = 0;
  		while (true)
  		{
-@@ -647,6 +664,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -647,6 +680,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  			if (semaphoreData->compare_exchange_strong(oldVal, oldVal - 1))
  				break;
  		}
@@ -2180,7 +2210,7 @@ index 2bd0810..60a8208 100644
  	}
  	else
  	{
-@@ -963,6 +981,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -963,6 +997,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  	MPTR reserved1 = LatteReadCMD(); // reserved
  	// wait for flip
  	uint32 currentFlipCount = LatteGPUState.flipCounter;
@@ -2188,7 +2218,7 @@ index 2bd0810..60a8208 100644
  	while (true)
  	{
  		_mm_pause();
-@@ -974,6 +993,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -974,6 +1009,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  		LatteTiming_HandleTimedVsync();
  		std::this_thread::yield();
  	}
@@ -2196,6 +2226,119 @@ index 2bd0810..60a8208 100644
  	return cmd;
  }
  
+@@ -1196,6 +1232,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
+ 				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
+ 				LatteCMDPtr cmdData = cmd;
+ 				cmd += nWords;
++				WEB_ZONE(0x100 | itCode);
+ 				switch (itCode)
+ 				{
+ 				case IT_SET_CONTEXT_REG:
+diff --git a/src/Cafe/HW/Latte/Core/LatteIndices.cpp b/src/Cafe/HW/Latte/Core/LatteIndices.cpp
+index aa64a70..cafeefa 100644
+--- a/src/Cafe/HW/Latte/Core/LatteIndices.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteIndices.cpp
+@@ -8,6 +8,9 @@
+ #include <immintrin.h>
+ #elif defined(__aarch64__)
+ #include <arm_neon.h>
++#elif defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++#include <wasm_simd128.h>
++#define LATTE_INDICES_WASM_SIMD
+ #endif
+ 
+ struct
+@@ -598,6 +601,72 @@ void LatteIndices_fastConvertU32_NEON(const void* indexDataInput, void* indexDat
+ 
+ #endif
+ 
++#if defined(LATTE_INDICES_WASM_SIMD)
++// wasm SIMD: byte swap 8 (U16) or 4 (U32) indices per step while tracking the maximum
++void LatteIndices_fastConvertU16_WASM(const void* indexDataInput, void* indexDataOutput, uint32 count, uint32& indexMax)
++{
++	const uint8* src = (const uint8*)indexDataInput;
++	uint8* dst = (uint8*)indexDataOutput;
++	uint32 n8 = count >> 3;
++	v128_t vMax = wasm_i16x8_splat(0);
++	for (uint32 i = 0; i < n8; i++)
++	{
++		v128_t v = wasm_v128_load(src + i * 16);
++		v = wasm_i8x16_shuffle(v, v, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++		wasm_v128_store(dst + i * 16, v);
++		vMax = wasm_u16x8_max(vMax, v);
++	}
++	uint32 m = 0;
++	if (n8)
++	{
++		vMax = wasm_u16x8_max(vMax, wasm_i8x16_shuffle(vMax, vMax, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7));
++		vMax = wasm_u16x8_max(vMax, wasm_i8x16_shuffle(vMax, vMax, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3));
++		vMax = wasm_u16x8_max(vMax, wasm_i8x16_shuffle(vMax, vMax, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1));
++		m = wasm_u16x8_extract_lane(vMax, 0);
++	}
++	const uint16* s16 = (const uint16*)(src + n8 * 16);
++	uint16* d16 = (uint16*)(dst + n8 * 16);
++	for (uint32 i = 0; i < (count & 7); i++)
++	{
++		uint16 idx = _swapEndianU16(s16[i]);
++		d16[i] = idx;
++		m = std::max<uint32>(m, idx);
++	}
++	indexMax = std::max(indexMax, m);
++}
++
++void LatteIndices_fastConvertU32_WASM(const void* indexDataInput, void* indexDataOutput, uint32 count, uint32& indexMax)
++{
++	const uint8* src = (const uint8*)indexDataInput;
++	uint8* dst = (uint8*)indexDataOutput;
++	uint32 n4 = count >> 2;
++	v128_t vMax = wasm_i32x4_splat(0);
++	for (uint32 i = 0; i < n4; i++)
++	{
++		v128_t v = wasm_v128_load(src + i * 16);
++		v = wasm_i8x16_shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++		wasm_v128_store(dst + i * 16, v);
++		vMax = wasm_u32x4_max(vMax, v);
++	}
++	uint32 m = 0;
++	if (n4)
++	{
++		vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 2, 3, 0, 1));
++		vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 1, 0, 3, 2));
++		m = (uint32)wasm_i32x4_extract_lane(vMax, 0);
++	}
++	const uint32* s32 = (const uint32*)(src + n4 * 16);
++	uint32* d32 = (uint32*)(dst + n4 * 16);
++	for (uint32 i = 0; i < (count & 3); i++)
++	{
++		uint32 idx = _swapEndianU32(s32[i]);
++		d32[i] = idx;
++		m = std::max(m, idx);
++	}
++	indexMax = std::max(indexMax, m);
++}
++#endif
++
+ template<typename T, typename TInput>
+ void _LatteIndices_alternativeCalculateIndexMax(const void* indexData, uint32 count, uint32 primitiveRestartIndex, uint32& indexMax)
+ {
+@@ -831,6 +900,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+ 				LatteIndices_convertBE<uint16>(indexData, indexOutputPtr, count, indexMax);
+ #elif defined(__aarch64__)
+ 			LatteIndices_fastConvertU16_NEON(indexData, indexOutputPtr, count, indexMax);
++#elif defined(LATTE_INDICES_WASM_SIMD)
++			LatteIndices_fastConvertU16_WASM(indexData, indexOutputPtr, count, indexMax);
+ #else
+ 			LatteIndices_convertBE<uint16>(indexData, indexOutputPtr, count, indexMax);
+ #endif
+@@ -844,6 +915,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+ 				LatteIndices_convertBE<uint32>(indexData, indexOutputPtr, count, indexMax);
+ #elif defined(__aarch64__)
+ 			LatteIndices_fastConvertU32_NEON(indexData, indexOutputPtr, count, indexMax);
++#elif defined(LATTE_INDICES_WASM_SIMD)
++			LatteIndices_fastConvertU32_WASM(indexData, indexOutputPtr, count, indexMax);
+ #else
+ 			LatteIndices_convertBE<uint32>(indexData, indexOutputPtr, count, indexMax);
+ #endif
 diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 index 9c8bd67..965d290 100644
 --- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
@@ -2235,10 +2378,21 @@ index f817f75..33427f7 100644
 +void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 +void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 diff --git a/src/Cafe/HW/Latte/Core/LatteThread.cpp b/src/Cafe/HW/Latte/Core/LatteThread.cpp
-index 743ab67..6aebfc7 100644
+index 743ab67..da6eb19 100644
 --- a/src/Cafe/HW/Latte/Core/LatteThread.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteThread.cpp
-@@ -214,6 +214,12 @@ int Latte_ThreadEntry()
+@@ -115,6 +115,10 @@ void LatteThread_HandleOSScreen()
+ int Latte_ThreadEntry()
+ {
+ 	SetThreadName("LatteThread");
++#ifdef __EMSCRIPTEN__
++	extern thread_local bool t_webIsGpuThread;
++	t_webIsGpuThread = true;
++#endif
+ 	sint32 w,h;
+ 	WindowSystem::GetWindowPhysSize(w,h);
+ 
+@@ -214,6 +218,12 @@ int Latte_ThreadEntry()
  
  std::thread sLatteThread;
  std::mutex sLatteThreadStateMutex;
@@ -2251,7 +2405,7 @@ index 743ab67..6aebfc7 100644
  
  // initializes GPU thread which in turn also activates graphic packs
  // does not return until the thread finished initialization
-@@ -223,6 +229,20 @@ void Latte_Start()
+@@ -223,6 +233,20 @@ void Latte_Start()
  	cemu_assert_debug(!sLatteThreadRunning);
  	sLatteThreadRunning = true;
  	sLatteThreadFinishedInit = false;
@@ -2272,7 +2426,7 @@ index 743ab67..6aebfc7 100644
  	sLatteThread = std::thread(Latte_ThreadEntry);
  	// wait until initialized
  	while (!sLatteThreadFinishedInit)
-@@ -238,6 +258,14 @@ void Latte_Stop()
+@@ -238,6 +262,14 @@ void Latte_Stop()
  		return;
  	sLatteThreadRunning = false;
  	_lock.unlock();
@@ -2311,6 +2465,30 @@ index 60f4c52..b22985d 100644
  	uint64 currentTimer = HighResolutionTimer::now().getTick();
  	if( currentTimer >= LatteGPUState.timer_nextVSync )
  	{
+diff --git a/src/Cafe/HW/Latte/Core/WebZone.h b/src/Cafe/HW/Latte/Core/WebZone.h
+new file mode 100644
+index 0000000..89d910f
+--- /dev/null
++++ b/src/Cafe/HW/Latte/Core/WebZone.h
+@@ -0,0 +1,18 @@
++#pragma once
++// web build profiling: the GPU thread stores the id of the code region it is in, a JS worker samples it
++// through the shared wasm memory (cemu_web_zone_addr) to build a cheap, low-overhead time breakdown
++#ifdef __EMSCRIPTEN__
++#include <cstdint>
++extern "C" volatile uint32_t g_webZone;
++struct WebZoneScope
++{
++	uint32_t prev;
++	explicit WebZoneScope(uint32_t z) : prev(g_webZone) { g_webZone = z; }
++	~WebZoneScope() { g_webZone = prev; }
++};
++#define WEB_ZONE_CAT2(a, b) a##b
++#define WEB_ZONE_CAT(a, b) WEB_ZONE_CAT2(a, b)
++#define WEB_ZONE(z) WebZoneScope WEB_ZONE_CAT(_webZone, __LINE__)(z)
++#else
++#define WEB_ZONE(z)
++#endif
 diff --git a/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp b/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
 index e2c4c4d..4cdd5e3 100644
 --- a/src/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
@@ -2396,7 +2574,7 @@ index 80ec212..ae9dfb1 100644
  			if (flushDC)
  				LatteBufferCache_notifyDCFlush(dst.GetMPTR(), size);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
-index bb31077..4836ec3 100644
+index bb31077..23b2631 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 @@ -2,6 +2,8 @@
@@ -2408,7 +2586,105 @@ index bb31077..4836ec3 100644
  
  #if BOOST_OS_WINDOWS
  #include <synchapi.h>
-@@ -112,7 +114,12 @@ namespace coreinit
+@@ -11,10 +13,81 @@ CRITICAL_SECTION s_csSchedulerLock;
+ pthread_mutex_t s_ptmSchedulerLock;
+ #endif
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++// web profiling: how long the scheduler lock is held (holds over 1ms print the releasing call stack)
++static double s_schedLockAt = 0;
++std::atomic<uint64> g_webSchedHeldUs{0}, g_webSchedLongHolds{0};
++static std::atomic<uint32> s_schedLongPrinted{0};
++thread_local bool t_webIsGpuThread = false;
++std::atomic<uint64> g_webSchedGpuWaitUs{0};
++static bool WebSchedProf() { static const bool s_on = getenv("CEMU_WEB_PROF") != nullptr; return s_on; }
++static inline void WebSchedLockAcquired() { if (WebSchedProf()) s_schedLockAt = emscripten_get_now(); }
++static inline void WebSchedLockReleasing()
++{
++	if (!WebSchedProf())
++		return;
++	double held = emscripten_get_now() - s_schedLockAt;
++	if (held < 0 || held > 10000)
++		return;
++	g_webSchedHeldUs.fetch_add((uint64)(held * 1000.0), std::memory_order_relaxed);
++	if (held > 1.0)
++	{
++		g_webSchedLongHolds.fetch_add(1, std::memory_order_relaxed);
++		if (s_schedLongPrinted.fetch_add(1) < 12)
++		{
++			char buf[4096];
++			emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_FUNC_PARAMS, buf, sizeof(buf));
++			for (char* c = buf; *c; c++)
++				if (*c == '\n')
++					*c = '|';
++			printf("[trace][sched] lock held %.2f ms, released at: %s\n", held, buf);
++		}
++	}
++}
++#else
++static inline void WebSchedLockAcquired() {}
++static inline void WebSchedLockReleasing() {}
++#endif
++
+ void __OSLockScheduler(void* obj)
+ {
+ #if BOOST_OS_WINDOWS
+ 	EnterCriticalSection(&s_csSchedulerLock);
++#elif defined(__EMSCRIPTEN__)
++	// the lock is taken and released at a very high rate by the emulated cores; a thread that sleeps in the futex
++	// (wake-up costs tens of microseconds in browsers) keeps losing the race and starves. The GPU thread signalling
++	// buffer retirement lost ~25% of its time here while the game thread waited for exactly that signal in
++	// GX2DrawDone. Spin on trylock first so waiters grab the lock as soon as it is released
++	// (a woken futex waiter usually finds the lock re-taken by a spinning core and goes back to sleep, so keep
++	// spinning for up to ~2ms; only long holds such as starting a new fiber thread fall through to the futex)
++	double spinStart = 0;
++	const bool gpuProf = t_webIsGpuThread && WebSchedProf();
++	const double gpuWait0 = gpuProf ? emscripten_get_now() : 0.0;
++	for (uint32 i = 0;; i++)
++	{
++		if (pthread_mutex_trylock(&s_ptmSchedulerLock) == 0)
++		{
++			WebSchedLockAcquired();
++			if (gpuProf)
++				g_webSchedGpuWaitUs.fetch_add((uint64)((s_schedLockAt - gpuWait0) * 1000.0), std::memory_order_relaxed);
++			s_schedulerLockCount++;
++			cemu_assert_debug(s_schedulerLockCount <= 1);
++			return;
++		}
++		if ((i & 1023) == 1023)
++		{
++			double now = emscripten_get_now();
++			if (spinStart == 0)
++				spinStart = now;
++			else if (now - spinStart > 2.0)
++				break;
++		}
++	}
++	pthread_mutex_lock(&s_ptmSchedulerLock);
++	WebSchedLockAcquired();
++	if (gpuProf)
++		g_webSchedGpuWaitUs.fetch_add((uint64)((s_schedLockAt - gpuWait0) * 1000.0), std::memory_order_relaxed);
+ #else
+ 	pthread_mutex_lock(&s_ptmSchedulerLock);
+ #endif
+@@ -37,6 +110,7 @@ bool __OSTryLockScheduler(void* obj)
+ #endif
+ 	if (r)
+ 	{
++		WebSchedLockAcquired();
+ 		s_schedulerLockCount++;
+ 		return true;
+ 	}
+@@ -50,6 +124,7 @@ void __OSUnlockScheduler(void* obj)
+ #if BOOST_OS_WINDOWS
+ 	LeaveCriticalSection(&s_csSchedulerLock);
+ #else
++	WebSchedLockReleasing();
+ 	pthread_mutex_unlock(&s_ptmSchedulerLock);
+ #endif
+ }
+@@ -112,7 +187,12 @@ namespace coreinit
  #else
  		pthread_mutexattr_t ma;
  		pthread_mutexattr_init(&ma);
@@ -2536,10 +2812,35 @@ index 08b93b1..fb9aedf 100644
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Event.cpp b/src/Cafe/OS/libs/gx2/GX2_Event.cpp
-index 21ee174..dcfea92 100644
+index 21ee174..c360c12 100644
 --- a/src/Cafe/OS/libs/gx2/GX2_Event.cpp
 +++ b/src/Cafe/OS/libs/gx2/GX2_Event.cpp
-@@ -221,7 +221,15 @@ namespace GX2
+@@ -1,3 +1,8 @@
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include <atomic>
++std::atomic<uint64> g_webDrawDoneWaitUs{0}, g_webDrawDoneCalls{0}, g_webVsyncWaitUs{0};
++#endif
+ #include "Cafe/OS/common/OSCommon.h"
+ #include "GX2_Command.h"
+ #include "GX2_Event.h"
+@@ -201,9 +206,15 @@ namespace GX2
+ 
+ 	void GX2WaitForVsync()
+ 	{
++#ifdef __EMSCRIPTEN__
++		double t0 = emscripten_get_now();
++#endif
+ 		__OSLockScheduler();
+ 		g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
+ 		__OSUnlockScheduler();
++#ifdef __EMSCRIPTEN__
++		g_webVsyncWaitUs.fetch_add((uint64)((emscripten_get_now() - t0) * 1000.0), std::memory_order_relaxed);
++#endif
+ 	}
+ 
+ 	void GX2WaitForFlip()
+@@ -221,7 +232,15 @@ namespace GX2
  		bool forceFullSync = false;
  		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
  			forceFullSync = true;
@@ -2555,6 +2856,22 @@ index 21ee174..dcfea92 100644
  		{
  			GX2ReserveCmdSpace(2);
  			// write PM4 command
+@@ -232,7 +251,15 @@ namespace GX2
+ 		GX2Command_Flush(0x100, true);
+ 
+ 		uint64 ts = GX2GetLastSubmittedTimeStamp();
++#ifdef __EMSCRIPTEN__
++		double t0 = emscripten_get_now();
++		bool r = GX2WaitTimeStamp(ts);
++		g_webDrawDoneWaitUs.fetch_add((uint64)((emscripten_get_now() - t0) * 1000.0), std::memory_order_relaxed);
++		g_webDrawDoneCalls.fetch_add(1, std::memory_order_relaxed);
++		return r;
++#else
+ 		return GX2WaitTimeStamp(ts);
++#endif
+ 	}
+ 
+ 	void GX2Init_event()
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp b/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp
 index f4933a6..a1b4b8c 100644
 --- a/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp

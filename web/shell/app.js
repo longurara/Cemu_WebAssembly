@@ -402,7 +402,7 @@ const perf = { fps: 0, frames: 0, draws: 0, drawsPerSec: 0, mhz: 0, jit: null, s
 
 function handleOutput(line) {
   // per-second stat lines, kept for profiling (window.cemuStatLines)
-  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[Cemu] fiber")) {
+  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] cp ops") || line.startsWith("[WebGPU] detail") || line.startsWith("[WebGPU] passes") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[Cemu] fiber")) {
     const s = (window.cemuStatLines = window.cemuStatLines || []);
     s.push(Math.round(performance.now() / 1000) + " " + line);
     if (s.length > 2000) s.splice(0, s.length - 2000);
@@ -545,6 +545,8 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (query.has("showw")) m.ENV.CEMU_WEB_SHOWW = query.get("showw");
       if (query.has("psovr")) m.ENV.CEMU_WEB_PSOVR = query.get("psovr");
       if (query.has("drawdonesync")) m.ENV.CEMU_WEB_DRAWDONE_SYNC = "1";
+      if (query.has("fbkexact")) m.ENV.CEMU_WEB_FBK_EXACT = "1"; // fresh copy per draw for render-target feedback (slow)
+      if (query.has("prof")) m.ENV.CEMU_WEB_PROF = "1"; // renderer ms/s timers (cost ~20% of the draw path)
     }],
   });
   window.cemu = module;

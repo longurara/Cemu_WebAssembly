@@ -531,12 +531,24 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_uf_rt(uint32 physAddr) 
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_upload(uint32 physAddr) { s_debugDumpUpload = physAddr; }
 static WebGPURenderer* s_wgr = nullptr;
 
+// renderer profiling timers: every emscripten_get_now is a JS call, which cost ~20% of the draw path,
+// so they only run when profiling is requested (URL ?prof -> env CEMU_WEB_PROF)
+static bool WgrProfEnabled()
+{
+	static const bool s_enabled = getenv("CEMU_WEB_PROF") != nullptr;
+	return s_enabled;
+}
+#define s_wgrProf WgrProfEnabled()
+static inline double WgrNow() { return s_wgrProf ? emscripten_get_now() : 0.0; }
+
+#define EndPass() EndPassAt(__LINE__)
+
 struct WgrScopedTimer
 {
 	double& acc;
 	double start;
-	WgrScopedTimer(double& a) : acc(a), start(emscripten_get_now()) {}
-	~WgrScopedTimer() { acc += emscripten_get_now() - start; }
+	WgrScopedTimer(double& a) : acc(a), start(WgrNow()) {}
+	~WgrScopedTimer() { if (s_wgrProf) acc += emscripten_get_now() - start; }
 };
 
 // ------------------------------------------------------------------------------------ texture
@@ -566,6 +578,7 @@ class WebGPUTexture : public LatteTexture
 	uint32 hostDepthOrLayers = 1;
 	WGPUTextureDimension hostDim = WGPUTextureDimension_2D;
 	uint64 writeGen = 1; // bumped by every render pass / copy / clear / upload that writes the texture
+	uint64 contentGen = 1; // bumped by every draw that really writes it (non-zero write mask) and every copy / clear / upload
 	// 1D copy of row 0 for shaders that declare a 1D sampler over a 2D texture (WebGPU can't view 2D as 1D)
 	struct Copy1D
 	{
@@ -723,6 +736,7 @@ class WebGPURenderer : public Renderer
 	uint64 m_submitSerial = 1; // incremented on each submit of m_encoder
 	WGPURenderPassEncoder m_pass = nullptr;
 	uint64 m_passSerial = 0;
+	uint64 m_statLastPassSerial = 0, m_statProxyPasses = 0, m_statFboPasses = 0;
 	double m_tReadbackWait = 0; // ms per report interval spent blocked in WebGPUReadback::ForceFinish
 	uint32 m_readbackForced = 0;
 	struct PassStateCache
@@ -1131,10 +1145,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return m_encoder;
 	}
 
-	void EndPass()
+	std::unordered_map<uint32, uint32> m_endPassSites; // web profiling: which call sites close render passes
+	void EndPassAt(uint32 site)
 	{
 		if (m_pass)
 		{
+			m_endPassSites[site]++;
 			wgpuRenderPassEncoderEnd(m_pass);
 			wgpuRenderPassEncoderRelease(m_pass);
 			m_pass = nullptr;
@@ -1191,14 +1207,22 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	// WebGPU forbids sampling the depth texture that is the pass's depth attachment: sample a copy instead
 	// a texture that is also a color attachment of the current pass can not be sampled in it (WebGPU usage scope rules):
 	// sample a copy of the whole texture instead
-	std::unordered_map<WebGPUTexture*, WGPUTexture> m_feedbackCopies;
-	uint32 m_feedbackCopiesMade = 0;
+	struct FeedbackCopy
+	{
+		WGPUTexture tex = nullptr;
+		uint64 gen = ~0ull; // texture contentGen when the copy was taken
+		uint64 pass = ~0ull; // m_passSerial when the copy was taken
+	};
+	std::unordered_map<WebGPUTexture*, FeedbackCopy> m_feedbackCopies;
+	uint32 m_feedbackCopiesMade = 0, m_feedbackCopiesReused = 0;
+	std::unordered_map<WebGPUTexture*, uint32> m_feedbackByTex;
+	std::map<std::pair<uint64, uint32>, uint32> m_feedbackByShader; // (shader hash, stage*100 + unit) -> feedback binds
 	void DropFeedbackCopy(WebGPUTexture* t)
 	{
 		auto it = m_feedbackCopies.find(t);
 		if (it != m_feedbackCopies.end())
 		{
-			wgpuTextureRelease(it->second);
+			wgpuTextureRelease(it->second.tex);
 			m_feedbackCopies.erase(it);
 		}
 	}
@@ -1211,9 +1235,60 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				return true;
 		return false;
 	}
+	// WebGPU forbids sampling a subresource that is a color attachment of the current pass, but other mips/slices
+	// of the same texture may be sampled freely. Mip chain generation (render mip N while sampling mip N-1) and
+	// array/atlas updates hit this constantly in BotW: copying the whole texture for those cost ~300 extra
+	// render passes per frame. Returns true only if the sampled range really overlaps a bound attachment.
+	uint32 m_feedbackSkipped = 0;
+	bool SampledRangeOverlapsAttachment(WebGPUTextureView* view, WGPUTextureViewDimension viewDim)
+	{
+		auto* t = (WebGPUTexture*)view->baseTexture;
+		if (!m_boundFBO || !t->tex)
+			return true;
+		uint32 texMips = wgpuTextureGetMipLevelCount(t->tex);
+		uint32 mip0 = std::min<uint32>(std::min<uint32>(view->firstMip, 15), texMips - 1);
+		uint32 mipN = std::clamp<uint32>(view->numMip, 1, texMips - mip0);
+		const bool is3D = t->hostDim == WGPUTextureDimension_3D;
+		uint32 layers = is3D ? 1 : t->hostDepthOrLayers;
+		uint32 sl0 = std::min<uint32>(view->firstSlice, layers - 1);
+		uint32 slN = (viewDim == WGPUTextureViewDimension_2D || viewDim == WGPUTextureViewDimension_1D) ? 1 : layers - sl0; // arrays/cubes: assume the rest
+		for (int i = 0; i < 8; i++)
+		{
+			LatteTextureView* av = m_boundFBO->colorBuffer[i].texture;
+			if (!av || av->baseTexture != view->baseTexture)
+				continue;
+			uint32 am = std::min<uint32>(av->firstMip, texMips - 1);
+			if (am < mip0 || am >= mip0 + mipN)
+				continue;
+			uint32 as = std::min<uint32>(av->firstSlice, layers - 1);
+			if (is3D || (as >= sl0 && as < sl0 + slN))
+			{
+				static std::unordered_set<uint64> s_logged;
+				uint64 k = ((uint64)t->physAddress << 8) ^ ((uint64)i << 4) ^ (uint64)viewDim;
+				if (s_logged.size() < 24 && s_logged.insert(k).second)
+					printf("[trace]fbk tex %08x fmt %d %ux%u L%u mips %u | sampled mip %u+%u slice %u+%u dim %d | attachment %d mip %u slice %u | draw %u\n", (uint32)t->physAddress, (int)t->fi.format, t->width, t->height, layers, texMips, mip0, mipN, sl0, slN, (int)viewDim, i, am, as, m_frameDraw);
+				return true;
+			}
+		}
+		return false;
+	}
+
 	WGPUTexture GetFeedbackCopy(WebGPUTexture* t)
 	{
-		WGPUTexture& c = m_feedbackCopies[t];
+		FeedbackCopy& fc = m_feedbackCopies[t];
+		WGPUTexture& c = fc.tex;
+		// nothing was drawn or written since the last copy (several samplers of one draw, or consecutive draws that
+		// only sample it): the copy is still exact, so keep the render pass going
+		// within one render pass, keep sampling the copy taken when the pass started instead of ending the pass for a
+		// fresh copy before every draw. BotW's terrain shader reads its own pixel of the G-buffer target it writes
+		// (~600 draws per frame); a fresh copy per draw cost ~5000 extra render passes per second (15 -> 20 fps).
+		// Only differs where two draws of one pass touch the same pixel. ?fbkexact restores the exact behaviour.
+		static const bool s_stale = getenv("CEMU_WEB_FBK_EXACT") == nullptr;
+		if (c && (fc.gen == t->contentGen || (s_stale && fc.pass + 1 == m_passSerial)))
+		{
+			m_feedbackCopiesReused++;
+			return c;
+		}
 		uint32 mips = wgpuTextureGetMipLevelCount(t->tex);
 		if (!c)
 		{
@@ -1241,6 +1316,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
 		}
 		m_feedbackCopiesMade++;
+		m_feedbackByTex[t]++;
+		fc.gen = t->contentGen;
+		fc.pass = m_passSerial;
 		return c;
 	}
 
@@ -1337,6 +1415,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			return;
 		WGPUCommandBuffer cb = wgpuCommandEncoderFinish(m_encoder, nullptr);
 		FlushUniforms();
+		m_indexMirror.Flush(m_queue, m_indexRing);
+		m_vertexMirror.Flush(m_queue, m_vertexRing);
 		wgpuQueueSubmit(m_queue, 1, &cb);
 		m_submitSerial++;
 		wgpuCommandBufferRelease(cb);
@@ -1352,6 +1432,34 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	struct UniformDedup { uint32 off, size, gen; };
 	std::unordered_map<uint64, UniformDedup> m_uniformDedup;
 	uint32 m_uniformReused = 0, m_uniformUploaded = 0;
+	uint64 m_uniformCmpBytes = 0, m_uniformCopyBytes = 0, m_uniformFlushBytes = 0;
+	double m_tUni = 0, m_tIdx = 0;
+
+	// CPU mirror of a GPU ring buffer: per-draw writes become memcpys, flushed with one writeBuffer before each submit
+	// (each wgpuQueueWriteBuffer is a JS call plus an IPC message, far too slow to issue per draw)
+	struct MirroredRing
+	{
+		std::vector<uint8> mirror;
+		uint32 dirtyBegin = 0xFFFFFFFF, dirtyEnd = 0;
+		void Write(uint32 off, const void* data, uint32 size, uint32 ringSize)
+		{
+			if (mirror.empty())
+				mirror.resize(ringSize, 0);
+			memcpy(mirror.data() + off, data, size);
+			dirtyBegin = std::min(dirtyBegin, off);
+			dirtyEnd = std::max(dirtyEnd, off + size);
+		}
+		void Flush(WGPUQueue q, WGPUBuffer buf)
+		{
+			if (dirtyBegin >= dirtyEnd)
+				return;
+			uint32 b = dirtyBegin & ~3u, e = std::min<uint32>(AlignUp(dirtyEnd, 4), (uint32)mirror.size());
+			wgpuQueueWriteBuffer(q, buf, b, mirror.data() + b, e - b);
+			dirtyBegin = 0xFFFFFFFF;
+			dirtyEnd = 0;
+		}
+	};
+	MirroredRing m_indexMirror, m_vertexMirror;
 
 	void FlushUniforms()
 	{
@@ -1359,6 +1467,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			return;
 		uint32 b = m_uniformDirtyBegin & ~3u, e = AlignUp(m_uniformDirtyEnd, 4);
 		wgpuQueueWriteBuffer(m_queue, m_uniformRing, b, m_uniformMirror.data() + b, e - b);
+		m_uniformFlushBytes += e - b;
 		m_uniformDirtyBegin = 0xFFFFFFFF;
 		m_uniformDirtyEnd = 0;
 	}
@@ -1371,7 +1480,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (allowReuse)
 		{
 			auto it = m_uniformDedup.find(dedupKey);
-			if (it != m_uniformDedup.end() && it->second.gen == m_uniformGen && it->second.size == size && memcmp(m_uniformMirror.data() + it->second.off, data, size) == 0)
+			if (it != m_uniformDedup.end() && it->second.gen == m_uniformGen && it->second.size == size && (m_uniformCmpBytes += size, memcmp(m_uniformMirror.data() + it->second.off, data, size) == 0))
 			{
 				m_uniformReused++;
 				return it->second.off;
@@ -1385,6 +1494,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			m_uniformDedup.clear();
 		}
 		memcpy(m_uniformMirror.data() + off, data, size);
+		m_uniformCopyBytes += size;
 		m_uniformDirtyBegin = std::min(m_uniformDirtyBegin, off);
 		m_uniformDirtyEnd = std::max(m_uniformDirtyEnd, off + size);
 		m_uniformDedup[dedupKey] = {off, size, m_uniformGen};
@@ -1641,10 +1751,62 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			printf("[WebGPU] readback forced %u wait %.0f ms/s\n", m_readbackForced, m_tReadbackWait);
 			m_readbackForced = 0;
 			m_tReadbackWait = 0;
-			extern double g_webCPIdleMs, g_webCPSemWaitMs, g_webCPFlipWaitMs;
-			printf("[WebGPU] gpu thread waits ms/s: no commands %.0f semaphore %.0f flip %.0f\n", g_webCPIdleMs, g_webCPSemWaitMs, g_webCPFlipWaitMs);
-			g_webCPIdleMs = g_webCPSemWaitMs = g_webCPFlipWaitMs = 0;
+			extern double g_webCPIdleMs, g_webCPSemWaitMs, g_webCPFlipWaitMs, g_webCPWaitRegMemMs;
+			extern std::atomic<uint64> g_webDrawDoneWaitUs, g_webDrawDoneCalls, g_webVsyncWaitUs;
+			static uint64 s_lastDD = 0, s_lastDDCalls = 0, s_lastVs = 0;
+			uint64 dd = g_webDrawDoneWaitUs.load(), ddc = g_webDrawDoneCalls.load(), vs = g_webVsyncWaitUs.load();
+			printf("[WebGPU] gpu thread waits ms/s: no commands %.0f waitRegMem %.0f semaphore %.0f flip %.0f | game waits ms/s: GX2DrawDone %.0f (%llu calls) GX2WaitForVsync %.0f\n", g_webCPIdleMs, g_webCPWaitRegMemMs, g_webCPSemWaitMs, g_webCPFlipWaitMs,
+				(double)(dd - s_lastDD) / 1000.0, (unsigned long long)(ddc - s_lastDDCalls), (double)(vs - s_lastVs) / 1000.0);
+			printf("[WebGPU] passes/s: %llu (fbo passes %llu, proxied attachments %llu, feedback copies %u reused %u)\n", (unsigned long long)(m_passSerial - m_statLastPassSerial), (unsigned long long)m_statFboPasses, (unsigned long long)m_statProxyPasses, m_feedbackCopiesMade, m_feedbackCopiesReused);
+			m_feedbackCopiesMade = m_feedbackCopiesReused = 0;
+			{
+				std::vector<std::pair<uint32, WebGPUTexture*>> v;
+				for (auto& [t, n] : m_feedbackByTex)
+					v.emplace_back(n, t);
+				std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+				std::string str;
+				char tmp[128];
+				for (size_t k = 0; k < v.size() && k < 8; k++)
+				{
+					snprintf(tmp, sizeof(tmp), " %08x/f%d/%ux%ux%u/m%u=%u", (uint32)v[k].second->physAddress, (int)v[k].second->fi.format, v[k].second->width, v[k].second->height, v[k].second->hostDepthOrLayers, v[k].second->tex ? wgpuTextureGetMipLevelCount(v[k].second->tex) : 0, v[k].first);
+					str += tmp;
+				}
+				if (!str.empty())
+					printf("[WebGPU] passes feedback by texture:%s\n", str.c_str());
+				m_feedbackByTex.clear();
+				std::vector<std::pair<uint32, std::pair<uint64, uint32>>> vs;
+				for (auto& [k, n] : m_feedbackByShader)
+					vs.emplace_back(n, k);
+				std::sort(vs.begin(), vs.end(), [](auto& a, auto& b) { return a.first > b.first; });
+				str.clear();
+				for (size_t k = 0; k < vs.size() && k < 8; k++)
+				{
+					snprintf(tmp, sizeof(tmp), " %016llx/s%u/u%u=%u", (unsigned long long)vs[k].second.first, vs[k].second.second / 100, vs[k].second.second % 100, vs[k].first);
+					str += tmp;
+				}
+				if (!str.empty())
+					printf("[WebGPU] passes feedback by shader:%s\n", str.c_str());
+				m_feedbackByShader.clear();
+			}
+			{
+				std::vector<std::pair<uint32, uint32>> v(m_endPassSites.begin(), m_endPassSites.end());
+				std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+				std::string line = "[WebGPU] passes closed at line:";
+				for (size_t k = 0; k < v.size() && k < 10; k++)
+					line += fmt::format(" {}={}", v[k].first, v[k].second);
+				puts(line.c_str());
+				m_endPassSites.clear();
+			}
+			m_statLastPassSerial = m_passSerial;
+			m_statFboPasses = m_statProxyPasses = 0;
+			s_lastDD = dd;
+			s_lastDDCalls = ddc;
+			s_lastVs = vs;
+			g_webCPIdleMs = g_webCPSemWaitMs = g_webCPFlipWaitMs = g_webCPWaitRegMemMs = 0;
 			printf("[WebGPU] draw breakdown ms/s: sync %.0f getPipeline %.0f bindGroups %.0f vertex+draw %.0f | bg cache hits %u misses %u | uniforms reused %u uploaded %u | state calls skipped %u\n", m_tSync, m_tGetPipe, m_tBind, m_tVtx, m_bgHits, m_bgMisses, m_uniformReused, m_uniformUploaded, m_stateSkipped);
+			printf("[WebGPU] detail: indices %.0f ms, uniforms %.0f ms (cmp %.1f MB copy %.1f MB flush %.1f MB)\n", m_tIdx, m_tUni, m_uniformCmpBytes / 1e6, m_uniformCopyBytes / 1e6, m_uniformFlushBytes / 1e6);
+			m_tIdx = m_tUni = 0;
+			m_uniformCmpBytes = m_uniformCopyBytes = m_uniformFlushBytes = 0;
 			m_bgHits = m_bgMisses = m_uniformReused = m_uniformUploaded = m_stateSkipped = 0;
 			m_tBegin = m_tDraw = m_tPipeline = m_tShader = m_tYield = 0;
 			m_tSync = m_tGetPipe = m_tBind = m_tVtx = 0;
@@ -1784,6 +1946,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					WGPUExtent3D ext = {cb.w, cb.h, 1};
 					wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
 					m_passCopyBacks.push_back(cb);
+					m_statProxyPasses++;
 					ca[i].view = proxy.view;
 					ca[i].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
 				}
@@ -1812,6 +1975,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		}
 		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
 		m_passSerial++;
+		m_statFboPasses++;
 		m_passFBO = fbo;
 	}
 
@@ -1833,6 +1997,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	{
 		auto* t = (WebGPUTexture*)hostTexture;
 		t->writeGen++;
+		t->contentGen++;
 		if (m_trace)
 			printf("[trace] upload %d/%ux%u@%08x mip%d slice%d\n", (int)t->fi.format, t->width, t->height, t->physAddress, mipIndex, sliceIndex);
 		if (s_debugDumpUpload.load() && s_debugDumpUpload.load() == t->physAddress && mipIndex == 0 && sliceIndex == 0)
@@ -1942,6 +2107,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	{
 		auto* d = (WebGPUTexture*)tex;
 		d->writeGen++;
+		d->contentGen++;
 		uint32 mw = std::max<uint32>(1, d->width >> mip), mh = std::max<uint32>(1, d->height >> mip);
 		if (mw > 8 || mh > 8)
 			return;
@@ -2941,12 +3107,14 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	uint32 m_bgHits = 0, m_bgMisses = 0;
 	WGPUBindGroup m_emptyBG = nullptr;
 
+	std::vector<WGPUBindGroupEntry> m_bgEntriesScratch;
 	WGPUBindGroup CreateStageBindGroup(LatteDecompilerShader* shader, WebGPUShader* sh, uint32 group, WGPUShaderStage visibility, uint32 depthMask, DynOffsets& dyn)
 	{
 		dyn.count = 0;
 		if (!sh)
 			return nullptr;
-		std::vector<WGPUBindGroupEntry> entries;
+		std::vector<WGPUBindGroupEntry>& entries = m_bgEntriesScratch; // reused: avoids a heap allocation per draw and stage
+		entries.clear();
 		uint32 texUnitBase = shader->shaderType == LatteConst::ShaderType::Vertex ? LATTE_CEMU_VS_TEX_UNIT_BASE : (shader->shaderType == LatteConst::ShaderType::Pixel ? LATTE_CEMU_PS_TEX_UNIT_BASE : LATTE_CEMU_GS_TEX_UNIT_BASE);
 		uint32 texRegBase = shader->shaderType == LatteConst::ShaderType::Vertex ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : (shader->shaderType == LatteConst::ShaderType::Pixel ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS : Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS);
 		sint32 texBase = shader->resourceMapping.getTextureBaseBindingPoint();
@@ -2961,6 +3129,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			e.binding = b.binding;
 			if (b.kind == BindKind::Uniform || b.kind == BindKind::Storage)
 			{
+				WgrScopedTimer _tu(m_tUni);
 				e.buffer = m_uniformRing;
 				sint32 off = -1;
 				if ((sint32)b.binding == shader->resourceMapping.uniformVarsBufferBindingPoint)
@@ -3032,8 +3201,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 							uint32 word4 = LatteGPUState.contextRegister[texRegBase + relUnit * 7 + 4];
 							if (b.viewDim == WGPUTextureViewDimension_1D && bt->hostDim == WGPUTextureDimension_2D)
 								tv = Get1DCopyView((WebGPUTextureView*)view, word4);
-							else if (!bt->fi.isDepth && IsBoundColorAttachment(bt))
+							else if (!bt->fi.isDepth && IsBoundColorAttachment(bt) && SampledRangeOverlapsAttachment((WebGPUTextureView*)view, b.viewDim))
+							{
+								m_feedbackByShader[{shader->baseHash, (uint32)shader->shaderType * 100 + relUnit}]++;
 								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4, GetFeedbackCopy(bt));
+							}
 							else
 								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4);
 						}
@@ -3876,7 +4048,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				s_debugDumpPS = s_debugDumpDrawVS ? vs->baseHash : ps->baseHash;
 				s_debugDumpUF = s_debugDumpDrawVS ? vs->baseHash : ps->baseHash;
 				s_debugDumpUFRt = 0;
-				for (int tu = 0; tu < 2; tu++)
+				for (int tu = 0; tu < 8; tu++)
 				{
 					const uint32* tr = LatteGPUState.contextRegister + Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + tu * 7;
 					printf("[trace]psd texres%d %08x %08x %08x %08x %08x %08x %08x\n", tu, tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6]);
@@ -3928,8 +4100,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		uint32 hostIndexCount;
 		uint32 indexMax = 0;
 		Renderer::IndexAllocation indexAllocation{};
-		double tSync0 = emscripten_get_now();
+		double tSync0 = WgrNow();
 		LatteIndices_decode(memory_getPointerFromVirtualOffset(indexDataMPTR), indexType, count, primitiveMode, indexMax, hostIndexType, hostIndexCount, indexAllocation);
+		m_tIdx += WgrNow() - tSync0;
 
 		// garbage vertex fetch state (seen in MK8 menu transitions): strides above the WebGPU limit or ranges of
 		// tens of MB would only fail pipeline creation and can exhaust the buffer cache (fatal assert), so drop the draw
@@ -3952,7 +4125,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		}
 		uint8 stageUniformModifiedMask = 0;
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
-		m_tSync += emscripten_get_now() - tSync0;
+		m_tSync += WgrNow() - tSync0;
 
 		WGPUPrimitiveTopology topology;
 		bool needsFanConversion = false;
@@ -3997,7 +4170,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				m_indexRingGeneration++;
 			}
 			m_indexRingPos = indexOffset + bytes;
-			wgpuQueueWriteBuffer(m_queue, m_indexRing, indexOffset, fanIndices.data(), bytes);
+			m_indexMirror.Write(indexOffset, fanIndices.data(), bytes, INDEX_RING_SIZE);
 			indexFormat = WGPUIndexFormat_Uint32;
 			drawIndexCount = fanIndices.size();
 			indexed = true;
@@ -4065,9 +4238,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		}
 		if (s_debugFlags & 4096)
 			m_waitPipeline = true; // debug: never skip draws while their pipeline compiles
-		double tP0 = emscripten_get_now();
+		double tP0 = WgrNow();
 		WGPURenderPipeline pipeline = GetPipeline(fetchShader, vs, ps, wvs, wps, topology, stripFormat, slots, isRects, depthMaskVS, depthMaskPS);
-		m_tGetPipe += emscripten_get_now() - tP0;
+		m_tGetPipe += WgrNow() - tP0;
 		m_waitPipeline = false;
 		if (!pipeline)
 		{
@@ -4080,13 +4253,23 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (m_trace)
 			m_traceTex.clear();
 
-		double tB0 = emscripten_get_now();
+		double tB0 = WgrNow();
 		DynOffsets dynVS, dynPS;
 		WGPUBindGroup bgVS = CreateStageBindGroup(vs, wvs, 0, WGPUShaderStage_Vertex, depthMaskVS, dynVS);
 		WGPUBindGroup bgPS = ps ? CreateStageBindGroup(ps, wps, 1, WGPUShaderStage_Fragment, depthMaskPS, dynPS) : nullptr;
-		m_tBind += emscripten_get_now() - tB0;
+		m_tBind += WgrNow() - tB0;
 		WgrScopedTimer _tv(m_tVtx);
 
+		// attachments this draw really writes: their feedback copies go stale (BotW samples its G-buffer targets
+		// while they are bound, mostly in draws that leave those targets masked off)
+		if (!isXfb && m_boundFBO)
+		{
+			uint32 targetMask = LatteGPUState.contextRegister[Latte::REGADDR::CB_TARGET_MASK];
+			uint32 psOutMask = ps ? ps->pixelColorOutputMask : 0;
+			for (int i = 0; i < 8; i++)
+				if (m_boundFBO->colorBuffer[i].texture && ((targetMask >> (i * 4)) & 0xF) && ((psOutMask >> i) & 1))
+					((WebGPUTexture*)m_boundFBO->colorBuffer[i].texture->baseTexture)->contentGen++;
+		}
 		auto beginPass = [&]() {
 			if (isXfb)
 				BeginXfbPass();
@@ -4266,7 +4449,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				continue;
 			}
 			m_vertexRingPos = off + bytes;
-			wgpuQueueWriteBuffer(m_queue, m_vertexRing, off, m_uploadBuffer.data(), bytes);
+			m_vertexMirror.Write(off, m_uploadBuffer.data(), bytes, VERTEX_RING_SIZE);
 			PSSetVertexBuffer(s, m_vertexRing, off, bytes);
 		}
 		// viewport / scissor clamped to the attachment size
@@ -4445,7 +4628,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			m_indexRingGeneration++;
 		}
 		m_indexRingPos = off + info->size;
-		wgpuQueueWriteBuffer(m_queue, m_indexRing, off, allocation.mem, info->size);
+		m_indexMirror.Write(off, allocation.mem, info->size, INDEX_RING_SIZE);
 		info->offset = off;
 		info->generation = m_indexRingGeneration;
 	}

@@ -260,7 +260,24 @@ int main(int argc, char* argv[])
 		lastSwaps = swaps;
 		lastCycles = cycles;
 		uint64 sw = g_webFiberSwitches.load();
-		printf("[Cemu] fiber switches/s: %llu  vsync signals: %llu polls: %llu\n", (unsigned long long)(sw - lastSwitches), (unsigned long long)g_webVsyncSignals.load(), (unsigned long long)g_webVsyncPolls.load());
+		{
+			extern std::atomic<uint64> g_webFiberWakeNs, g_webFiberSlowWakes, g_webSchedHeldUs, g_webSchedLongHolds;
+			static uint64 s_lastHeld = 0, s_lastLong = 0;
+			uint64 held = g_webSchedHeldUs.load(), lng = g_webSchedLongHolds.load();
+			extern std::atomic<uint64> g_webSchedGpuWaitUs;
+			static uint64 s_lastGpuWait = 0;
+			uint64 gw = g_webSchedGpuWaitUs.load();
+			printf("[Cemu] fiber sched lock held %.0f ms/s, holds over 1ms: %llu, gpu thread waited %.0f ms/s\n", (double)(held - s_lastHeld) / 1000.0, (unsigned long long)(lng - s_lastLong), (double)(gw - s_lastGpuWait) / 1000.0);
+			s_lastGpuWait = gw;
+			s_lastHeld = held;
+			s_lastLong = lng;
+			static uint64 s_lastWakeNs = 0, s_lastSlow = 0;
+			uint64 wns = g_webFiberWakeNs.load(), slow = g_webFiberSlowWakes.load();
+			uint64 n = sw - lastSwitches;
+			printf("[Cemu] fiber switches/s: %llu  wake latency avg %.1f us, total %.0f ms/s, slow(>20us) %llu  vsync signals: %llu polls: %llu\n", (unsigned long long)n, n ? (double)(wns - s_lastWakeNs) / 1e3 / n : 0.0, (double)(wns - s_lastWakeNs) / 1e6, (unsigned long long)(slow - s_lastSlow), (unsigned long long)g_webVsyncSignals.load(), (unsigned long long)g_webVsyncPolls.load());
+			s_lastWakeNs = wns;
+			s_lastSlow = slow;
+		}
 		lastSwitches = sw;
 		{
 			static uint64 s_lastEnters = 0, s_lastCalls = 0;

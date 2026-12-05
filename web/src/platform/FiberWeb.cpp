@@ -72,6 +72,7 @@ namespace
 	struct FiberImpl
 	{
 		FutexSemaphore wake;
+		double releaseTime{0};
 		pthread_t thread{};
 		bool threadStarted{false};
 		std::atomic_bool exitRequested{false};
@@ -175,6 +176,9 @@ Fiber* Fiber::PrepareCurrentThread(void* privateData)
 }
 
 std::atomic<uint64> g_webFiberSwitches{0};
+std::atomic<uint64> g_webFiberWakeNs{0};   // sum of release -> resumed latency
+std::atomic<uint64> g_webFiberSlowWakes{0}; // wakes that took over 20us (target was sleeping in the futex)
+static bool FiberWakeProf() { static const bool s_on = getenv("CEMU_WEB_PROF") != nullptr; return s_on; }
 
 void Fiber::Switch(Fiber& targetFiber)
 {
@@ -199,10 +203,23 @@ void Fiber::Switch(Fiber& targetFiber)
 		pthread_attr_destroy(&attr);
 	}
 	std::atomic_thread_fence(std::memory_order_seq_cst);
+	const bool prof = FiberWakeProf();
+	if (prof)
+		target->releaseTime = emscripten_get_now();
 	target->wake.release();
 	leaving->wake.acquire();
 	if (leaving->exitRequested)
 		pthread_exit(nullptr);
+	if (prof)
+	{
+		double lat = emscripten_get_now() - leaving->releaseTime;
+		if (lat >= 0 && lat < 1000.0)
+		{
+			g_webFiberWakeNs.fetch_add((uint64)(lat * 1e6), std::memory_order_relaxed);
+			if (lat > 0.02)
+				g_webFiberSlowWakes.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 	RestoreFiberLocals(leaving->tlsBlob);
 }
