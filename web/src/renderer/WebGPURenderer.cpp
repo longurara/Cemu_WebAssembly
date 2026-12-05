@@ -35,6 +35,7 @@
 #include <emscripten/heap.h>
 #include <unordered_map>
 #include <map>
+#include "Cafe/HW/Latte/Core/WebZone.h"
 
 // ------------------------------------------------------------------------------------ JS glue
 
@@ -563,6 +564,8 @@ static uint64 s_viewGeneration = 0; // bumped when texture views die: cached bin
 // sampler compare forced to 32 = Always / 64 = Never; 128 = depth test Always (instead of hiding) for PS in the skip set
 static std::atomic<int> s_debugFlags{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_flags(int f) { s_debugFlags = f; s_viewGeneration++; }
+static std::atomic<uint32> s_debugNullTex{0}; // debug: bind the dummy texture instead of the texture at this address
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_null_tex(uint32 physAddr) { s_debugNullTex = physAddr; s_debugFlags = s_debugFlags | 0x40000000; s_viewGeneration++; }
 // debug: host pointer of guest physical memory (read it from JS through HEAPU8)
 // guards against garbage vertex fetch constants (e.g. stale/ASCII data in SQ_VTX resources)
 static inline bool GuestRangeValid(MPTR addr, uint32 size)
@@ -653,6 +656,7 @@ class WebGPUShader : public RendererShader
 	struct XfbBuf
 	{
 		uint32 buffer, stride, texelOffset, groups, words; // words: ints written per vertex
+		uint32 writeMask[4]; // words the shader actually exports; the others keep the buffer contents (e.g. vertex colors between skinned attributes)
 	};
 	std::vector<XfbBuf> xfb;
 	uint32 xfbT = 0; // total 16 byte groups per vertex
@@ -1734,7 +1738,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (s_debugFlags & 8192)
 			m_trace = true; // debug: continuous trace (e.g. across a level load)
 		m_swapCount++;
+		const uint32_t zonePrev = g_webZone;
+		g_webZone = 0x2001;
 		Submit();
+		g_webZone = 0x2002;
 		if (m_frameView)
 		{
 			wgpuTextureViewRelease(m_frameView);
@@ -1744,9 +1751,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		}
 		{
 			WgrScopedTimer _t(m_tYield);
+			g_webZone = 0x2003;
 			wgr_yield(); // let the browser present the canvas frame
+			g_webZone = 0x2004;
 		}
 		ReportTimers();
+		g_webZone = zonePrev;
 	}
 
 	void ReportTimers()
@@ -2551,13 +2561,14 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	struct XfbGatherParams
 	{
 		uint32 count, baseInstance, baseVertex, stride, texelOffset, words, dstWord, total;
+		uint32 writeMask[4];
 	};
 	void XfbGather(const XfbGatherParams& prm)
 	{
 		if (!m_xfbGather)
 		{
 			const char* src = R"(
-struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOffset: u32, words: u32, dstWord: u32, total: u32 }
+struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOffset: u32, words: u32, dstWord: u32, total: u32, mask: vec4<u32> }
 @group(0) @binding(0) var t: texture_2d<u32>;
 @group(0) @binding(1) var<storage, read_write> o: array<u32>;
 @group(0) @binding(2) var<uniform> p: P;
@@ -2566,6 +2577,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
   if (i >= p.total) { return; }
   let e = i / p.words;
   let w = i % p.words;
+  if (((p.mask[w >> 5u] >> (w & 31u)) & 1u) == 0u) { return; } // word not exported by the shader: keep the buffer contents
   let inst = e / p.count;
   let v = e % p.count;
   let L = (p.baseInstance + inst) * 16u + p.baseVertex + v;
@@ -2862,7 +2874,30 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				size_t lb = ap == std::string::npos ? ap : source.find('[', ap);
 				uint32 n = lb == std::string::npos ? stride / 4 : (uint32)atoi(source.c_str() + lb + 1);
 				uint32 g = (n + 3) / 4;
-				sh->xfb.push_back({b, stride, sh->xfbT, g, n});
+				WebGPUShader::XfbBuf xb{b, stride, sh->xfbT, g, n, {0, 0, 0, 0}};
+				if (getenv("CEMU_WEB_XFB_MASK")) // experimental: copy only the words the shader exports (sbN[idx] = ...)
+				{
+					const std::string pat = fmt::format("sb{}[", b);
+					for (size_t q = 0; (q = source.find(pat, q)) != std::string::npos; q += pat.size())
+					{
+						if (q > 0 && (isalnum((unsigned char)source[q - 1]) || source[q - 1] == '_'))
+							continue;
+						const char* np = source.c_str() + q + pat.size();
+						if (!isdigit((unsigned char)*np))
+							continue;
+						char* ep = nullptr;
+						unsigned long idx = strtoul(np, &ep, 10);
+						if (*ep != ']' || strncmp(ep + 1, " = ", 3) != 0)
+							continue;
+						if (idx < 128)
+							xb.writeMask[idx >> 5] |= 1u << (idx & 31);
+					}
+					if (n > 128 || (xb.writeMask[0] | xb.writeMask[1] | xb.writeMask[2] | xb.writeMask[3]) == 0)
+						xb.writeMask[0] = xb.writeMask[1] = xb.writeMask[2] = xb.writeMask[3] = 0xFFFFFFFF; // unknown: copy all
+				}
+				else
+					xb.writeMask[0] = xb.writeMask[1] = xb.writeMask[2] = xb.writeMask[3] = 0xFFFFFFFF; // like Cemu: copy the whole range
+				sh->xfb.push_back(xb);
 				sh->xfbT += g;
 			}
 		}
@@ -2889,18 +2924,44 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		if (stage == 1)
 			if (const char* ovr = getenv("CEMU_WEB_PSOVR"))
 			{
-				std::string o = ovr;
-				size_t c = o.find('|'), c2 = c == std::string::npos ? c : o.find('|', c + 1);
-				if (c2 != std::string::npos && strtoull(o.substr(0, c).c_str(), nullptr, 16) == baseHash)
+				// several overrides separated by ";;". The expression may use the registers of main_1 (R0f...) and
+				// dbgFC (the fragment position) to show several values side by side.
+				std::string all = ovr;
+				for (size_t s0 = 0; s0 < all.size();)
 				{
-					size_t r = wgsl.rfind("return FragmentOutput(");
-					size_t e = r == std::string::npos ? r : wgsl.find(");", r);
-					if (e != std::string::npos)
+					size_t s1 = all.find(";;", s0);
+					if (s1 == std::string::npos)
+						s1 = all.size();
+					std::string o = all.substr(s0, s1 - s0);
+					s0 = s1 + 2;
+					size_t c = o.find('|'), c2 = c == std::string::npos ? c : o.find('|', c + 1);
+					if (c2 == std::string::npos || strtoull(o.substr(0, c).c_str(), nullptr, 16) != baseHash)
+						continue;
+					const std::string cond = o.substr(c + 1, c2 - c - 1), expr = o.substr(c2 + 1);
+					size_t r = wgsl.rfind("passPixelColor0_ = ");
+					size_t e = r == std::string::npos ? r : wgsl.find(";\n", r);
+					size_t m = wgsl.find("fn main(");
+					size_t me = m == std::string::npos ? m : wgsl.find(") -> FragmentOutput", m);
+					size_t call = m == std::string::npos ? m : wgsl.find("main_1();", m);
+					if (e == std::string::npos || me == std::string::npos || call == std::string::npos || r > m)
+						continue;
+					std::string sig = wgsl.substr(m, me - m);
+					std::string fc = "FC";
+					size_t bp = sig.find("@builtin(position) ");
+					if (bp != std::string::npos)
 					{
-						std::string orig = wgsl.substr(r + 22, e - (r + 22));
-						wgsl.replace(r, e + 2 - r, "return FragmentOutput(select(" + orig + ", " + o.substr(c2 + 1) + ", " + o.substr(c + 1, c2 - c - 1) + "));");
-						printf("[WebGPU] debug PS override applied to %016llx\n", (unsigned long long)baseHash);
+						size_t ns = bp + 19;
+						fc = sig.substr(ns, sig.find(':', ns) - ns);
 					}
+					// edit from the end so earlier offsets stay valid
+					wgsl.insert(call, "dbgFC = " + fc + ";\n    ");
+					if (bp == std::string::npos)
+						wgsl.insert(me, ", @builtin(position) FC: vec4<f32>");
+					const std::string orig = wgsl.substr(r + 19, e - (r + 19));
+					wgsl.replace(r, e - r, "passPixelColor0_ = select(" + orig + ", " + expr + ", " + cond + ")");
+					size_t d = wgsl.find('\n');
+					wgsl.insert(d + 1, "var<private> dbgFC: vec4<f32>;\n");
+					printf("[WebGPU] debug PS override applied to %016llx\n", (unsigned long long)baseHash);
 				}
 			}
 		sh->module = CreateModule(wgsl, "latte");
@@ -4625,6 +4686,24 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		{
 			// one draw per 16 byte group: the viewport selects the texture row the fragment shader reads as group index
 			uint32 T = wvs->xfbT;
+			if (s_debugDumpPS.load() == vs->baseHash)
+			{
+				s_debugDumpPS = 0;
+				printf("[trace]psd xfb draw count %u inst %u baseVertex %u indexed %d\n", count, instanceCount, baseVertex, (int)indexed);
+				for (auto& xb : wvs->xfb)
+					printf("[trace]psd xfb buf %u stride %u words %u groups %u texelOffset %u ringOff %d mask %08x %08x\n", xb.buffer, xb.stride, xb.words, xb.groups, xb.texelOffset, xb.buffer < 4 ? m_xfbRingOffset[xb.buffer] : -1, xb.writeMask[0], xb.writeMask[1]);
+				const std::string& src = wvs->wgsl;
+				size_t p = 0;
+				while (p < src.size())
+				{
+					size_t e = src.find('\n', p);
+					if (e == std::string::npos)
+						e = src.size();
+					printf("[trace]psd %s\n", src.substr(p, e - p).c_str());
+					p = e + 1;
+				}
+				printf("[trace]psd end\n");
+			}
 			if (indexed && count > 16)
 			{
 				// the gather assumes vertex i of the draw is vertex index baseVertex + i
@@ -4660,6 +4739,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				prm.words = std::min(xb.words, xb.groups * 4);
 				prm.dstWord = (uint32)m_xfbRingOffset[xb.buffer] / 4;
 				prm.total = count * instanceCount * prm.words;
+				memcpy(prm.writeMask, xb.writeMask, sizeof(prm.writeMask));
 				if ((uint64)m_xfbRingOffset[xb.buffer] + (uint64)count * instanceCount * xb.stride > 8 * 1024 * 1024 + 4096)
 					continue;
 				XfbGather(prm);
@@ -4727,6 +4807,31 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 						auto& at = bg.attrib[ai];
 						printf("[trace]psd attr buf %u sem %u fmt %02x off %u nfa %u signed %u endian %u ds %u%u%u%u\n", at.attributeBufferIndex, at.semanticId, (uint32)at.format, at.offset, at.nfa, at.isSigned, (uint32)at.endianSwap, at.ds[0], at.ds[1], at.ds[2], at.ds[3]);
 					}
+			{
+				// uniform buffers of the dumped stage (big endian floats in guest memory)
+				const uint32 ubBase = dumpVS ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+				for (uint32 ub = 0; ub < 16; ub++)
+				{
+					MPTR pa = LatteGPUState.contextRegister[ubBase + ub * 7 + 0];
+					uint32 usz = LatteGPUState.contextRegister[ubBase + ub * 7 + 1] + 1;
+					if (pa == MPTR_NULL)
+						continue;
+					const uint8* up = memory_getPointerFromPhysicalOffset(pa);
+					std::string ln = fmt::format("[trace]psd ubo{} phys {:08x} size {}:", ub, pa, usz);
+					for (uint32 v = 0; v < 24 && v * 16 + 16 <= usz; v++)
+					{
+						ln += fmt::format(" [{}]", v);
+						for (int c = 0; c < 4; c++)
+						{
+							uint32 w = _swapEndianU32(*(const uint32*)(up + v * 16 + c * 4));
+							float f;
+							memcpy(&f, &w, 4);
+							ln += fmt::format(" {:.3g}", f);
+						}
+					}
+					puts(ln.c_str());
+				}
+			}
 			s_debugDumpPS = 0;
 			const std::string& src = dumpVS ? (wvs ? wvs->wgsl : std::string()) : (wps ? wps->wgsl : std::string());
 			// one log line per source line, routed into window.cemuTrace by the page
