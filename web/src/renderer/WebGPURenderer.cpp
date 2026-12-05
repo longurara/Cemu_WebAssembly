@@ -508,8 +508,19 @@ static std::atomic<int> s_debugShowTexMip{0}, s_debugShowTexSlice{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_tex(uint32 physAddr, int fmt) { s_debugShowTexFmt = fmt; s_debugShowTex = physAddr; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_sub(int mip, int slice) { s_debugShowTexMip = mip; s_debugShowTexSlice = slice; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_ps(uint32 hi, uint32 lo) { s_debugDumpPS = ((uint64)hi << 32) | lo; }
+static std::atomic<int> s_debugDumpPSSkip{0}; // skip this many matching draws before dumping
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_ps_skip(int n) { s_debugDumpPSSkip = n; }
 static std::atomic<uint64> s_debugDumpUF{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_uf(uint32 hi, uint32 lo) { s_debugDumpUF = ((uint64)hi << 32) | lo; }
+static std::atomic<uint32> s_debugSkipDrawFirst{0xFFFFFFFF}, s_debugSkipDrawLast{0};
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_skip_draws(uint32 first, uint32 last) { s_debugSkipDrawFirst = first; s_debugSkipDrawLast = last; }
+static std::atomic<uint32> s_debugDumpDrawIdx{0xFFFFFFFF};
+static bool s_debugDumpDrawVS = false;
+static std::atomic<uint32> s_debugTexLo{1}, s_debugTexHi{0}, s_debugTexMode{0}; // mode 1: skip draws whose PS t0 is in [lo,hi]; mode 2: dump first such draw
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_tex_draws(uint32 lo, uint32 hi, uint32 mode) { s_debugTexLo = lo; s_debugTexHi = hi; s_debugTexMode = mode; }
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_draw(uint32 idx) { s_debugDumpDrawIdx = idx; }
+static std::atomic<uint32> s_debugIdentityLut{0}; // debug: overwrite the 3D texture at this address with an identity LUT
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_identity_lut(uint32 physAddr) { s_debugIdentityLut = physAddr; }
 static std::atomic<uint32> s_debugDumpUpload{0};
 static std::atomic<uint32> s_debugDumpUFRt{0}; // optional: only dump uniforms when CB0 base matches
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_uf_rt(uint32 physAddr) { s_debugDumpUFRt = physAddr; }
@@ -1398,14 +1409,51 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			return;
 		auto* view = (WebGPUTextureView*)texView;
 		WGPUTextureView srcView = nullptr, dbgView = nullptr;
+		if (uint32 lutAddr = s_debugIdentityLut.exchange(0))
+		{
+			auto packF = [](float v, int mbits) -> uint32 {
+				if (v <= 0.0f) return 0;
+				uint32 b; memcpy(&b, &v, 4);
+				int e = (int)((b >> 23) & 0xFF) - 127 + 15;
+				if (e <= 0) return 0;
+				return ((uint32)e << mbits) | ((b >> (23 - mbits)) & ((1u << mbits) - 1));
+			};
+			for (LatteTexture* t : LatteTexture::GetAllTextures())
+			{
+				auto* wt = (WebGPUTexture*)t;
+				if (!t || t->physAddress != lutAddr || !wt->tex || wt->hostDim != WGPUTextureDimension_3D || wt->fi.format != WGPUTextureFormat_RG11B10Ufloat)
+					continue;
+				uint32 n = wt->width, d = wt->hostDepthOrLayers;
+				std::vector<uint32> px(n * n * d);
+				for (uint32 z = 0; z < d; z++)
+					for (uint32 y = 0; y < n; y++)
+						for (uint32 x = 0; x < n; x++)
+							px[(z * n + y) * n + x] = packF(x / float(n - 1), 6) | (packF(y / float(n - 1), 6) << 11) | (packF(z / float(d - 1), 5) << 22);
+				WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+				dst.texture = wt->tex;
+				WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+				lay.bytesPerRow = n * 4;
+				lay.rowsPerImage = n;
+				WGPUExtent3D ext = {n, n, d};
+				wgpuQueueWriteTexture(m_queue, &dst, px.data(), px.size() * 4, &lay, &ext);
+				printf("[WebGPU] debug identity LUT written to %08x (%ux%ux%u)\n", lutAddr, n, n, d);
+			}
+		}
 		if (uint32 dbg = s_debugShowTex.load())
 		{
 			// debug: present one mip/slice of a guest texture (by physical address) instead of the scan buffer
+			WebGPUTexture* best = nullptr;
 			for (LatteTexture* t : LatteTexture::GetAllTextures())
 			{
 				auto* wt = (WebGPUTexture*)t;
 				if (t && t->physAddress == dbg && wt->tex && wt->hostDim == WGPUTextureDimension_2D && !wt->fi.isDepth &&
-					(s_debugShowTexFmt == 0 || (int)wt->fi.format == s_debugShowTexFmt))
+					(s_debugShowTexFmt == 0 || (int)wt->fi.format == s_debugShowTexFmt) && (!best || wt->width > best->width))
+					best = wt; // largest texture aliasing the address
+			}
+			for (LatteTexture* t : {(LatteTexture*)best})
+			{
+				auto* wt = (WebGPUTexture*)t;
+				if (t)
 				{
 					WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 					vd.dimension = WGPUTextureViewDimension_2D;
@@ -1413,6 +1461,13 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					vd.mipLevelCount = 1;
 					vd.baseArrayLayer = std::min<uint32>(s_debugShowTexSlice, wt->hostDepthOrLayers - 1);
 					vd.arrayLayerCount = 1;
+					WGPUTextureComponentSwizzleDescriptor aswz = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
+					if ((s_debugFlags & 16384) && m_hasSwizzle) // debug: show the alpha channel as grey
+					{
+						aswz.swizzle.r = aswz.swizzle.g = aswz.swizzle.b = WGPUComponentSwizzle_A;
+						aswz.swizzle.a = WGPUComponentSwizzle_One;
+						vd.nextInChain = &aswz.chain;
+					}
 					dbgView = srcView = wgpuTextureCreateView(wt->tex, &vd);
 					useLinearTexFilter = false;
 					static uint64 s_lastShown = 0;
@@ -1493,6 +1548,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			m_trace = false;
 			puts("[trace] end");
 		}
+		m_frameDraw = 0;
 		if (s_traceRequest.exchange(false))
 		{
 			m_trace = true;
@@ -2209,6 +2265,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
 	bool m_trace = false; // log every draw of one frame (requested from the page)
 	uint32 m_traceDraw = 0;
+	uint32 m_frameDraw = 0; // draws reaching the cull check this frame (for cemu_web_debug_skip_draws)
 	std::string m_traceTex;
 	std::string TraceRT()
 	{
@@ -2346,6 +2403,24 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		// naga prints FLT_MAX with a rounded mantissa that WGSL rejects as out of range
 		for (size_t p = 0; (p = wgsl.find("340282350000000000000000000000000000000f", p)) != std::string::npos;)
 			wgsl.replace(p, 40, "3.4028234e38f");
+		// debug: CEMU_WEB_PSOVR="<hash hex>|<wgsl cond>|<wgsl expr>" replaces the fragment output of one pixel shader (e.g. to show varyings)
+		if (stage == 1)
+			if (const char* ovr = getenv("CEMU_WEB_PSOVR"))
+			{
+				std::string o = ovr;
+				size_t c = o.find('|'), c2 = c == std::string::npos ? c : o.find('|', c + 1);
+				if (c2 != std::string::npos && strtoull(o.substr(0, c).c_str(), nullptr, 16) == baseHash)
+				{
+					size_t r = wgsl.rfind("return FragmentOutput(");
+					size_t e = r == std::string::npos ? r : wgsl.find(");", r);
+					if (e != std::string::npos)
+					{
+						std::string orig = wgsl.substr(r + 22, e - (r + 22));
+						wgsl.replace(r, e + 2 - r, "return FragmentOutput(select(" + orig + ", " + o.substr(c2 + 1) + ", " + o.substr(c + 1, c2 - c - 1) + "));");
+						printf("[WebGPU] debug PS override applied to %016llx\n", (unsigned long long)baseHash);
+					}
+				}
+			}
 		sh->module = CreateModule(wgsl, "latte");
 		sh->wgsl = std::move(wgsl);
 		return sh;
@@ -2836,6 +2911,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 							m_traceTex += fmt::format(" t{}={}/{}x{}#{:08x}{}{}", b.binding, (int)bt->fi.format, bt->width, bt->height, (uint32)bt->physAddress, depthAsFloat ? "(D)" : "", tv ? "" : "(DUMMY)");
 							if (bt->hostDepthOrLayers > 1)
 								m_traceTex += fmt::format("L{}", bt->hostDepthOrLayers);
+							m_traceTex += fmt::format("g{:x}", (uint32)bt->format);
 							if (bt->width <= 32 && bt->height <= 32)
 								{
 									const uint32* mp = (const uint32*)memory_getPointerFromPhysicalOffset(bt->physAddress);
@@ -3619,6 +3695,39 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		// PA_SU_SC_MODE_CNTL with both CULL_FRONT and CULL_BACK set culls every polygon (Vulkan: VK_CULL_MODE_FRONT_AND_BACK).
 		// WebGPU has no such cull mode, so drop the draw. Games use this to hide geometry while keeping it in the draw list
 		// (e.g. MK8's menu floor plane). Points and lines are not affected by face culling; stream-out draws still need the VS.
+		if (!isXfb)
+		{
+			// debug: drop draws [first, last] of the frame (counted from 0 among non-streamout draws)
+			uint32 di = m_frameDraw++;
+			if (di >= s_debugSkipDrawFirst.load() && di <= s_debugSkipDrawLast.load())
+				return;
+			if (s_debugTexMode.load())
+			{
+				uint32 t0 = LatteGPUState.contextRegister[Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + 2] << 8;
+				if (t0 >= s_debugTexLo.load() && t0 <= s_debugTexHi.load() && (s_debugTexMode.load() < 3 || count == 4))
+				{
+					if (s_debugTexMode.load() == 1)
+						return;
+					s_debugDumpDrawVS = s_debugTexMode.load() == 4;
+					s_debugTexMode = 0;
+					s_debugDumpDrawIdx = di;
+				}
+			}
+			if (di == s_debugDumpDrawIdx.load() && ps)
+			{
+				s_debugDumpDrawIdx = 0xFFFFFFFF;
+				s_debugDumpPSSkip = 0;
+				s_debugDumpPS = s_debugDumpDrawVS ? vs->baseHash : ps->baseHash;
+				s_debugDumpUF = s_debugDumpDrawVS ? vs->baseHash : ps->baseHash;
+				s_debugDumpUFRt = 0;
+				for (int tu = 0; tu < 2; tu++)
+				{
+					const uint32* tr = LatteGPUState.contextRegister + Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + tu * 7;
+					printf("[trace]psd texres%d %08x %08x %08x %08x %08x %08x %08x\n", tu, tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6]);
+				}
+				printf("[trace]psd drawidx %u vs %016llx ps %016llx count %u prim %d rt %s\n", di, vs ? (unsigned long long)vs->baseHash : 0ull, (unsigned long long)ps->baseHash, count, (int)primitiveMode, TraceRT().c_str());
+			}
+		}
 		if (!isXfb && (LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_SC_MODE_CNTL] & 3) == 3 && !(s_debugFlags & 2048))
 		{
 			using PT = Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE;
@@ -4069,8 +4178,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_RED], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_GREEN],
 			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_BLUE], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_ALPHA]};
 		PSSetBlend(bc);
-		if ((ps && s_debugDumpPS.load() == ps->baseHash) || (vs && s_debugDumpPS.load() == vs->baseHash))
+		if (((ps && s_debugDumpPS.load() == ps->baseHash) || (vs && s_debugDumpPS.load() == vs->baseHash)) && s_debugDumpPSSkip.fetch_sub(1) <= 0)
 		{
+			printf("[trace]psd draw %s\n", m_traceTex.c_str());
 			const bool dumpVS = vs && s_debugDumpPS.load() == vs->baseHash;
 			printf("[trace]psd blend0 %08x colorctl %08x targetmask %08x shadermask %08x depthctl %08x\n", LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND0_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::CB_COLOR_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::CB_TARGET_MASK], LatteGPUState.contextRegister[mmCB_SHADER_MASK], LatteGPUState.contextRegister[Latte::REGADDR::DB_DEPTH_CONTROL]);
 			printf("[trace]psd viewport %g %g %g %g z %g..%g scissor %d %d %d %d clipcntl %08x vte %08x dbshader %08x dbrender %08x alphatest %08x\n", m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3], m_viewport[4], m_viewport[5], m_scissor[0], m_scissor[1], m_scissor[2], m_scissor[3], LatteGPUState.contextRegister[Latte::REGADDR::PA_CL_CLIP_CNTL], LatteGPUState.contextRegister[Latte::REGADDR::PA_CL_VTE_CNTL], LatteGPUState.contextRegister[mmDB_SHADER_CONTROL], LatteGPUState.contextRegister[mmDB_RENDER_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::SX_ALPHA_TEST_CONTROL]);
@@ -4307,14 +4417,47 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 		break;
 	}
 	WGPUTextureComponentSwizzleDescriptor swz = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
-	if (sw)
+	// note: sw == 0 is a real swizzle (all components read X), not "identity"; identity is 0x0688 << 16
+	if (s_wgr->m_hasSwizzle)
 	{
 		static const WGPUComponentSwizzle tbl[8] = {WGPUComponentSwizzle_R, WGPUComponentSwizzle_G, WGPUComponentSwizzle_B, WGPUComponentSwizzle_A,
 													WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_One, WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_Zero};
-		swz.swizzle.r = tbl[(sw >> 16) & 7];
-		swz.swizzle.g = tbl[(sw >> 19) & 7];
-		swz.swizzle.b = tbl[(sw >> 22) & 7];
-		swz.swizzle.a = tbl[(sw >> 25) & 7];
+		// same per-format component remapping as Cemu's Vulkan backend (LatteTextureVk_AdjustTextureCompSel)
+		const Latte::E_GX2SURFFMT viewFmt = format;
+		auto adjust = [viewFmt](uint32 compSel) -> uint32 {
+			using F = Latte::E_GX2SURFFMT;
+			switch (viewFmt)
+			{
+			case F::R8_UNORM:
+			case F::R8_SNORM:
+			case F::BC4_UNORM:
+			case F::BC4_SNORM:
+				if (compSel >= 1 && compSel <= 3) compSel = 0; // single channel is replicated
+				break;
+			case F::A1_B5_G5_R5_UNORM: // components reversed (used by VC64, e.g. Ocarina of Time)
+			case F::A2_B10_G10_R10_UNORM:
+				if (compSel <= 3) compSel = 3 - compSel;
+				break;
+			case F::BC5_UNORM:
+			case F::BC5_SNORM:
+				if (compSel == 3) compSel = 1; // alpha reads green
+				break;
+			case F::X24_G8_UINT:
+				if (compSel <= 3) compSel = 3;
+				break;
+			case F::R4_G4_UNORM:
+				if (compSel == 0) compSel = 1;
+				else if (compSel == 1) compSel = 0;
+				break;
+			default:
+				break;
+			}
+			return compSel;
+		};
+		swz.swizzle.r = tbl[adjust((sw >> 16) & 7)];
+		swz.swizzle.g = tbl[adjust((sw >> 19) & 7)];
+		swz.swizzle.b = tbl[adjust((sw >> 22) & 7)];
+		swz.swizzle.a = tbl[adjust((sw >> 25) & 7)];
 		vd.nextInChain = &swz.chain;
 	}
 	WGPUTextureView v = wgpuTextureCreateView(altTex ? altTex : t->tex, &vd);

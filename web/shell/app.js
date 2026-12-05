@@ -537,6 +537,7 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (query.has("rtstats") || query.has("showfmt")) m.ENV.CEMU_WEB_RTSTATS = "1";
       if (query.has("showfmt")) m.ENV.CEMU_WEB_SHOWFMT = query.get("showfmt");
       if (query.has("showw")) m.ENV.CEMU_WEB_SHOWW = query.get("showw");
+      if (query.has("psovr")) m.ENV.CEMU_WEB_PSOVR = query.get("psovr");
     }],
   });
   window.cemu = module;
