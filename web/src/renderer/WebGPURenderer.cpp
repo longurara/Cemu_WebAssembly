@@ -565,6 +565,14 @@ class WebGPUTexture : public LatteTexture
 	WGPUTexture tex = nullptr;
 	uint32 hostDepthOrLayers = 1;
 	WGPUTextureDimension hostDim = WGPUTextureDimension_2D;
+	uint64 writeGen = 1; // bumped by every render pass / copy / clear / upload that writes the texture
+	// 1D copy of row 0 for shaders that declare a 1D sampler over a 2D texture (WebGPU can't view 2D as 1D)
+	struct Copy1D
+	{
+		WGPUTexture tex = nullptr;
+		uint64 gen = 0;
+	};
+	std::unordered_map<uint32, Copy1D> copies1D; // per mip
 
 	WebGPUTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth)
 		: LatteTexture(dim, physAddress, physMipAddress, format, width, height, depth, pitch, mipLevels, swizzle, tileMode, isDepth)
@@ -1234,6 +1242,46 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return c;
 	}
 
+	// shader declares texture_1d but the texture is 2D (e.g. BotW's 12x1 light parameter texture, written as a
+	// render target): sample a 1D copy of row 0 of the viewed mip, refreshed when the texture was written
+	WGPUTextureView Get1DCopyView(WebGPUTextureView* view, uint32 swizzleWord)
+	{
+		auto* t = (WebGPUTexture*)view->baseTexture;
+		if (!t->tex || t->fi.isDepth || t->fi.blockSize != 1)
+			return nullptr;
+		uint32 mip = std::min<uint32>(view->firstMip, wgpuTextureGetMipLevelCount(t->tex) - 1);
+		uint32 w = std::max<uint32>(1, wgpuTextureGetWidth(t->tex) >> mip);
+		if (w > 8192)
+			return nullptr;
+		auto& c = t->copies1D[mip];
+		if (!c.tex)
+		{
+			WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+			td.size = {w, 1, 1};
+			td.dimension = WGPUTextureDimension_1D;
+			td.format = wgpuTextureGetFormat(t->tex);
+			td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+			WGPUTextureFormat vf[2] = {td.format, StripSrgb(td.format)};
+			td.viewFormatCount = vf[0] == vf[1] ? 1 : 2;
+			td.viewFormats = vf;
+			c.tex = wgpuDeviceCreateTexture(m_device, &td);
+		}
+		if (c.gen != t->writeGen)
+		{
+			EndPass();
+			WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+			a.texture = t->tex;
+			a.mipLevel = mip;
+			a.origin = {0, 0, std::min<uint32>(view->firstSlice, t->hostDepthOrLayers - 1)};
+			WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+			b.texture = c.tex;
+			WGPUExtent3D ext = {w, 1, 1};
+			wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+			c.gen = t->writeGen;
+		}
+		return view->GetSampleView(WGPUTextureViewDimension_1D, swizzleWord, c.tex);
+	}
+
 	WGPUTextureView GetDepthReadCopy(LatteTextureView* view)
 	{
 		auto* t = (WebGPUTexture*)view->baseTexture;
@@ -1711,6 +1759,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					haveRef = true;
 				}
 				ca[i].view = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetView();
+				((WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture)->writeGen++;
 				if (((WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture)->hostDim == WGPUTextureDimension_3D)
 					ca[i].depthSlice = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetDepthSlice();
 				if (w != m_passW || h != m_passH)
@@ -1775,6 +1824,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	void texture_loadSlice(LatteTexture* hostTexture, sint32 width, sint32 height, sint32 depth, void* pixelData, sint32 sliceIndex, sint32 mipIndex, uint32 compressedImageSize) override
 	{
 		auto* t = (WebGPUTexture*)hostTexture;
+		t->writeGen++;
 		if (m_trace)
 			printf("[trace] upload %d/%ux%u@%08x mip%d slice%d\n", (int)t->fi.format, t->width, t->height, t->physAddress, mipIndex, sliceIndex);
 		if (s_debugDumpUpload.load() && s_debugDumpUpload.load() == t->physAddress && mipIndex == 0 && sliceIndex == 0)
@@ -1883,6 +1933,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	void NoteSmallWrite(const char* what, LatteTexture* tex, sint32 mip, LatteTexture* src = nullptr)
 	{
 		auto* d = (WebGPUTexture*)tex;
+		d->writeGen++;
 		uint32 mw = std::max<uint32>(1, d->width >> mip), mh = std::max<uint32>(1, d->height >> mip);
 		if (mw > 8 || mh > 8)
 			return;
@@ -2971,7 +3022,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 						else if (compatible)
 						{
 							uint32 word4 = LatteGPUState.contextRegister[texRegBase + relUnit * 7 + 4];
-							if (!bt->fi.isDepth && IsBoundColorAttachment(bt))
+							if (b.viewDim == WGPUTextureViewDimension_1D && bt->hostDim == WGPUTextureDimension_2D)
+								tv = Get1DCopyView((WebGPUTextureView*)view, word4);
+							else if (!bt->fi.isDepth && IsBoundColorAttachment(bt))
 								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4, GetFeedbackCopy(bt));
 							else
 								tv = ((WebGPUTextureView*)view)->GetSampleView(b.viewDim, word4);
@@ -4408,6 +4461,8 @@ WebGPUTexture::~WebGPUTexture()
 {
 	if (s_wgr)
 		s_wgr->DropFeedbackCopy(this);
+	for (auto& it : copies1D)
+		wgpuTextureRelease(it.second.tex);
 	// only release: the texture may still be referenced by recorded or in-flight commands,
 	// WebGPU keeps it alive until those are done
 	if (tex)
@@ -4500,7 +4555,14 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 	WGPUTextureViewDimension d = viewDim;
 	// the view must have exactly the dimension the shader declares, otherwise the bind group is invalid
 	bool compatible;
-	if (t->hostDim == WGPUTextureDimension_3D)
+	const bool alt1D = altTex && wgpuTextureGetDimension(altTex) == WGPUTextureDimension_1D;
+	if (alt1D)
+	{
+		compatible = d == WGPUTextureViewDimension_1D;
+		vd.baseMipLevel = 0; // the copy holds just the viewed mip
+		vd.mipLevelCount = 1;
+	}
+	else if (t->hostDim == WGPUTextureDimension_3D)
 		compatible = d == WGPUTextureViewDimension_3D;
 	else if (t->hostDim == WGPUTextureDimension_1D)
 		compatible = d == WGPUTextureViewDimension_1D;
