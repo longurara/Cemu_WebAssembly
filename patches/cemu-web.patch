@@ -2317,7 +2317,7 @@ index bb31077..4836ec3 100644
  #endif
  		cafeExportRegister("coreinit", __OSLockScheduler, LogType::Placeholder);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-index 08b93b1..2042a83 100644
+index 08b93b1..fb9aedf 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 @@ -13,6 +13,9 @@
@@ -2376,7 +2376,7 @@ index 08b93b1..2042a83 100644
  		{
  			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
  			g_schedulerThreadIds.clear();
-@@ -1638,3 +1646,38 @@ namespace coreinit
+@@ -1638,3 +1646,53 @@ namespace coreinit
  		__OSInitTerminatorThreads();
  	}
  }
@@ -2406,6 +2406,21 @@ index 08b93b1..2042a83 100644
 +		fprintf(stderr, "  thread %08x %-24s state=%d suspend=%d pc=%08x (%s) lr=%08x\n",
 +			memory_getVirtualOffsetFromPointer(t), name, (int)(uint8)t->state.value(), (int)t->suspendCounter,
 +			t->context.srr0, WebHLENameAt(t->context.srr0), _swapEndianU32(t->context.lr));
++		if (getenv("CEMU_DUMP_BT") || (name && strncmp(name, "MV#", 3) == 0) || (name && strstr(name, "Movie")))
++		{
++			// walk the PPC stack back chain
++			uint32 sp = _swapEndianU32(t->context.gpr[1]);
++			std::string bt = "    bt:";
++			for (int d = 0; d < 12 && sp >= 0x01000000 && sp < 0x50000000 && memory_isAddressRangeAccessible(sp, 8); d++)
++			{
++				uint32 next = memory_readU32(sp);
++				if (next <= sp || !memory_isAddressRangeAccessible(next, 8))
++					break;
++				bt += fmt::format(" {:08x}", memory_readU32(next + 4));
++				sp = next;
++			}
++			fprintf(stderr, "%s\n", bt.c_str());
++		}
 +	}
 +	s_activeThreadListSRWLock.UnlockRead();
 +	for (int i = 0; i < 3; i++)

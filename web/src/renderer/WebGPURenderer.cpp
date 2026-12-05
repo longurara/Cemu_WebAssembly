@@ -32,6 +32,7 @@
 
 #include <webgpu/webgpu.h>
 #include <emscripten.h>
+#include <emscripten/heap.h>
 #include <unordered_map>
 #include <map>
 
@@ -527,6 +528,15 @@ static uint64 s_viewGeneration = 0; // bumped when texture views die: cached bin
 static std::atomic<int> s_debugFlags{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_flags(int f) { s_debugFlags = f; s_viewGeneration++; }
 // debug: host pointer of guest physical memory (read it from JS through HEAPU8)
+// guards against garbage vertex fetch constants (e.g. stale/ASCII data in SQ_VTX resources)
+static inline bool GuestRangeValid(MPTR addr, uint32 size)
+{
+	if (addr == MPTR_NULL || size > 64u * 1024 * 1024)
+		return false;
+	const uint8* p = (const uint8*)memory_getPointerFromPhysicalOffset(addr);
+	uint64 end = (uint64)(uintptr_t)p + size;
+	return p != nullptr && end <= (uint64)emscripten_get_heap_size();
+}
 extern "C" EMSCRIPTEN_KEEPALIVE uint8* cemu_web_debug_phys_ptr(uint32 phys) { return memory_getPointerFromPhysicalOffset(phys); }
 
 class WebGPUTexture : public LatteTexture
@@ -1695,7 +1705,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	{
 		auto* t = (WebGPUTexture*)hostTexture;
 		if (m_trace)
-			printf("[trace] upload %d/%ux%u mip%d slice%d\n", (int)t->fi.format, t->width, t->height, mipIndex, sliceIndex);
+			printf("[trace] upload %d/%ux%u@%08x mip%d slice%d\n", (int)t->fi.format, t->width, t->height, t->physAddress, mipIndex, sliceIndex);
 		if (!t->tex || t->fi.isDepth) // depth textures cannot be copy destinations in WebGPU
 			return;
 		uint32 bw = (width + t->fi.blockSize - 1) / t->fi.blockSize;
@@ -1811,6 +1821,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	}
 	void texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue) override
 	{
+		if (m_trace)
+			printf("[trace] clearDepth %08x %ux%u d%d s%d val %g\n", hostTexture->physAddress, hostTexture->width, hostTexture->height, (int)clearDepth, (int)clearStencil, depthValue);
 		ClearTexture(hostTexture, sliceIndex, mipIndex, false, 0, 0, 0, 0, clearDepth, clearStencil, depthValue, stencilValue);
 	}
 
@@ -2425,7 +2437,20 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (s_debugDumpUF.load() && s_debugDumpUF.load() == shader->baseHash)
 		{
 			s_debugDumpUF = 0;
-			printf("[trace]uf remapped@%d reg@%d size %u\n", shader->uniform.loc_remapped, shader->uniform.loc_uniformRegister, size);
+			printf("[trace]uf remapped@%d reg@%d size %u dx9 %d\n", shader->uniform.loc_remapped, shader->uniform.loc_uniformRegister, size, (int)LatteGPUState.contextNew.SQ_CONFIG.get_DX9_CONSTS());
+			{
+				uint32 ubStart = shader->shaderType == LatteConst::ShaderType::Vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+				for (auto& g : shader->list_remappedUniformEntries_bufferGroups)
+				{
+					MPTR pa = LatteGPUState.contextRegister[ubStart + g.kcacheBankIdOffset / 4];
+					std::string ln = fmt::format("[trace]uf group buf {} phys {:08x} size {:x}:", g.bufferId, pa, LatteGPUState.contextRegister[ubStart + g.kcacheBankIdOffset / 4 + 1]);
+					for (auto& e : g.entries)
+						ln += fmt::format(" {}->{}", e.indexOffset / 16, e.mappedIndexOffset / 16);
+					puts(ln.c_str());
+				}
+				for (auto& e : shader->list_remappedUniformEntries_register)
+					printf("[trace]uf reg %u->%u\n", e.indexOffset / 16, e.mappedIndexOffset / 16);
+			}
 			for (uint32 i = 0; i + 16 <= size; i += 16)
 			{
 				float* f = (float*)(m_uniformScratch.data() + i);
@@ -2992,7 +3017,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				MPTR addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + bi * 7 + 0];
 				uint32 size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + bi * 7 + 1] + 1;
 				uint32 stride = (regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + bi * 7 + 2] >> 11) & 0xFFFF;
-				if (addr == MPTR_NULL)
+				if (!GuestRangeValid(addr, size))
 					return 0;
 				const uint8* src = (const uint8*)memory_getPointerFromPhysicalOffset(addr);
 				float x[3], y[3];
@@ -3043,6 +3068,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		mix(regs[mmDB_STENCILREFMASK] & 0xFFFF00);
 		mix(regs[mmDB_STENCILREFMASK_BF] & 0xFFFF00);
 		mix(regs[Latte::REGADDR::PA_SU_SC_MODE_CNTL]);
+		if ((regs[Latte::REGADDR::PA_SU_SC_MODE_CNTL] >> 11) & 1)
+		{
+			mix(regs[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE]);
+			mix(regs[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET]);
+			mix(regs[Latte::REGADDR::PA_SU_POLY_OFFSET_CLAMP]);
+		}
 		if (fetchShader)
 			for (auto& bg : fetchShader->bufferGroups)
 				mix(regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + bg.attributeBufferIndex * 7 + 2]);
@@ -3326,6 +3357,18 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			ds.depthCompare = depthEnable ? GetCompare(depthFunc) : WGPUCompareFunction_Always;
 			if (dbgDepthAlways)
 				ds.depthCompare = WGPUCompareFunction_Always;
+			// polygon offset (depth bias), mirrors Vulkan draw_updateDepthBias
+			if (((regs[Latte::REGADDR::PA_SU_SC_MODE_CNTL] >> 11) & 1) && !(s_debugFlags & 1024))
+			{
+				float frontScale = LatteGPUState.contextNew.PA_SU_POLY_OFFSET_FRONT_SCALE.get_SCALE() / 16.0f;
+				float frontOffset = LatteGPUState.contextNew.PA_SU_POLY_OFFSET_FRONT_OFFSET.get_OFFSET();
+				float offsetClamp = LatteGPUState.contextNew.PA_SU_POLY_OFFSET_CLAMP.get_CLAMP();
+				ds.depthBias = (int32_t)frontOffset;
+				ds.depthBiasSlopeScale = frontScale;
+				ds.depthBiasClamp = offsetClamp;
+				if (m_trace)
+					printf("[trace] depthBias ps %016llx offset %f scale %f clamp %f\n", ps ? (unsigned long long)ps->baseHash : 0ull, frontOffset, frontScale, offsetClamp);
+			}
 			if (m_trace)
 				printf("[trace] pipeline ps %016llx depth en %d write %d func %d zclipOff %d vp %.4f..%.4f\n", ps ? (unsigned long long)ps->baseHash : 0ull, (int)depthEnable, (int)depthWrite, (int)depthFunc,
 					   (int)LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE(), m_viewport[4], m_viewport[5]);
@@ -3518,6 +3561,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		{
 			m_skip[3]++;
 			NoteSmallSkip(3);
+			if (m_trace)
+				printf("[trace] #%u SKIP(gs) rt %s vs %016llx ps %016llx count %u\n", m_traceDraw++, TraceRT().c_str(), vs ? (unsigned long long)vs->baseHash : 0ull, ps ? (unsigned long long)ps->baseHash : 0ull, count);
 			return;
 		}
 		auto* wvs = (WebGPUShader*)vs->shader;
@@ -3526,6 +3571,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		{
 			m_skip[4]++;
 			NoteSmallSkip(4);
+			if (m_trace)
+				printf("[trace] #%u SKIP(noshader) rt %s vs %016llx ps %016llx count %u\n", m_traceDraw++, TraceRT().c_str(), vs ? (unsigned long long)vs->baseHash : 0ull, ps ? (unsigned long long)ps->baseHash : 0ull, count);
 			return;
 		}
 		const bool isXfb = m_xfbActive;
@@ -3540,7 +3587,25 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		{
 			m_skip[5]++;
 			NoteSmallSkip(5);
+			if (m_trace)
+				printf("[trace] #%u SKIP(fbo) rt %s vs %016llx ps %016llx count %u\n", m_traceDraw++, TraceRT().c_str(), vs ? (unsigned long long)vs->baseHash : 0ull, ps ? (unsigned long long)ps->baseHash : 0ull, count);
 			return;
+		}
+		// PA_SU_SC_MODE_CNTL with both CULL_FRONT and CULL_BACK set culls every polygon (Vulkan: VK_CULL_MODE_FRONT_AND_BACK).
+		// WebGPU has no such cull mode, so drop the draw. Games use this to hide geometry while keeping it in the draw list
+		// (e.g. MK8's menu floor plane). Points and lines are not affected by face culling; stream-out draws still need the VS.
+		if (!isXfb && (LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_SC_MODE_CNTL] & 3) == 3 && !(s_debugFlags & 2048))
+		{
+			using PT = Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE;
+			bool isPolygon = primitiveMode == PT::TRIANGLES || primitiveMode == PT::TRIANGLE_FAN || primitiveMode == PT::TRIANGLE_STRIP ||
+							 primitiveMode == PT::TRIANGLES_ADJACENT || primitiveMode == PT::TRIANGLE_STRIP_ADJACENT || primitiveMode == PT::RECTS ||
+							 primitiveMode == PT::QUADS || primitiveMode == PT::QUAD_STRIP;
+			if (isPolygon)
+			{
+				if (m_trace)
+					printf("[trace] #%u SKIP(cullboth) rt %s vs %016llx ps %016llx count %u\n", m_traceDraw++, TraceRT().c_str(), (unsigned long long)vs->baseHash, ps ? (unsigned long long)ps->baseHash : 0ull, count);
+				return;
+			}
 		}
 		if (!isXfb && m_rtStatsEnabled)
 		{
@@ -3753,7 +3818,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				{
 					MPTR a = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + m.bufferIndex * 7 + 0];
 					uint32 sz = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + m.bufferIndex * 7 + 1] + 1;
-					const uint8* p = a != MPTR_NULL ? (const uint8*)memory_getPointerFromPhysicalOffset(a) : nullptr;
+					const uint8* p = GuestRangeValid(a, sz) ? (const uint8*)memory_getPointerFromPhysicalOffset(a) : nullptr;
 					srcs.push_back({p, p ? sz : 0, &m});
 					if (m.srcStride)
 						n = std::min<uint32>(n, (p ? sz : 0) / m.srcStride);
@@ -3786,7 +3851,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			// repack / realign from guest memory
 			MPTR addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + si.bufferIndex * 7 + 0];
 			uint32 size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + si.bufferIndex * 7 + 1] + 1;
-			if (addr == MPTR_NULL)
+			if (!GuestRangeValid(addr, size))
 				continue;
 			const uint8* src = (const uint8*)memory_getPointerFromPhysicalOffset(addr);
 			if (isRects && !si.instance && !si.repack.empty())
@@ -3977,10 +4042,19 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_RED], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_GREEN],
 			*(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_BLUE], *(float*)&LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND_ALPHA]};
 		PSSetBlend(bc);
-		if (ps && s_debugDumpPS.load() == ps->baseHash)
+		if ((ps && s_debugDumpPS.load() == ps->baseHash) || (vs && s_debugDumpPS.load() == vs->baseHash))
 		{
+			const bool dumpVS = vs && s_debugDumpPS.load() == vs->baseHash;
+			printf("[trace]psd blend0 %08x colorctl %08x targetmask %08x shadermask %08x depthctl %08x\n", LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND0_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::CB_COLOR_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::CB_TARGET_MASK], LatteGPUState.contextRegister[mmCB_SHADER_MASK], LatteGPUState.contextRegister[Latte::REGADDR::DB_DEPTH_CONTROL]);
+			printf("[trace]psd viewport %g %g %g %g z %g..%g scissor %d %d %d %d clipcntl %08x vte %08x dbshader %08x dbrender %08x alphatest %08x\n", m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3], m_viewport[4], m_viewport[5], m_scissor[0], m_scissor[1], m_scissor[2], m_scissor[3], LatteGPUState.contextRegister[Latte::REGADDR::PA_CL_CLIP_CNTL], LatteGPUState.contextRegister[Latte::REGADDR::PA_CL_VTE_CNTL], LatteGPUState.contextRegister[mmDB_SHADER_CONTROL], LatteGPUState.contextRegister[mmDB_RENDER_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::SX_ALPHA_TEST_CONTROL]);
+			printf("[dump] scmode %08x polyScale %08x polyOff %08x polyClamp %08x\n", LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_SC_MODE_CNTL], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_CLAMP]);
+			for (int vbi = 0; vbi < 4; vbi++)
+			{
+				const uint32* vr = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START + vbi * 7;
+				printf("[trace]psd vb%d addr %08x size %u w2 %08x w3 %08x\n", vbi, vr[0], vr[1] + 1, vr[2], vr[3]);
+			}
 			s_debugDumpPS = 0;
-			const std::string& src = wps ? wps->wgsl : std::string();
+			const std::string& src = dumpVS ? (wvs ? wvs->wgsl : std::string()) : (wps ? wps->wgsl : std::string());
 			// one log line per source line, routed into window.cemuTrace by the page
 			size_t p = 0;
 			while (p < src.size())
@@ -4223,12 +4297,14 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 
 WGPUTextureView WebGPUTextureView::GetRenderTargetView()
 {
+	auto* t = (WebGPUTexture*)baseTexture;
+	bool is3D = t->hostDim == WGPUTextureDimension_3D;
+	if (is3D && (s_debugFlags & 512)) // debug: old behaviour (3D render targets unsupported)
+		return nullptr;
 	if (m_rtView)
 		return m_rtView;
-	auto* t = (WebGPUTexture*)baseTexture;
 	if (!t->tex || !t->fi.renderable)
 		return nullptr;
-	bool is3D = t->hostDim == WGPUTextureDimension_3D;
 	if (t->hostDim != WGPUTextureDimension_2D && !(is3D && !t->fi.isDepth))
 		return nullptr;
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
