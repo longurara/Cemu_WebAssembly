@@ -546,6 +546,8 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (query.has("psovr")) m.ENV.CEMU_WEB_PSOVR = query.get("psovr");
       if (query.has("drawdonesync")) m.ENV.CEMU_WEB_DRAWDONE_SYNC = "1";
       if (query.has("fbkexact")) m.ENV.CEMU_WEB_FBK_EXACT = "1"; // fresh copy per draw for render-target feedback (slow)
+      if (query.has("nodirectbc")) m.ENV.CEMU_WEB_NO_DIRECT_BC = "1"; // buffer cache uploads always ordered in the command stream
+      if (query.has("dumpshaders")) m.ENV.CEMU_WEB_DUMP_FAILED_SHADERS = "1"; // print GLSL of shaders naga rejects
       if (query.has("prof")) m.ENV.CEMU_WEB_PROF = "1"; // renderer ms/s timers (cost ~20% of the draw path)
     }],
   });

@@ -356,7 +356,9 @@ fn rewrite_xfb(src: &str) -> String {
     // column = instance, row = vertex inside a 16 row band; the band (16 byte group) is chosen by the renderer viewport
     let _ = t;
     assigns.push_str(
-        "gl_Position = vec4(((float(gl_InstanceIndex) + 0.5) / 4096.0) * 2.0 - 1.0, 1.0 - (float(gl_VertexIndex) + 0.5) / 8.0, 0.5, 1.0);\n",
+        // texel L = instance * 16 + vertex in a 4096 x 16 band (65536 slots): many instances of <= 16 vertices
+        // (MK8 particles) and one instance of up to 65536 vertices (DKC Tropical Freeze skinning) both fit
+        "{ int cemu_xfbL = int(gl_InstanceIndex) * 16 + int(gl_VertexIndex);\ngl_Position = vec4((float(cemu_xfbL & 4095) + 0.5) / 2048.0 - 1.0, 1.0 - (float(cemu_xfbL >> 12) + 0.5) / 8.0, 0.5, 1.0); }\n",
     );
     let mut s = out.join("\n");
     // declarations before main, assignments before the closing brace of main

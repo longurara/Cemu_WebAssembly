@@ -95,6 +95,9 @@ namespace
 	}
 
 	// ---------------------------------------------------------------- format mapping
+	// texture-formats-tier1: r8snorm/rg8snorm/rgba8snorm become render attachments (Smash Bros renders its menu blur into RGBA8 SNORM)
+	bool g_snormRenderable = false;
+
 	struct FormatInfo
 	{
 		WGPUTextureFormat format = WGPUTextureFormat_Undefined;
@@ -166,7 +169,7 @@ namespace
 		case F::R16_G16_B16_A16_UNORM: set(WGPUTextureFormat_RGBA16Unorm, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); break;
 		case F::R16_G16_B16_A16_SNORM: set(WGPUTextureFormat_RGBA16Snorm, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); break;
 		case F::R8_G8_B8_A8_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); break;
-		case F::R8_G8_B8_A8_SNORM: set(WGPUTextureFormat_RGBA8Snorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); fi.renderable = false; break;
+		case F::R8_G8_B8_A8_SNORM: set(WGPUTextureFormat_RGBA8Snorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); fi.renderable = g_snormRenderable; break;
 		case F::R8_G8_B8_A8_SRGB: set(WGPUTextureFormat_RGBA8UnormSrgb, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); break;
 		case F::R8_G8_B8_A8_UINT: set(WGPUTextureFormat_RGBA8Uint, TextureDecoder_R8_G8_B8_A8::getInstance(), 4, FormatInfo::Kind::Uint); break;
 		case F::R8_G8_B8_A8_SINT: set(WGPUTextureFormat_RGBA8Sint, TextureDecoder_R8_G8_B8_A8::getInstance(), 4, FormatInfo::Kind::Sint); break;
@@ -175,7 +178,7 @@ namespace
 		case F::R16_G16_UNORM: set(WGPUTextureFormat_RG16Unorm, TextureDecoder_R16_G16::getInstance(), 4); break;
 		case F::R16_G16_FLOAT: set(WGPUTextureFormat_RG16Float, TextureDecoder_R16_G16_FLOAT::getInstance(), 4); break;
 		case F::R8_G8_UNORM: set(WGPUTextureFormat_RG8Unorm, TextureDecoder_R8_G8::getInstance(), 2); break;
-		case F::R8_G8_SNORM: set(WGPUTextureFormat_RG8Snorm, TextureDecoder_R8_G8::getInstance(), 2); fi.renderable = false; break;
+		case F::R8_G8_SNORM: set(WGPUTextureFormat_RG8Snorm, TextureDecoder_R8_G8::getInstance(), 2); fi.renderable = g_snormRenderable; break;
 		case F::R4_G4_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R4G4_UNORM_To_RGBA8::getInstance(), 4); break;
 		case F::R32_FLOAT: set(WGPUTextureFormat_R32Float, TextureDecoder_R32_FLOAT::getInstance(), 4); break;
 		case F::R32_UINT: set(WGPUTextureFormat_R32Uint, TextureDecoder_R32_UINT::getInstance(), 4, FormatInfo::Kind::Uint); break;
@@ -184,7 +187,7 @@ namespace
 		case F::R16_SNORM: set(WGPUTextureFormat_R16Snorm, TextureDecoder_R16_SNORM::getInstance(), 2); break;
 		case F::R16_UINT: set(WGPUTextureFormat_R16Uint, TextureDecoder_R16_UINT::getInstance(), 2, FormatInfo::Kind::Uint); break;
 		case F::R8_UNORM: set(WGPUTextureFormat_R8Unorm, TextureDecoder_R8::getInstance(), 1); break;
-		case F::R8_SNORM: set(WGPUTextureFormat_R8Snorm, TextureDecoder_R8::getInstance(), 1); fi.renderable = false; break;
+		case F::R8_SNORM: set(WGPUTextureFormat_R8Snorm, TextureDecoder_R8::getInstance(), 1); fi.renderable = g_snormRenderable; break;
 		case F::R8_UINT: set(WGPUTextureFormat_R8Uint, TextureDecoder_R8_UINT::getInstance(), 1, FormatInfo::Kind::Uint); break;
 		case F::R5_G6_B5_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R5G6B5_UNORM_To_RGBA8::getInstance(), 4); break;
 		case F::R5_G5_B5_A1_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R5_G5_B5_A1_UNORM_swappedRB_To_RGBA8::getInstance(), 4); break;
@@ -522,7 +525,9 @@ static std::atomic<uint32> s_debugDumpDrawIdx{0xFFFFFFFF};
 static bool s_debugDumpDrawVS = false;
 static std::atomic<uint32> s_debugTexLo{1}, s_debugTexHi{0}, s_debugTexMode{0}; // mode 1: skip draws whose PS t0 is in [lo,hi]; mode 2: dump first such draw
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_tex_draws(uint32 lo, uint32 hi, uint32 mode) { s_debugTexLo = lo; s_debugTexHi = hi; s_debugTexMode = mode; }
-extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_draw(uint32 idx) { s_debugDumpDrawIdx = idx; }
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_draw(uint32 idx) { s_debugDumpDrawVS = (idx & 0x80000000) != 0; s_debugDumpDrawIdx = idx & 0x7FFFFFFF; }
+static std::atomic<uint32> s_debugXfbRead{0}; // 1 + first vertex: read back 4 streamed out vertices of the next large xfb draw
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_xfb_read(uint32 v) { s_debugXfbRead = v + 1; }
 static std::atomic<uint32> s_debugIdentityLut{0}; // debug: overwrite the 3D texture at this address with an identity LUT
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_identity_lut(uint32 physAddr) { s_debugIdentityLut = physAddr; }
 static std::atomic<uint32> s_debugDumpUpload{0};
@@ -647,7 +652,7 @@ class WebGPUShader : public RendererShader
 	// streamout (VS only): per buffer: index, stride (bytes), first 16 byte group in the xfb texel row, group count
 	struct XfbBuf
 	{
-		uint32 buffer, stride, texelOffset, groups;
+		uint32 buffer, stride, texelOffset, groups, words; // words: ints written per vertex
 	};
 	std::vector<XfbBuf> xfb;
 	uint32 xfbT = 0; // total 16 byte groups per vertex
@@ -929,7 +934,8 @@ class WebGPURenderer : public Renderer
 		tryFeature(WGPUFeatureName_Depth32FloatStencil8);
 		m_hasF32Filter = tryFeature(WGPUFeatureName_Float32Filterable);
 		tryFeature(WGPUFeatureName_RG11B10UfloatRenderable);
-		tryFeature(WGPUFeatureName_TextureFormatsTier1);
+		g_snormRenderable = tryFeature(WGPUFeatureName_TextureFormatsTier1);
+		printf("[WebGPU] texture-formats-tier1 (snorm render targets): %d\n", (int)g_snormRenderable);
 		tryFeature(WGPUFeatureName_Unorm16TextureFormats);
 		m_hasSwizzle = tryFeature(WGPUFeatureName_TextureComponentSwizzle);
 		tryFeature(WGPUFeatureName_DualSourceBlending);
@@ -2435,7 +2441,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	void BufferCacheWrite(uint32 start, const void* data, uint32 size)
 	{
 		uint32 sizeAligned = AlignUp(size, 4);
-		if (!BufferCacheRangeUsed(start, sizeAligned) && (uint64)start + sizeAligned <= (uint64)m_bufferCacheSize + UBO_BINDING_SIZE)
+		static const bool s_direct = getenv("CEMU_WEB_NO_DIRECT_BC") == nullptr;
+		if (s_direct && !BufferCacheRangeUsed(start, sizeAligned) && (uint64)start + sizeAligned <= (uint64)m_bufferCacheSize + UBO_BINDING_SIZE)
 		{
 			m_bcDirectUploads++;
 			if (size == sizeAligned)
@@ -2537,6 +2544,70 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return m;
 	}
 
+	// streamout gather: the xfb pass wrote vertex L = instance * 16 + vertexIndex of 16 byte group g to texel
+	// (L & 4095, (L >> 12) + g * 16). Copy the words of one streamout buffer into the ring in streamout order
+	// (instance major, then vertex) with the buffer's stride
+	WGPUComputePipeline m_xfbGather = nullptr;
+	struct XfbGatherParams
+	{
+		uint32 count, baseInstance, baseVertex, stride, texelOffset, words, dstWord, total;
+	};
+	void XfbGather(const XfbGatherParams& prm)
+	{
+		if (!m_xfbGather)
+		{
+			const char* src = R"(
+struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOffset: u32, words: u32, dstWord: u32, total: u32 }
+@group(0) @binding(0) var t: texture_2d<u32>;
+@group(0) @binding(1) var<storage, read_write> o: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x + id.y * 4194240u;
+  if (i >= p.total) { return; }
+  let e = i / p.words;
+  let w = i % p.words;
+  let inst = e / p.count;
+  let v = e % p.count;
+  let L = (p.baseInstance + inst) * 16u + p.baseVertex + v;
+  let g = w / 4u;
+  let tx = textureLoad(t, vec2<u32>(L & 4095u, (L >> 12u) + (p.texelOffset + g) * 16u), 0);
+  o[p.dstWord + e * p.stride + w] = tx[w % 4u];
+}
+)";
+			WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+			cd.compute.module = CreateModule(src, "xfb_gather");
+			cd.compute.entryPoint = SV("main");
+			m_xfbGather = wgpuDeviceCreateComputePipeline(m_device, &cd);
+		}
+		uint32 uoff = StageUniform(0, &prm, sizeof(prm), false);
+		WGPUBindGroupEntry be[3] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+		be[0].binding = 0;
+		be[0].textureView = m_xfbView;
+		be[1].binding = 1;
+		be[1].buffer = m_xfbRing;
+		be[1].size = WGPU_WHOLE_SIZE;
+		be[2].binding = 2;
+		be[2].buffer = m_uniformRing;
+		be[2].offset = uoff;
+		be[2].size = sizeof(prm);
+		WGPUBindGroupLayout bgl = wgpuComputePipelineGetBindGroupLayout(m_xfbGather, 0);
+		WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		bd.layout = bgl;
+		bd.entryCount = 3;
+		bd.entries = be;
+		WGPUBindGroup bg = wgpuDeviceCreateBindGroup(m_device, &bd);
+		wgpuBindGroupLayoutRelease(bgl);
+		EndPass();
+		WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(Encoder(), nullptr);
+		wgpuComputePassEncoderSetPipeline(cp, m_xfbGather);
+		wgpuComputePassEncoderSetBindGroup(cp, 0, bg, 0, nullptr);
+		uint32 groups = (prm.total + 63) / 64;
+		wgpuComputePassEncoderDispatchWorkgroups(cp, std::min<uint32>(groups, 65535), (groups + 65534) / 65535, 1);
+		wgpuComputePassEncoderEnd(cp);
+		wgpuComputePassEncoderRelease(cp);
+		wgpuBindGroupRelease(bg);
+	}
+
 	void BeginXfbPass()
 	{
 		EndPass();
@@ -2545,10 +2616,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
 			td.size = {XFB_TEX_WIDTH, 128, 1};
 			td.format = WGPUTextureFormat_RGBA32Uint;
-			td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+			td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding;
 			m_xfbTex = wgpuDeviceCreateTexture(m_device, &td);
 			m_xfbView = wgpuTextureCreateView(m_xfbTex, nullptr);
-			m_xfbRing = CreateBuffer(8 * 1024 * 1024 + 4096, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "xfbRing");
+			m_xfbRing = CreateBuffer(8 * 1024 * 1024 + 4096, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst | WGPUBufferUsage_Storage, "xfbRing");
 		}
 		WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
 		ca.view = m_xfbView;
@@ -2722,6 +2793,26 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (isError)
 		{
 			LogErr(fmt::format("shader {:016x}_{:016x} translation failed: {}", baseHash, auxHash, wgsl.substr(0, 300)));
+			{
+				std::string err = wgsl.substr(0, 1500);
+				for (char& c : err)
+					if (c == '\n')
+						c = '|';
+				printf("[trace]shaderfail %016llx %s | xfb %d\n", (unsigned long long)baseHash, err.c_str(), (int)(source.find("XfbBlock") != std::string::npos));
+				if (getenv("CEMU_WEB_DUMP_FAILED_SHADERS"))
+				{
+					size_t p = 0;
+					int n = 0;
+					while (p < source.size())
+					{
+						size_t e = source.find('\n', p);
+						if (e == std::string::npos)
+							e = source.size();
+						printf("[trace]src %016llx %d: %.*s\n", (unsigned long long)baseHash, n++, (int)(e - p), source.data() + p);
+						p = e + 1;
+					}
+				}
+			}
 			// show the GLSL lines involved (sampler declarations and texture calls) to diagnose frontend gaps
 			{
 				size_t p = 0;
@@ -2755,6 +2846,15 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				p += 17;
 				if (line.find(" out XfbBlock") == std::string::npos)
 					continue;
+				if (getenv("CEMU_WEB_DUMP_FAILED_SHADERS"))
+				{
+					for (size_t q = 0; (q = source.find('\n', q)) != std::string::npos && q + 1 < source.size(); q++)
+					{
+						size_t qe = source.find('\n', q + 1);
+						std::string_view ln(source.data() + q + 1, (qe == std::string::npos ? source.size() : qe) - q - 1);
+						printf("[trace]xfbsrc %016llx: %.*s\n", (unsigned long long)baseHash, (int)std::min<size_t>(ln.size(), 200), ln.data());
+					}
+				}
 				uint32 b = 0, stride = 0;
 				if (sscanf(line.c_str(), "XFB_BLOCK_LAYOUT(%u, %u", &b, &stride) != 2)
 					continue;
@@ -2762,7 +2862,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				size_t lb = ap == std::string::npos ? ap : source.find('[', ap);
 				uint32 n = lb == std::string::npos ? stride / 4 : (uint32)atoi(source.c_str() + lb + 1);
 				uint32 g = (n + 3) / 4;
-				sh->xfb.push_back({b, stride, sh->xfbT, g});
+				sh->xfb.push_back({b, stride, sh->xfbT, g, n});
 				sh->xfbT += g;
 			}
 		}
@@ -4068,7 +4168,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			return;
 		}
 		const bool isXfb = m_xfbActive;
-		if (isXfb && (wvs->xfbT == 0 || wvs->xfbT > 8 || baseVertex + count > 16 || baseInstance + instanceCount > XFB_TEX_WIDTH))
+		// xfb texel slots: L = instance * 16 + vertex < 65536 (see rewrite_xfb in the naga shim)
+		if (isXfb && (wvs->xfbT == 0 || wvs->xfbT > 8 || count == 0 || instanceCount == 0 ||
+					  (instanceCount > 1 && baseVertex + count > 16) ||
+					  (uint64)(baseInstance + instanceCount - 1) * 16 + baseVertex + count > 65536))
 		{
 			m_xfbSkipped++;
 			if (m_xfbSkipped < 20)
@@ -4522,6 +4625,16 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		{
 			// one draw per 16 byte group: the viewport selects the texture row the fragment shader reads as group index
 			uint32 T = wvs->xfbT;
+			if (indexed && count > 16)
+			{
+				// the gather assumes vertex i of the draw is vertex index baseVertex + i
+				m_xfbSkipped++;
+				if (bgVS)
+					wgpuBindGroupRelease(bgVS);
+				if (bgPS)
+					wgpuBindGroupRelease(bgPS);
+				return;
+			}
 			if (indexed)
 				wgpuRenderPassEncoderSetIndexBuffer(m_pass, m_indexRing, indexFormat, indexOffset, WGPU_WHOLE_SIZE);
 			for (uint32 g = 0; g < T; g++)
@@ -4536,41 +4649,36 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			EndPass();
 			for (auto& xb : wvs->xfb)
 			{
-				if (xb.buffer >= 4 || m_xfbRingOffset[xb.buffer] < 0)
+				if (xb.buffer >= 4 || m_xfbRingOffset[xb.buffer] < 0 || (m_xfbRingOffset[xb.buffer] & 3) || (xb.stride & 3) || xb.words == 0)
 					continue;
-				if ((xb.stride & 15) != 0 && count * instanceCount > 1)
-					continue; // texel copies need 16 byte aligned destinations
-				if (count == 1 && xb.groups == 1 && xb.stride == 16)
+				XfbGatherParams prm{};
+				prm.count = count;
+				prm.baseInstance = baseInstance;
+				prm.baseVertex = baseVertex;
+				prm.stride = xb.stride / 4;
+				prm.texelOffset = xb.texelOffset;
+				prm.words = std::min(xb.words, xb.groups * 4);
+				prm.dstWord = (uint32)m_xfbRingOffset[xb.buffer] / 4;
+				prm.total = count * instanceCount * prm.words;
+				if ((uint64)m_xfbRingOffset[xb.buffer] + (uint64)count * instanceCount * xb.stride > 8 * 1024 * 1024 + 4096)
+					continue;
+				XfbGather(prm);
+				if (uint32 rv = s_debugXfbRead.load(); rv && count >= 200 && !m_dbgReadPending && rv - 1 + 4 <= count)
 				{
-					// one vertex per instance, 16 bytes each: the texel row is already the buffer layout
-					WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-					src.texture = m_xfbTex;
-					src.origin = {baseInstance, xb.texelOffset * 16 + baseVertex, 0};
-					WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-					dst.buffer = m_xfbRing;
-					dst.layout.offset = (uint64)m_xfbRingOffset[xb.buffer];
-					dst.layout.bytesPerRow = WGPU_COPY_STRIDE_UNDEFINED;
-					dst.layout.rowsPerImage = WGPU_COPY_STRIDE_UNDEFINED;
-					WGPUExtent3D ext = {instanceCount, 1, 1};
-					wgpuCommandEncoderCopyTextureToBuffer(Encoder(), &src, &dst, &ext);
-					continue;
+					s_debugXfbRead = 0;
+					m_dbgReadRowBytes = m_dbgReadRowPitch = 64;
+					m_dbgReadRows = 4;
+					m_dbgReadAddr = 0;
+					WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+					bd.size = 256;
+					bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+					m_dbgReadBuf = wgpuDeviceCreateBuffer(m_device, &bd);
+					wgpuCommandEncoderCopyBufferToBuffer(Encoder(), m_xfbRing, (uint64)(prm.dstWord + (rv - 1) * prm.stride) * 4, m_dbgReadBuf, 0, 256);
+					m_dbgReadSerial = m_submitSerial;
+					m_dbgReadPending = true;
+					m_dbgReadMapped = false;
+					printf("[trace]rdt xfb vs %016llx count %u stride %u words %u v %u\n", (unsigned long long)vs->baseHash, count, prm.stride, prm.words, rv - 1);
 				}
-				// streamout order: instance major, then vertex
-				for (uint32 inst = 0; inst < instanceCount; inst++)
-					for (uint32 v = 0; v < count; v++)
-						for (uint32 g = 0; g < xb.groups; g++)
-						{
-							WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-							src.texture = m_xfbTex;
-							src.origin = {baseInstance + inst, (xb.texelOffset + g) * 16 + baseVertex + v, 0};
-							WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-							dst.buffer = m_xfbRing;
-							dst.layout.offset = (uint64)m_xfbRingOffset[xb.buffer] + (uint64)(inst * count + v) * xb.stride + g * 16;
-							dst.layout.bytesPerRow = WGPU_COPY_STRIDE_UNDEFINED;
-							dst.layout.rowsPerImage = WGPU_COPY_STRIDE_UNDEFINED;
-							WGPUExtent3D ext = {1, 1, 1};
-							wgpuCommandEncoderCopyTextureToBuffer(Encoder(), &src, &dst, &ext);
-						}
 			}
 			LatteStreamout_FinishDrawcall(false);
 			m_ps.serial = ~0ull; // xfb path sets pass state directly
@@ -4612,6 +4720,13 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				const uint32* vr = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START + vbi * 7;
 				printf("[trace]psd vb%d addr %08x size %u w2 %08x w3 %08x\n", vbi, vr[0], vr[1] + 1, vr[2], vr[3]);
 			}
+			if (fetchShader)
+				for (auto& bg : fetchShader->bufferGroups)
+					for (int ai = 0; ai < bg.attribCount; ai++)
+					{
+						auto& at = bg.attrib[ai];
+						printf("[trace]psd attr buf %u sem %u fmt %02x off %u nfa %u signed %u endian %u ds %u%u%u%u\n", at.attributeBufferIndex, at.semanticId, (uint32)at.format, at.offset, at.nfa, at.isSigned, (uint32)at.endianSwap, at.ds[0], at.ds[1], at.ds[2], at.ds[3]);
+					}
 			s_debugDumpPS = 0;
 			const std::string& src = dumpVS ? (wvs ? wvs->wgsl : std::string()) : (wps ? wps->wgsl : std::string());
 			// one log line per source line, routed into window.cemuTrace by the page
