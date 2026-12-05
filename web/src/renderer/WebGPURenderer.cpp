@@ -562,10 +562,12 @@ class WebGPUTextureView : public LatteTextureView
 	}
 	WGPUTextureView GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord, WGPUTexture altTex = nullptr);
 	WGPUTextureView GetRenderTargetView();
+	uint32 GetRenderTargetDepthSlice() const { return m_rtDepthSlice; }
 
   private:
 	std::unordered_map<uint64, WGPUTextureView> m_views;
 	WGPUTextureView m_rtView = nullptr;
+	uint32 m_rtDepthSlice = 0; // for 3D render targets
 };
 
 class WebGPUFBO : public LatteCachedFBO
@@ -1628,6 +1630,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					haveRef = true;
 				}
 				ca[i].view = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetView();
+				if (((WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture)->hostDim == WGPUTextureDimension_3D)
+					ca[i].depthSlice = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetDepthSlice();
 				if (w != m_passW || h != m_passH)
 				{
 					auto* bt = (WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture;
@@ -1643,6 +1647,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
 					m_passCopyBacks.push_back(cb);
 					ca[i].view = proxy.view;
+					ca[i].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
 				}
 				ca[i].loadOp = WGPULoadOp_Load;
 				ca[i].storeOp = WGPUStoreOp_Store;
@@ -4126,7 +4131,7 @@ void WebGPUTexture::AllocateOnHost()
 		td.mipLevelCount = 1;
 	}
 	td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
-	if (fi.renderable && hostDim == WGPUTextureDimension_2D)
+	if (fi.renderable && (hostDim == WGPUTextureDimension_2D || (hostDim == WGPUTextureDimension_3D && !fi.isDepth)))
 		td.usage |= WGPUTextureUsage_RenderAttachment;
 	WGPUTextureFormat viewFormats[2] = {fi.format, StripSrgb(fi.format)};
 	if (viewFormats[1] != viewFormats[0])
@@ -4221,16 +4226,30 @@ WGPUTextureView WebGPUTextureView::GetRenderTargetView()
 	if (m_rtView)
 		return m_rtView;
 	auto* t = (WebGPUTexture*)baseTexture;
-	if (!t->tex || !t->fi.renderable || t->hostDim != WGPUTextureDimension_2D)
+	if (!t->tex || !t->fi.renderable)
+		return nullptr;
+	bool is3D = t->hostDim == WGPUTextureDimension_3D;
+	if (t->hostDim != WGPUTextureDimension_2D && !(is3D && !t->fi.isDepth))
 		return nullptr;
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 	vd.format = t->fi.format;
-	vd.dimension = WGPUTextureViewDimension_2D;
 	uint32 texMips = wgpuTextureGetMipLevelCount(t->tex);
 	vd.baseMipLevel = std::min<uint32>(firstMip, texMips - 1);
 	vd.mipLevelCount = 1;
-	vd.baseArrayLayer = std::min<uint32>(firstSlice, t->hostDepthOrLayers - 1);
-	vd.arrayLayerCount = 1;
+	if (is3D)
+	{
+		// 3D textures are rendered through a 3D view, the slice is selected with the attachment's depthSlice
+		vd.dimension = WGPUTextureViewDimension_3D;
+		vd.baseArrayLayer = 0;
+		vd.arrayLayerCount = 1;
+		m_rtDepthSlice = std::min<uint32>(firstSlice, std::max<uint32>(1, t->hostDepthOrLayers >> vd.baseMipLevel) - 1);
+	}
+	else
+	{
+		vd.dimension = WGPUTextureViewDimension_2D;
+		vd.baseArrayLayer = std::min<uint32>(firstSlice, t->hostDepthOrLayers - 1);
+		vd.arrayLayerCount = 1;
+	}
 	m_rtView = wgpuTextureCreateView(t->tex, &vd);
 	return m_rtView;
 }
