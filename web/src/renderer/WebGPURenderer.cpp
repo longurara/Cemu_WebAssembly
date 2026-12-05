@@ -3775,6 +3775,25 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		double tSync0 = emscripten_get_now();
 		LatteIndices_decode(memory_getPointerFromVirtualOffset(indexDataMPTR), indexType, count, primitiveMode, indexMax, hostIndexType, hostIndexCount, indexAllocation);
 
+		// garbage vertex fetch state (seen in MK8 menu transitions): strides above the WebGPU limit or ranges of
+		// tens of MB would only fail pipeline creation and can exhaust the buffer cache (fatal assert), so drop the draw
+		if (LatteFetchShader* fsh = LatteSHRC_GetActiveFetchShader())
+		{
+			const uint32* vtxRegs = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START;
+			for (auto& bg : fsh->bufferGroups)
+			{
+				const uint32* r = vtxRegs + bg.attributeBufferIndex * 7;
+				uint32 stride = (r[2] >> 11) & 0xFFFF;
+				uint64 span = (uint64)stride * ((bg.hasVtxIndexAccess ? indexMax + baseVertex : 0) + 1);
+				if (r[0] != MPTR_NULL && (stride > 2048 || span > 32ull * 1024 * 1024))
+				{
+					static uint32 s_logged = 0;
+					if (s_logged++ < 8)
+						printf("[WebGPU] skipping draw with garbage vertex buffer %u: addr %08x stride %u span %llu\n", bg.attributeBufferIndex, r[0], stride, (unsigned long long)span);
+					return;
+				}
+			}
+		}
 		uint8 stageUniformModifiedMask = 0;
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
 		m_tSync += emscripten_get_now() - tSync0;
