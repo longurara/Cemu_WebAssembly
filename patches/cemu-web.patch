@@ -84,10 +84,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..fcc5c65
+index 0000000..1209e64
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,1688 @@
+@@ -0,0 +1,1712 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -97,6 +97,7 @@ index 0000000..fcc5c65
 +#include "BackendWasm.h"
 +#include <emscripten.h>
 +#include <mutex>
++#include <algorithm>
 +
 +// ---------------------------------------------------------------------------------------------------- runtime
 +
@@ -114,8 +115,7 @@ index 0000000..fcc5c65
 +static uint32 s_nextSlot = 0;
 +static std::atomic<uint64> s_statModules{0}, s_statBytes{0}, s_statFailed{0}, s_statInstFailed{0}, s_statEnters{0}, s_statCalls{0}, s_statFuncs{0};
 +
-+static thread_local uint32 t_loadedModules = 0;
-+static thread_local uint32 t_slotLimit = 0; // entries below this index are instantiated on this worker
++static std::atomic<uint64> s_statInstances{0}, s_statInstBytes{0}; // module instantiations over all workers
 +
 +static uint32 WasmJit_FailStub(PPCInterpreter_t* hCPU)
 +{
@@ -176,22 +176,41 @@ index 0000000..fcc5c65
 +	}
 +});
 +
-+// instantiate all modules registered so far on the calling worker
-+static void WasmJit_Sync()
++// Every guest thread runs on its own worker, and each worker has its own table and compiled code. Instantiating
++// every module on every worker multiplied the JIT's memory by the number of guest threads (BotW: gigabytes, tab
++// crash), so a worker only instantiates the module that contains an entry it is about to call. JIT code never
++// calls other JIT slots directly (only C helpers), so slots of modules that are not loaded are never reached.
++static thread_local std::vector<uint8> t_slotLoaded; // indexed by slot - s_tableBase
++
++// make sure slot e is callable on this worker; false if e belongs to no flushed module yet
++static bool WasmJit_Load(uint32 e)
 +{
-+	uint32 count = s_numModules.load(std::memory_order_acquire);
-+	while (t_loadedModules < count)
++	WasmJitModule* m = nullptr;
 +	{
-+		WasmJitModule* m;
-+		{
-+			std::lock_guard _l(s_modMutex);
-+			m = s_modules[t_loadedModules];
-+		}
-+		if (!wasmjit_instantiate(m->bytes.data(), (int)m->bytes.size(), (int)m->slotBase, (int)m->numEntries, (int)(uintptr_t)&WasmJit_FailStub))
-+			s_statInstFailed++;
-+		t_slotLimit = m->slotBase + m->numEntries;
-+		t_loadedModules++;
++		std::lock_guard _l(s_modMutex);
++		// modules are sorted by slotBase
++		auto it = std::upper_bound(s_modules.begin(), s_modules.end(), e, [](uint32 v, const WasmJitModule* mm) { return v < mm->slotBase; });
++		if (it == s_modules.begin())
++			return false;
++		m = *(it - 1);
 +	}
++	if (e >= m->slotBase + m->numEntries)
++		return false;
++	if (!wasmjit_instantiate(m->bytes.data(), (int)m->bytes.size(), (int)m->slotBase, (int)m->numEntries, (int)(uintptr_t)&WasmJit_FailStub))
++		s_statInstFailed++;
++	s_statInstances++;
++	s_statInstBytes += m->bytes.size();
++	uint32 hi = m->slotBase + m->numEntries - s_tableBase;
++	if (t_slotLoaded.size() < hi)
++		t_slotLoaded.resize(std::max<size_t>(hi, t_slotLoaded.size() * 2), 0);
++	std::fill(t_slotLoaded.begin() + (m->slotBase - s_tableBase), t_slotLoaded.begin() + hi, 1);
++	return true;
++}
++
++static inline bool WasmJit_IsLoaded(uint32 e)
++{
++	uint32 i = e - s_tableBase;
++	return i < t_slotLoaded.size() && t_slotLoaded[i];
 +}
 +
 +void PPCRecompiler_visitAddressNoBlock(uint32 enterAddress);
@@ -205,10 +224,9 @@ index 0000000..fcc5c65
 +	while (true)
 +	{
 +		calls++;
-+		if (e >= t_slotLimit) [[unlikely]]
++		if (!WasmJit_IsLoaded(e)) [[unlikely]]
 +		{
-+			WasmJit_Sync();
-+			if (e >= t_slotLimit)
++			if (!WasmJit_Load(e))
 +				break;
 +		}
 +		uint32 r = ((WasmJitEntry)(uintptr_t)e)(hCPU);
@@ -256,6 +274,12 @@ index 0000000..fcc5c65
 +	calls = s_statCalls.load();
 +	bytes = s_statBytes.load();
 +	failed = s_statFailed.load() + s_statInstFailed.load();
++	static uint64 s_lastInst = 0;
++	if (s_statInstances.load() != s_lastInst)
++	{
++		s_lastInst = s_statInstances.load();
++		printf("[wasmjit] %llu instantiations, %llu KB compiled over all workers\n",(unsigned long long)s_lastInst, (unsigned long long)(s_statInstBytes.load() / 1024));
++	}
 +	return s_statFuncs.load() | (s_statModules.load() << 32);
 +}
 +
