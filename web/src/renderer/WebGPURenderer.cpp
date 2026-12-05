@@ -515,6 +515,8 @@ static std::atomic<int> s_debugReadTexFmt{0}, s_debugReadTexW{0}, s_debugReadTex
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_read_tex(uint32 physAddr, int fmt, int w, int h) { s_debugReadTexFmt = fmt; s_debugReadTexW = w; s_debugReadTexH = h; s_debugReadTex = physAddr; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_tex(uint32 physAddr, int fmt) { s_debugShowTexFmt = fmt; s_debugShowTex = physAddr; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_sub(int mip, int slice) { s_debugShowTexMip = mip; s_debugShowTexSlice = slice; }
+static std::atomic<uint32> s_debugShowRectXY{0}, s_debugShowRectWH{0}; // debug: show only this pixel rectangle of the texture (zoom)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_rect(uint32 x, uint32 y, uint32 w, uint32 h) { s_debugShowRectXY = (y << 16) | x; s_debugShowRectWH = (h << 16) | w; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_ps(uint32 hi, uint32 lo) { s_debugDumpPS = ((uint64)hi << 32) | lo; }
 static std::atomic<int> s_debugDumpPSSkip{0}; // skip this many matching draws before dumping
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_ps_skip(int n) { s_debugDumpPSSkip = n; }
@@ -566,6 +568,8 @@ static std::atomic<int> s_debugFlags{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_flags(int f) { s_debugFlags = f; s_viewGeneration++; }
 static std::atomic<uint32> s_debugNullTex{0}; // debug: bind the dummy texture instead of the texture at this address
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_null_tex(uint32 physAddr) { s_debugNullTex = physAddr; s_debugFlags = s_debugFlags | 0x40000000; s_viewGeneration++; }
+static std::atomic<uint32> s_debugListTex{0}; // debug: print every cached texture at this address
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_list_tex(uint32 physAddr) { s_debugListTex = physAddr; }
 // debug: host pointer of guest physical memory (read it from JS through HEAPU8)
 // guards against garbage vertex fetch constants (e.g. stale/ASCII data in SQ_VTX resources)
 static inline bool GuestRangeValid(MPTR addr, uint32 size)
@@ -1617,6 +1621,18 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			}
 		}
 		DebugReadTexPoll();
+		if (uint32 la = s_debugListTex.exchange(0))
+		{
+			for (LatteTexture* t : LatteTexture::GetAllTextures())
+			{
+				if (!t || t->physAddress != la)
+					continue;
+				auto* wt = (WebGPUTexture*)t;
+				printf("[trace]tex %p %08x mip %08x fmt %04x host %d %ux%ux%u pitch %u mips %u swz %08x tile %d dim %d gpu %d hostMips %u lastAccessFrame %u frame %u\n", (void*)t, t->physAddress, t->physMipAddress,
+					(uint32)t->format, (int)wt->fi.format, t->width, t->height, t->depth, t->pitch, t->mipLevels, t->swizzle, (int)t->tileMode, (int)t->dim, (int)t->isUpdatedOnGPU,
+					wt->tex ? wgpuTextureGetMipLevelCount(wt->tex) : 0, t->lastAccessFrameCount, LatteGPUState.frameCounter);
+			}
+		}
 		if (uint32 dbg = s_debugReadTex.exchange(0))
 			DebugReadTexStart(dbg);
 		if (uint32 dbg = s_debugShowTex.load())
@@ -1658,6 +1674,37 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 					break;
 				}
 			}
+		}
+		if (!srcView && s_debugShowRectWH.load() && view && view->baseTexture)
+		{
+			// debug: show a magnified pixel rectangle of the scan buffer (cemu_web_debug_show_rect)
+			auto* wt = (WebGPUTexture*)view->baseTexture;
+			static WGPUTexture s_rectTex = nullptr;
+			static uint32 s_rectKey = 0;
+			uint32 rxy = s_debugShowRectXY.load(), rwh = s_debugShowRectWH.load();
+			uint32 rx = std::min<uint32>(rxy & 0xFFFF, wt->width - 1), ry = std::min<uint32>(rxy >> 16, wt->height - 1);
+			uint32 rw = std::min<uint32>(rwh & 0xFFFF, wt->width - rx), rh = std::min<uint32>(rwh >> 16, wt->height - ry);
+			uint32 key = (rw | (rh << 16)) ^ ((uint32)wt->fi.format << 24);
+			if (!s_rectTex || key != s_rectKey)
+			{
+				if (s_rectTex)
+					wgpuTextureRelease(s_rectTex);
+				WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+				td.size = {rw, rh, 1};
+				td.format = wt->fi.format;
+				td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+				s_rectTex = wgpuDeviceCreateTexture(m_device, &td);
+				s_rectKey = key;
+			}
+			EndPass();
+			WGPUTexelCopyTextureInfo cs = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, cd = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+			cs.texture = wt->tex;
+			cs.origin = {rx, ry, 0};
+			cd.texture = s_rectTex;
+			WGPUExtent3D ext = {rw, rh, 1};
+			wgpuCommandEncoderCopyTextureToTexture(Encoder(), &cs, &cd, &ext);
+			dbgView = srcView = wgpuTextureCreateView(s_rectTex, nullptr);
+			useLinearTexFilter = false;
 		}
 		if (!srcView)
 			srcView = view->GetSampleView(WGPUTextureViewDimension_2D, 0x0688 << 16); // identity swizzle (x,y,z,w)
@@ -3443,6 +3490,8 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 							tv = nullptr;
 						if (((df & 1) && cube) || ((df & 2) && b.viewDim == WGPUTextureViewDimension_2DArray) || ((df & 4) && b.viewDim == WGPUTextureViewDimension_2D && group == 1))
 							tv = nullptr;
+						if ((df & 0x40000000) && view && view->baseTexture->physAddress == s_debugNullTex.load())
+							tv = nullptr;
 					}
 					if (!tv)
 					{
@@ -3464,6 +3513,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 							if (bt->hostDepthOrLayers > 1)
 								m_traceTex += fmt::format("L{}", bt->hostDepthOrLayers);
 							m_traceTex += fmt::format("g{:x}", (uint32)bt->format);
+							m_traceTex += fmt::format("[{}p{}m{}s{:x}v{:x}]", (int)bt->tileMode, bt->pitch, bt->mipLevels, bt->swizzle, (uintptr_t)view & 0xFFFFFF);
 							if (bt->width <= 32 && bt->height <= 32)
 								{
 									const uint32* mp = (const uint32*)memory_getPointerFromPhysicalOffset(bt->physAddress);
@@ -4794,7 +4844,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			const bool dumpVS = vs && s_debugDumpPS.load() == vs->baseHash;
 			printf("[trace]psd blend0 %08x colorctl %08x targetmask %08x shadermask %08x depthctl %08x\n", LatteGPUState.contextRegister[Latte::REGADDR::CB_BLEND0_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::CB_COLOR_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::CB_TARGET_MASK], LatteGPUState.contextRegister[mmCB_SHADER_MASK], LatteGPUState.contextRegister[Latte::REGADDR::DB_DEPTH_CONTROL]);
 			printf("[trace]psd viewport %g %g %g %g z %g..%g scissor %d %d %d %d clipcntl %08x vte %08x dbshader %08x dbrender %08x alphatest %08x\n", m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3], m_viewport[4], m_viewport[5], m_scissor[0], m_scissor[1], m_scissor[2], m_scissor[3], LatteGPUState.contextRegister[Latte::REGADDR::PA_CL_CLIP_CNTL], LatteGPUState.contextRegister[Latte::REGADDR::PA_CL_VTE_CNTL], LatteGPUState.contextRegister[mmDB_SHADER_CONTROL], LatteGPUState.contextRegister[mmDB_RENDER_CONTROL], LatteGPUState.contextRegister[Latte::REGADDR::SX_ALPHA_TEST_CONTROL]);
-			printf("[dump] scmode %08x polyScale %08x polyOff %08x polyClamp %08x\n", LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_SC_MODE_CNTL], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_CLAMP]);
+			printf("[trace]psd scmode %08x polyScale %08x polyOff %08x polyClamp %08x\n", LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_SC_MODE_CNTL], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_SCALE], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_FRONT_OFFSET], LatteGPUState.contextRegister[Latte::REGADDR::PA_SU_POLY_OFFSET_CLAMP]);
 			for (int vbi = 0; vbi < 4; vbi++)
 			{
 				const uint32* vr = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START + vbi * 7;
