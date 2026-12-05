@@ -505,6 +505,10 @@ static std::atomic<uint32> s_debugShowTex{0};
 static std::atomic<int> s_debugShowTexFmt{0};
 // fmt: WGPUTextureFormat to pick among textures aliasing the same address (0 = first)
 static std::atomic<int> s_debugShowTexMip{0}, s_debugShowTexSlice{0};
+// debug: read back texels of one guest texture (addr, WGPU format, exact width/height; 0 = any) and print them as hex
+static std::atomic<uint32> s_debugReadTex{0};
+static std::atomic<int> s_debugReadTexFmt{0}, s_debugReadTexW{0}, s_debugReadTexH{0};
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_read_tex(uint32 physAddr, int fmt, int w, int h) { s_debugReadTexFmt = fmt; s_debugReadTexW = w; s_debugReadTexH = h; s_debugReadTex = physAddr; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_tex(uint32 physAddr, int fmt) { s_debugShowTexFmt = fmt; s_debugShowTex = physAddr; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_sub(int mip, int slice) { s_debugShowTexMip = mip; s_debugShowTexSlice = slice; }
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_ps(uint32 hi, uint32 lo) { s_debugDumpPS = ((uint64)hi << 32) | lo; }
@@ -702,6 +706,7 @@ class WebGPURenderer : public Renderer
 	bool m_hasSwizzle = false;
 	bool m_hasDepthClipControl = false;
 	bool m_hasBC = false;
+	bool m_hasBC3D = false; // BC formats in 3D textures (BotW BC4 volume textures)
 	bool m_hasF32Filter = false;
 	uint32 m_dynUniformQuota = 4, m_dynStorageQuota = 2; // per stage (VS and PS layouts share the pipeline limit)
 
@@ -896,6 +901,7 @@ class WebGPURenderer : public Renderer
 			return false;
 		};
 		m_hasBC = tryFeature(WGPUFeatureName_TextureCompressionBC);
+		m_hasBC3D = m_hasBC && tryFeature(WGPUFeatureName_TextureCompressionBCSliced3D);
 		tryFeature(WGPUFeatureName_Depth32FloatStencil8);
 		m_hasF32Filter = tryFeature(WGPUFeatureName_Float32Filterable);
 		tryFeature(WGPUFeatureName_RG11B10UfloatRenderable);
@@ -1439,6 +1445,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				printf("[WebGPU] debug identity LUT written to %08x (%ux%ux%u)\n", lutAddr, n, n, d);
 			}
 		}
+		DebugReadTexPoll();
+		if (uint32 dbg = s_debugReadTex.exchange(0))
+			DebugReadTexStart(dbg);
 		if (uint32 dbg = s_debugShowTex.load())
 		{
 			// debug: present one mip/slice of a guest texture (by physical address) instead of the scan buffer
@@ -1976,8 +1985,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		blocksH = std::min(blocksH, std::min((sh - std::min<uint32>(sh, srcY)) / sb, (dh - std::min<uint32>(dh, dstY)) / db));
 		if (blocksW == 0 || blocksH == 0 || (srcX % sb) || (srcY % sb) || (dstX % db) || (dstY % db))
 			return;
-		uint32 rowPitch = AlignUp(blocksW * s->fi.bytesPerBlock, 256);
-		uint32 total = rowPitch * blocksH * layers;
+		// depth aspects can only be copied as whole subresources: read the full source mip into the buffer and
+		// address the sub-rectangle through the buffer offset when writing the destination
+		const bool fullSrc = s->fi.isDepth;
+		uint32 copyW = fullSrc ? sw / sb : blocksW, copyH = fullSrc ? sh / sb : blocksH;
+		uint32 rowPitch = AlignUp(copyW * s->fi.bytesPerBlock, 256);
+		uint32 total = rowPitch * copyH * layers;
 		if (total > STAGING_RING_SIZE / 2)
 			return;
 		uint32 off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, total, 256);
@@ -1985,16 +1998,18 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 		a.texture = s->tex;
 		a.mipLevel = srcMip;
-		a.origin = {(uint32)srcX, (uint32)srcY, (uint32)srcSlice};
+		a.origin = {fullSrc ? 0u : (uint32)srcX, fullSrc ? 0u : (uint32)srcY, (uint32)srcSlice};
 		if (s->fi.isDepth)
 			a.aspect = WGPUTextureAspect_DepthOnly;
 		WGPUTexelCopyBufferInfo buf = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
 		buf.buffer = m_stagingRing;
 		buf.layout.offset = off;
 		buf.layout.bytesPerRow = rowPitch;
-		buf.layout.rowsPerImage = blocksH;
-		WGPUExtent3D se = {blocksW * sb, blocksH * sb, (uint32)layers};
+		buf.layout.rowsPerImage = copyH;
+		WGPUExtent3D se = {copyW * sb, copyH * sb, (uint32)layers};
 		wgpuCommandEncoderCopyTextureToBuffer(Encoder(), &a, &buf, &se);
+		if (fullSrc)
+			buf.layout.offset = off + (uint32)(srcY / sb) * rowPitch + (uint32)(srcX / sb) * s->fi.bytesPerBlock;
 		WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 		b.texture = d->tex;
 		b.mipLevel = dstMip;
@@ -2323,6 +2338,86 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		return r;
 	}
 	double m_uploadBytes = 0;
+
+	// ---- debug texel readback (cemu_web_debug_read_tex)
+	WGPUBuffer m_dbgReadBuf = nullptr;
+	WGPUFuture m_dbgReadFuture{};
+	bool m_dbgReadMapped = false, m_dbgReadPending = false;
+	uint64 m_dbgReadSerial = 0;
+	uint32 m_dbgReadRowPitch = 0, m_dbgReadRowBytes = 0, m_dbgReadRows = 0, m_dbgReadAddr = 0;
+	void DebugReadTexStart(uint32 addr)
+	{
+		if (m_dbgReadPending)
+			return;
+		WebGPUTexture* best = nullptr;
+		for (LatteTexture* t : LatteTexture::GetAllTextures())
+		{
+			auto* wt = (WebGPUTexture*)t;
+			if (t && t->physAddress == addr && wt->tex && wt->hostDim == WGPUTextureDimension_2D && !wt->fi.isDepth && wt->fi.blockSize == 1 &&
+				(s_debugReadTexFmt == 0 || (int)wt->fi.format == s_debugReadTexFmt) && (s_debugReadTexW == 0 || (int)wt->width == s_debugReadTexW) &&
+				(s_debugReadTexH == 0 || (int)wt->height == s_debugReadTexH))
+				best = wt;
+		}
+		if (!best)
+		{
+			printf("[trace]rdt %08x not found\n", addr);
+			return;
+		}
+		uint32 w = std::min<uint32>(wgpuTextureGetWidth(best->tex), 64), h = std::min<uint32>(wgpuTextureGetHeight(best->tex), 16);
+		m_dbgReadRowBytes = w * best->fi.bytesPerBlock;
+		m_dbgReadRowPitch = AlignUp(m_dbgReadRowBytes, 256);
+		m_dbgReadRows = h;
+		m_dbgReadAddr = addr;
+		WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+		bd.size = (uint64)m_dbgReadRowPitch * h;
+		bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+		m_dbgReadBuf = wgpuDeviceCreateBuffer(m_device, &bd);
+		EndPass();
+		WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		src.texture = best->tex;
+		src.origin = {(wgpuTextureGetWidth(best->tex) - w) / 2, (wgpuTextureGetHeight(best->tex) - h) / 2, 0}; // centre of the texture
+		WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+		dst.buffer = m_dbgReadBuf;
+		dst.layout.bytesPerRow = m_dbgReadRowPitch;
+		dst.layout.rowsPerImage = h;
+		WGPUExtent3D ext = {w, h, 1};
+		wgpuCommandEncoderCopyTextureToBuffer(Encoder(), &src, &dst, &ext);
+		m_dbgReadSerial = m_submitSerial;
+		m_dbgReadPending = true;
+		m_dbgReadMapped = false;
+		printf("[trace]rdt %08x fmt %d %ux%u (tex %ux%u) bpp %u\n", addr, (int)best->fi.format, w, h, best->width, best->height, best->fi.bytesPerBlock);
+	}
+	void DebugReadTexPoll()
+	{
+		if (!m_dbgReadPending)
+			return;
+		if (!m_dbgReadMapped)
+		{
+			if (m_submitSerial == m_dbgReadSerial)
+				return;
+			WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+			cb.mode = WGPUCallbackMode_WaitAnyOnly;
+			cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void*, void*) {};
+			m_dbgReadFuture = wgpuBufferMapAsync(m_dbgReadBuf, WGPUMapMode_Read, 0, WGPU_WHOLE_MAP_SIZE, cb);
+			m_dbgReadMapped = true;
+		}
+		WGPUFutureWaitInfo wi = {m_dbgReadFuture, false};
+		wgpuInstanceWaitAny(m_instance, 1, &wi, 0);
+		if (!wi.completed)
+			return;
+		const uint8* d = (const uint8*)wgpuBufferGetConstMappedRange(m_dbgReadBuf, 0, WGPU_WHOLE_MAP_SIZE);
+		for (uint32 y = 0; d && y < m_dbgReadRows; y++)
+		{
+			std::string ln = fmt::format("[trace]rdt row{}:", y);
+			for (uint32 x = 0; x < std::min<uint32>(m_dbgReadRowBytes, 64); x += 4)
+				ln += fmt::format(" {:08x}", *(const uint32*)(d + y * m_dbgReadRowPitch + x));
+			puts(ln.c_str());
+		}
+		wgpuBufferUnmap(m_dbgReadBuf);
+		wgpuBufferRelease(m_dbgReadBuf);
+		m_dbgReadBuf = nullptr;
+		m_dbgReadPending = false;
+	}
 
 	RendererShader* shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool compileAsync, bool isGfxPackSource) override
 	{
@@ -4341,6 +4436,12 @@ void WebGPUTexture::AllocateOnHost()
 	{
 	case Latte::E_DIM::DIM_3D:
 		hostDim = WGPUTextureDimension_3D;
+		if (fi.blockSize == 4 && !s_wgr->m_hasBC3D)
+		{
+			// an invalid texture would invalidate every command buffer that samples it
+			LogErr("3D BC texture needs texture-compression-bc-sliced-3d");
+			return;
+		}
 		break;
 	case Latte::E_DIM::DIM_1D:
 		hostDim = WGPUTextureDimension_1D; // WebGPU 1D textures: single mip, single layer, not renderable
@@ -4383,7 +4484,8 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 	if (!t->tex)
 		return nullptr;
 	uint32 sw = s_wgr->m_hasSwizzle ? (swizzleWord & 0x0FFF0000) : 0;
-	uint64 key = ((uint64)viewDim << 32) | sw | (altTex ? (1ull << 62) : 0);
+	const bool oldSwz = (s_debugFlags & 32768) != 0; // debug: old behaviour (word4 == 0 treated as identity)
+	uint64 key = ((uint64)viewDim << 32) | sw | (altTex ? (1ull << 62) : 0) | (oldSwz ? (1ull << 61) : 0);
 	auto it = m_views.find(key);
 	if (it != m_views.end())
 		return it->second;
@@ -4437,7 +4539,7 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 	}
 	WGPUTextureComponentSwizzleDescriptor swz = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
 	// note: sw == 0 is a real swizzle (all components read X), not "identity"; identity is 0x0688 << 16
-	if (s_wgr->m_hasSwizzle)
+	if (s_wgr->m_hasSwizzle && !(oldSwz && sw == 0))
 	{
 		static const WGPUComponentSwizzle tbl[8] = {WGPUComponentSwizzle_R, WGPUComponentSwizzle_G, WGPUComponentSwizzle_B, WGPUComponentSwizzle_A,
 													WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_One, WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_Zero};
