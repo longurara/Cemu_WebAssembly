@@ -723,6 +723,8 @@ class WebGPURenderer : public Renderer
 	uint64 m_submitSerial = 1; // incremented on each submit of m_encoder
 	WGPURenderPassEncoder m_pass = nullptr;
 	uint64 m_passSerial = 0;
+	double m_tReadbackWait = 0; // ms per report interval spent blocked in WebGPUReadback::ForceFinish
+	uint32 m_readbackForced = 0;
 	struct PassStateCache
 	{
 		uint64 serial = ~0ull;
@@ -1636,6 +1638,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (now - m_tLastReport >= 1000.0)
 		{
 			printf("[WebGPU] ms/s: beginSeq %.0f draw %.0f (pipelines %.0f, %u new, %u waited) shaders %.0f (%u new) yield %.0f uploads %.1f MB draws %u\n", m_tBegin, m_tDraw, m_tPipeline, m_newPipelines, m_pipelineWaits, m_tShader, m_newShaders, m_tYield, m_uploadBytes / 1e6, m_reportDraws);
+			printf("[WebGPU] readback forced %u wait %.0f ms/s\n", m_readbackForced, m_tReadbackWait);
+			m_readbackForced = 0;
+			m_tReadbackWait = 0;
+			extern double g_webCPIdleMs, g_webCPSemWaitMs, g_webCPFlipWaitMs;
+			printf("[WebGPU] gpu thread waits ms/s: no commands %.0f semaphore %.0f flip %.0f\n", g_webCPIdleMs, g_webCPSemWaitMs, g_webCPFlipWaitMs);
+			g_webCPIdleMs = g_webCPSemWaitMs = g_webCPFlipWaitMs = 0;
 			printf("[WebGPU] draw breakdown ms/s: sync %.0f getPipeline %.0f bindGroups %.0f vertex+draw %.0f | bg cache hits %u misses %u | uniforms reused %u uploaded %u | state calls skipped %u\n", m_tSync, m_tGetPipe, m_tBind, m_tVtx, m_bgHits, m_bgMisses, m_uniformReused, m_uniformUploaded, m_stateSkipped);
 			m_bgHits = m_bgMisses = m_uniformReused = m_uniformUploaded = m_stateSkipped = 0;
 			m_tBegin = m_tDraw = m_tPipeline = m_tShader = m_tYield = 0;
@@ -4791,7 +4799,10 @@ void WebGPUReadback::ForceFinish()
 		RequestMap();
 	}
 	WGPUFutureWaitInfo wi = {m_future, false};
+	double t0 = emscripten_get_now();
 	wgpuInstanceWaitAny(s_wgr->m_instance, 1, &wi, UINT64_MAX);
+	s_wgr->m_tReadbackWait += emscripten_get_now() - t0;
+	s_wgr->m_readbackForced++;
 	Collect();
 }
 

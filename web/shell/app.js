@@ -401,7 +401,13 @@ window.cemuInput = input;
 const perf = { fps: 0, frames: 0, draws: 0, drawsPerSec: 0, mhz: 0, jit: null, shaders: 0, booted: false };
 
 function handleOutput(line) {
-  let m = line.match(/frames\/s: (\d+)\s+total frames: (\d+)\s+draws: (\d+)\s+guest MHz: ([\d.]+)/);
+  // per-second stat lines, kept for profiling (window.cemuStatLines)
+  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[Cemu] fiber")) {
+    const s = (window.cemuStatLines = window.cemuStatLines || []);
+    s.push(Math.round(performance.now() / 1000) + " " + line);
+    if (s.length > 2000) s.splice(0, s.length - 2000);
+  }
+  let m =line.match(/frames\/s: (\d+)\s+total frames: (\d+)\s+draws: (\d+)\s+guest MHz: ([\d.]+)/);
   if (m) {
     const draws = +m[3];
     Object.assign(perf, { fps: +m[1], frames: +m[2], drawsPerSec: draws - perf.draws, draws, mhz: +m[4] });
@@ -538,6 +544,7 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (query.has("showfmt")) m.ENV.CEMU_WEB_SHOWFMT = query.get("showfmt");
       if (query.has("showw")) m.ENV.CEMU_WEB_SHOWW = query.get("showw");
       if (query.has("psovr")) m.ENV.CEMU_WEB_PSOVR = query.get("psovr");
+      if (query.has("drawdonesync")) m.ENV.CEMU_WEB_DRAWDONE_SYNC = "1";
     }],
   });
   window.cemu = module;

@@ -2115,6 +2115,87 @@ index c08c98b..315d59a 100644
  			uint32 lookupRangeSize = fixedBufferSize;
  			if ( lookupRangeSize == 0 )
  				lookupRangeSize = 1;
+diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
+index 2bd0810..60a8208 100644
+--- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
+@@ -165,6 +165,17 @@ void LatteCP_signalEnterWait()
+ * Read a U32 from the command buffer
+ * If no data is available then wait in a busy loop
+ */
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++// web profiling: time the GPU thread spends waiting (no commands / semaphore / flip), in ms, reset by the renderer
++double g_webCPIdleMs = 0, g_webCPSemWaitMs = 0, g_webCPFlipWaitMs = 0;
++#define WEB_CP_TIMER_BEGIN double _webT0 = emscripten_get_now();
++#define WEB_CP_TIMER_END(acc) acc += emscripten_get_now() - _webT0;
++#else
++#define WEB_CP_TIMER_BEGIN
++#define WEB_CP_TIMER_END(acc)
++#endif
++
+ uint32 LatteCP_readU32Deprc()
+ {
+ 	// no display list active
+@@ -175,6 +186,7 @@ uint32 LatteCP_readU32Deprc()
+ 			return cmdWord;
+ 
+ 		g_renderer->NotifyLatteCommandProcessorIdle(); // let the renderer know in case it wants to flush any commands
++		WEB_CP_TIMER_BEGIN
+ 		performanceMonitor.gpuTime_idleTime.beginMeasuring();
+ 		// no command data available, spin in a busy loop for a bit then check again
+ 		for (sint32 busy = 0; busy < 80; busy++)
+@@ -184,7 +196,10 @@ uint32 LatteCP_readU32Deprc()
+ 		LatteThread_HandleOSScreen(); // check if new frame was presented via OSScreen API
+ 
+ 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
++		{
++			WEB_CP_TIMER_END(g_webCPIdleMs)
+ 			return cmdWord;
++		}
+ 		if (Latte_GetStopSignal())
+ 			LatteThread_Exit();
+ 
+@@ -193,6 +208,7 @@ uint32 LatteCP_readU32Deprc()
+ 		LatteAsyncCommands_checkAndExecute();
+ 		std::this_thread::yield();
+ 		performanceMonitor.gpuTime_idleTime.endMeasuring();
++		WEB_CP_TIMER_END(g_webCPIdleMs)
+ 	}
+ 	UNREACHABLE;
+ }
+@@ -633,6 +649,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+ 	{
+ 		// wait
+ 		LatteCP_signalEnterWait();
++		WEB_CP_TIMER_BEGIN
+ 		size_t loopCount = 0;
+ 		while (true)
+ 		{
+@@ -647,6 +664,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+ 			if (semaphoreData->compare_exchange_strong(oldVal, oldVal - 1))
+ 				break;
+ 		}
++		WEB_CP_TIMER_END(g_webCPSemWaitMs)
+ 	}
+ 	else
+ 	{
+@@ -963,6 +981,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+ 	MPTR reserved1 = LatteReadCMD(); // reserved
+ 	// wait for flip
+ 	uint32 currentFlipCount = LatteGPUState.flipCounter;
++	WEB_CP_TIMER_BEGIN
+ 	while (true)
+ 	{
+ 		_mm_pause();
+@@ -974,6 +993,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+ 		LatteTiming_HandleTimedVsync();
+ 		std::this_thread::yield();
+ 	}
++	WEB_CP_TIMER_END(g_webCPFlipWaitMs)
+ 	return cmd;
+ }
+ 
 diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 index 9c8bd67..965d290 100644
 --- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
@@ -2454,6 +2535,26 @@ index 08b93b1..fb9aedf 100644
 +	}
 +}
 +#endif
+diff --git a/src/Cafe/OS/libs/gx2/GX2_Event.cpp b/src/Cafe/OS/libs/gx2/GX2_Event.cpp
+index 21ee174..dcfea92 100644
+--- a/src/Cafe/OS/libs/gx2/GX2_Event.cpp
++++ b/src/Cafe/OS/libs/gx2/GX2_Event.cpp
+@@ -221,7 +221,15 @@ namespace GX2
+ 		bool forceFullSync = false;
+ 		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
+ 			forceFullSync = true;
++#ifdef __EMSCRIPTEN__
++		// web: a forced sync drains the whole browser GPU queue (mapAsync round trip) and BotW calls GX2DrawDone
++		// several times per frame (~470 ms/s blocked). Readbacks complete asynchronously instead (1-2 frames late,
++		// like Cemu's OpenGL path without the sync option). CEMU_WEB_DRAWDONE_SYNC restores the full sync.
++		static const bool s_webDrawDoneSync = getenv("CEMU_WEB_DRAWDONE_SYNC") != nullptr;
++		if (s_webDrawDoneSync)
++#else
+ 		if (forceFullSync || ActiveSettings::WaitForGX2DrawDoneEnabled())
++#endif
+ 		{
+ 			GX2ReserveCmdSpace(2);
+ 			// write PM4 command
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp b/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp
 index f4933a6..a1b4b8c 100644
 --- a/src/Cafe/OS/libs/gx2/GX2_Surface_Copy.cpp
