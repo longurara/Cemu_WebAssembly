@@ -510,6 +510,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_show_sub(int mip, int slice)
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_ps(uint32 hi, uint32 lo) { s_debugDumpPS = ((uint64)hi << 32) | lo; }
 static std::atomic<uint64> s_debugDumpUF{0};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_uf(uint32 hi, uint32 lo) { s_debugDumpUF = ((uint64)hi << 32) | lo; }
+static std::atomic<uint32> s_debugDumpUpload{0};
+static std::atomic<uint32> s_debugDumpUFRt{0}; // optional: only dump uniforms when CB0 base matches
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_uf_rt(uint32 physAddr) { s_debugDumpUFRt = physAddr; }
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_dump_upload(uint32 physAddr) { s_debugDumpUpload = physAddr; }
 static WebGPURenderer* s_wgr = nullptr;
 
 struct WgrScopedTimer
@@ -1495,6 +1499,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			m_traceDraw = 0;
 			puts("[trace] begin");
 		}
+		if (s_debugFlags & 8192)
+			m_trace = true; // debug: continuous trace (e.g. across a level load)
 		m_swapCount++;
 		Submit();
 		if (m_frameView)
@@ -1706,6 +1712,17 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		auto* t = (WebGPUTexture*)hostTexture;
 		if (m_trace)
 			printf("[trace] upload %d/%ux%u@%08x mip%d slice%d\n", (int)t->fi.format, t->width, t->height, t->physAddress, mipIndex, sliceIndex);
+		if (s_debugDumpUpload.load() && s_debugDumpUpload.load() == t->physAddress && mipIndex == 0 && sliceIndex == 0)
+		{
+			// debug: print decoded rows (first bytes + bytes at 3/4 and 7/8 of the row)
+			uint32 rb = ((width + t->fi.blockSize - 1) / t->fi.blockSize) * t->fi.bytesPerBlock;
+			printf("[trace]upl %08x fmt %d %dx%d rowBytes %u\n", t->physAddress, (int)t->fi.format, width, height, rb);
+			for (sint32 y = 0; y < std::min<sint32>(height, 8); y++)
+			{
+				const uint8* r = (const uint8*)pixelData + y * rb;
+				printf("[trace]upl row%d: %02x %02x %02x %02x | %02x %02x | %02x %02x\n", y, r[0], r[1], r[rb / 4], r[rb / 2], r[rb * 3 / 4], r[rb * 3 / 4 + 1], r[rb * 7 / 8], r[rb - 1]);
+			}
+		}
 		if (!t->tex || t->fi.isDepth) // depth textures cannot be copy destinations in WebGPU
 			return;
 		uint32 bw = (width + t->fi.blockSize - 1) / t->fi.blockSize;
@@ -2211,7 +2228,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (m_boundFBO->depthBuffer.texture)
 		{
 			auto* bt = (WebGPUTexture*)m_boundFBO->depthBuffer.texture->baseTexture;
-			r += fmt::format("d:{}/{}x{}", (int)bt->fi.format, bt->width, bt->height);
+			auto* dv = m_boundFBO->depthBuffer.texture;
+			r += fmt::format("d:{}/{}x{}@{:08x}", (int)bt->fi.format, bt->width, bt->height, (uint32)bt->physAddress);
+			if (bt->hostDepthOrLayers > 1 || dv->firstSlice)
+				r += fmt::format("s{}/{}", dv->firstSlice, bt->hostDepthOrLayers);
 		}
 		return r;
 	}
@@ -2434,7 +2454,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (shader->uniform.loc_fragCoordScale >= 0)
 			LatteMRT::GetCurrentFragCoordScale(GET(shader->uniform.loc_fragCoordScale));
 		uint32 size = (uint32)m_uniformScratch.size();
-		if (s_debugDumpUF.load() && s_debugDumpUF.load() == shader->baseHash)
+		if (s_debugDumpUF.load() && s_debugDumpUF.load() == shader->baseHash && s_debugDumpUFRt.load())
+			printf("[trace]ufrt cb0 %08x\n", LatteGPUState.contextRegister[mmCB_COLOR0_BASE]);
+		if (s_debugDumpUF.load() && s_debugDumpUF.load() == shader->baseHash &&
+			(s_debugDumpUFRt.load() == 0 || s_debugDumpUFRt.load() == LatteGPUState.contextRegister[mmCB_COLOR0_BASE]))
 		{
 			s_debugDumpUF = 0;
 			printf("[trace]uf remapped@%d reg@%d size %u dx9 %d\n", shader->uniform.loc_remapped, shader->uniform.loc_uniformRegister, size, (int)LatteGPUState.contextNew.SQ_CONFIG.get_DX9_CONSTS());
@@ -2811,6 +2834,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 						{
 							auto* bt = (WebGPUTexture*)view->baseTexture;
 							m_traceTex += fmt::format(" t{}={}/{}x{}#{:08x}{}{}", b.binding, (int)bt->fi.format, bt->width, bt->height, (uint32)bt->physAddress, depthAsFloat ? "(D)" : "", tv ? "" : "(DUMMY)");
+							if (bt->hostDepthOrLayers > 1)
+								m_traceTex += fmt::format("L{}", bt->hostDepthOrLayers);
 							if (bt->width <= 32 && bt->height <= 32)
 								{
 									const uint32* mp = (const uint32*)memory_getPointerFromPhysicalOffset(bt->physAddress);
@@ -3754,6 +3779,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				}
 			m_waitPipeline = small && !large;
 		}
+		if (s_debugFlags & 4096)
+			m_waitPipeline = true; // debug: never skip draws while their pipeline compiles
 		double tP0 = emscripten_get_now();
 		WGPURenderPipeline pipeline = GetPipeline(fetchShader, vs, ps, wvs, wps, topology, stripFormat, slots, isRects, depthMaskVS, depthMaskPS);
 		m_tGetPipe += emscripten_get_now() - tP0;
