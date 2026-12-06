@@ -2454,6 +2454,22 @@ index f817f75..33427f7 100644
 \ No newline at end of file
 +void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 +void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
+diff --git a/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp b/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
+index f758486..ebf113a 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
+@@ -73,8 +73,11 @@ void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture)
+ 	}
+ }
+ 
++#include <atomic>
++std::atomic<uint32> g_rbInitiated{0};
+ void LatteTextureReadback_Initate(LatteTextureView* textureView)
+ {
++	g_rbInitiated++;
+ 	// currently we don't support readback for resized textures
+ 	if (textureView->baseTexture->overwriteInfo.hasResolutionOverwrite)
+ 	{
 diff --git a/src/Cafe/HW/Latte/Core/LatteThread.cpp b/src/Cafe/HW/Latte/Core/LatteThread.cpp
 index 743ab67..da6eb19 100644
 --- a/src/Cafe/HW/Latte/Core/LatteThread.cpp

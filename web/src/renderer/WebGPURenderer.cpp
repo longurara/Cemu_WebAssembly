@@ -480,6 +480,15 @@ namespace
 			size_t le = out.find('\n', a);
 			if (ls != std::string::npos && le != std::string::npos)
 				out.erase(ls, le - ls);
+			// the keep-inputs-live term added by KeepFragmentInputsLive reads the parameter directly
+			for (const char* fmtStr : {" + %s)", " + %s +", "(%s +", "(%s)"})
+			{
+				char from[160], to[160];
+				snprintf(from, sizeof(from), fmtStr, n.c_str());
+				snprintf(to, sizeof(to), fmtStr, "vec4<f32>(0f)");
+				for (size_t q = out.find(from, st); q != std::string::npos; q = out.find(from, q + strlen(to)))
+					out.replace(q, strlen(from), to);
+			}
 		}
 		return out;
 	}
@@ -804,20 +813,37 @@ class WebGPUReadback : public LatteTextureReadbackInfo
 	bool IsFinished() override;
 	void ForceFinish() override;
 	uint8* GetData() override { return m_data.data(); }
+	void RequestMap();
+	uint64 m_serial = 0;
 
   private:
-	void RequestMap();
 	void Collect();
 	std::vector<uint8> m_data;
 	WGPUBuffer m_buf = nullptr;
 	WGPUFuture m_future{};
 	uint32 m_bufRowPitch = 0;
 	uint32 m_rows = 0;
-	uint64 m_serial = 0;
 	bool m_active = false; // copy was recorded and data is pending
 	bool m_mapRequested = false;
 	bool m_mapOk = false;
 };
+
+// readbacks whose copy is recorded but not yet submitted. Their buffers are mapped right after the submit:
+// requesting the map only when the readback reached the front of Cemu's queue mapped about one per vsync,
+// the backlog grew without bound and the next IT_HLE_SYNC_ASYNC_OPERATIONS force-waited thousands of them
+static std::vector<WebGPUReadback*> g_rbPendingMap;
+static void WebGPUReadback_MapSubmitted(uint64 submittedSerial)
+{
+	size_t keep = 0;
+	for (WebGPUReadback* rb : g_rbPendingMap)
+	{
+		if (rb->m_serial < submittedSerial)
+			rb->RequestMap();
+		else
+			g_rbPendingMap[keep++] = rb;
+	}
+	g_rbPendingMap.resize(keep);
+}
 
 // ------------------------------------------------------------------------------------ renderer
 
@@ -1548,6 +1574,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		m_vertexMirror.Flush(m_queue, m_vertexRing);
 		wgpuQueueSubmit(m_queue, 1, &cb);
 		m_submitSerial++;
+		if (!g_rbPendingMap.empty())
+			WebGPUReadback_MapSubmitted(m_submitSerial);
 		ClearBufferCacheUse();
 		wgpuCommandBufferRelease(cb);
 		wgpuCommandEncoderRelease(m_encoder);
@@ -1927,7 +1955,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		if (now - m_tLastReport >= 1000.0)
 		{
 			printf("[WebGPU] ms/s: beginSeq %.0f draw %.0f (pipelines %.0f, %u new, %u waited) shaders %.0f (%u new) yield %.0f uploads %.1f MB draws %u\n", m_tBegin, m_tDraw, m_tPipeline, m_newPipelines, m_pipelineWaits, m_tShader, m_newShaders, m_tYield, m_uploadBytes / 1e6, m_reportDraws);
-			printf("[WebGPU] readback forced %u wait %.0f ms/s\n", m_readbackForced, m_tReadbackWait);
+			extern std::atomic<uint32> g_rbStarted, g_rbCollected, g_rbOk, g_rbSkipped, g_rbInitiated;
+			printf("[WebGPU] readback forced %u wait %.0f ms/s started %u collected %u ok %u skipped %u initiated %u\n", m_readbackForced, m_tReadbackWait, g_rbStarted.load(), g_rbCollected.load(), g_rbOk.load(), g_rbSkipped.load(), g_rbInitiated.load());
 			m_readbackForced = 0;
 			m_tReadbackWait = 0;
 			extern double g_webCPIdleMs, g_webCPSemWaitMs, g_webCPFlipWaitMs, g_webCPWaitRegMemMs;
@@ -4339,6 +4368,9 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 	void draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext) override
 	{
 		WgrScopedTimer _t(m_tDraw);
+		// texture readbacks start once 5 draws passed since the last write to the texture: without this counter
+		// they never started (BotW reads its scene luminance back on the CPU for auto exposure → far too dark)
+		LatteGPUState.drawCallCounter++;
 		m_reportDraws++;
 		if ((m_reportDraws & 63) == 0)
 			ReportTimers();
@@ -5320,6 +5352,7 @@ WGPUTextureView WebGPUTextureView::GetRenderTargetView()
 }
 
 // ------------------------------------------------------------------------------------ texture readback
+std::atomic<uint32> g_rbStarted{0}, g_rbCollected{0}, g_rbOk{0}, g_rbSkipped{0};
 
 WebGPUReadback::WebGPUReadback(LatteTextureView* view) : LatteTextureReadbackInfo(view, view->firstMip)
 {
@@ -5330,6 +5363,8 @@ WebGPUReadback::WebGPUReadback(LatteTextureView* view) : LatteTextureReadbackInf
 
 WebGPUReadback::~WebGPUReadback()
 {
+	if (auto it = std::find(g_rbPendingMap.begin(), g_rbPendingMap.end(), this); it != g_rbPendingMap.end())
+		g_rbPendingMap.erase(it);
 	if (m_buf)
 	{
 		if (m_mapOk)
@@ -5344,7 +5379,10 @@ void WebGPUReadback::StartTransfer()
 	auto* t = (WebGPUTexture*)m_textureView->baseTexture;
 	m_textureView = nullptr;
 	if (!r || !t->tex || t->fi.isDepth || t->hostDim != WGPUTextureDimension_2D || m_image_size == 0)
+	{
+		g_rbSkipped++;
 		return;
+	}
 	uint32 texMips = wgpuTextureGetMipLevelCount(t->tex);
 	uint32 mip = std::min<uint32>(m_firstMip, texMips - 1);
 	uint32 w = std::max<uint32>(1, wgpuTextureGetWidth(t->tex) >> mip);
@@ -5352,7 +5390,11 @@ void WebGPUReadback::StartTransfer()
 	uint32 bs = t->fi.blockSize;
 	uint32 bw = (w + bs - 1) / bs, bh = (h + bs - 1) / bs;
 	if (bw * t->fi.bytesPerBlock != m_rowPitch)
+	{
+		g_rbSkipped++;
 		return; // host format layout differs from the guest format, leave zeros
+	}
+	g_rbStarted++;
 	m_rows = std::min<uint32>(bh, m_image_size / m_rowPitch);
 	m_bufRowPitch = AlignUp(m_rowPitch, 256);
 	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -5372,6 +5414,7 @@ void WebGPUReadback::StartTransfer()
 	wgpuCommandEncoderCopyTextureToBuffer(r->Encoder(), &src, &dst, &ext);
 	m_serial = r->m_submitSerial;
 	m_active = true;
+	g_rbPendingMap.push_back(this);
 	static int s_logged = 0;
 	if (s_logged++ < 20)
 		printf("[WebGPU] readback %08x %ux%u fmt %04x\n", hostTextureCopy.physAddress, w, h, (uint32)hostTextureCopy.format);
@@ -5379,6 +5422,8 @@ void WebGPUReadback::StartTransfer()
 
 void WebGPUReadback::RequestMap()
 {
+	if (m_mapRequested)
+		return;
 	WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
 	cb.mode = WGPUCallbackMode_WaitAnyOnly;
 	cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* ud, void*) { *(bool*)ud = status == WGPUMapAsyncStatus_Success; };
@@ -5390,8 +5435,10 @@ void WebGPUReadback::RequestMap()
 void WebGPUReadback::Collect()
 {
 	m_active = false;
+	g_rbCollected++;
 	if (!m_mapOk)
 		return;
+	g_rbOk++;
 	const uint8* p = (const uint8*)wgpuBufferGetConstMappedRange(m_buf, 0, WGPU_WHOLE_MAP_SIZE);
 	if (p)
 		for (uint32 y = 0; y < m_rows; y++)
