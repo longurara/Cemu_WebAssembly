@@ -680,6 +680,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_set_psovr(const char* spec)
 // Turned off with CEMU_WEB_NO_KEEPINPUTS.
 static const bool s_keepFsInputs = getenv("CEMU_WEB_NO_KEEPINPUTS") == nullptr;
 static const bool s_noSrgbOut = getenv("CEMU_WEB_NO_SRGB_OUT") != nullptr;
+static const bool s_noFusedGS = getenv("CEMU_WEB_NO_FUSED_GS") != nullptr;
 static void KeepFragmentInputsLive(std::string& wgsl)
 {
 	const size_t st = wgsl.find("struct FragmentOutput");
@@ -718,6 +719,172 @@ static void KeepFragmentInputsLive(std::string& wgsl)
 		return;
 	const std::string arg = wgsl.substr(a0, a1 - a0);
 	wgsl.replace(a0, a1 - a0, "(" + arg + " + 1e-30f * (" + sum + "))");
+}
+
+// WebGPU has no geometry shaders. Games mostly use them to expand a point into a quad (particles, sprites):
+// "layout(points) in; layout(triangle_strip, max_vertices = 4) out;" with four EmitVertex() and no loops.
+// Such a pair is fused into one vertex shader that is drawn as 6 vertices per instance, instance = input point:
+// the VS part runs for point gl_InstanceIndex (its vertex attributes step per instance), the GS part runs
+// up to the requested corner and returns at that EmitVertex() with the outputs of that vertex in place.
+// GS uniform bindings move to group 0 at binding FUSED_GS_BINDING_BASE + original binding.
+static constexpr uint32 FUSED_GS_BINDING_BASE = 100;
+static size_t FindStr(const std::string& s, const char* what, size_t from = 0) { return s.find(what, from); }
+static void ReplaceAllIn(std::string& s, const std::string& a, const std::string& b, size_t from = 0)
+{
+	for (size_t p = s.find(a, from); p != std::string::npos; p = s.find(a, p + b.size()))
+		s.replace(p, a.size(), b);
+}
+static bool IsIdentChar(char c) { return isalnum((unsigned char)c) || c == '_'; }
+static void ReplaceIdent(std::string& s, const std::string& a, const std::string& b, size_t from = 0)
+{
+	for (size_t p = s.find(a, from); p != std::string::npos; p = s.find(a, p))
+	{
+		bool l = p == 0 || !IsIdentChar(s[p - 1]);
+		bool r = p + a.size() >= s.size() || !IsIdentChar(s[p + a.size()]);
+		if (l && r)
+		{
+			s.replace(p, a.size(), b);
+			p += b.size();
+		}
+		else
+			p += a.size();
+	}
+}
+static bool BuildFusedGsGlsl(std::string vs, std::string gs, std::string& out, std::string& why)
+{
+	ReplaceAllIn(vs, "\r", "");
+	ReplaceAllIn(gs, "\r", "");
+	if (gs.find("layout(points) in;") == std::string::npos) { why = "input not points"; return false; }
+	if (gs.find("layout (triangle_strip, max_vertices=4) out;") == std::string::npos) { why = "output not a 4 vertex strip"; return false; }
+	const size_t gm = gs.find("\nvoid main()\n{");
+	const size_t vm = vs.find("\nvoid main()\n{");
+	if (gm == std::string::npos || vm == std::string::npos) { why = "no main"; return false; }
+	std::string gbody = gs.substr(gm + 14);
+	const size_t lastBrace = gbody.rfind('}');
+	if (lastBrace == std::string::npos) { why = "bad main"; return false; }
+	gbody = gbody.substr(0, lastBrace);
+	for (const char* bad : {"for(", "for (", "while(", "while (", "gl_in", "gl_PrimitiveIDIn", "gl_InvocationID", "v2g[1]", "v2g[2]", "texture", "goto", "switch"})
+		if (gbody.find(bad) != std::string::npos) { why = std::string("GS body uses ") + bad; return false; }
+	int emits = 0;
+	for (size_t p = 0; (p = gbody.find("EmitVertex();", p)) != std::string::npos; p += 13)
+		emits++;
+	if (emits != 4) { why = fmt::format("{} EmitVertex", emits); return false; }
+	auto countStr = [](const std::string& s, const char* w) { int n = 0; for (size_t p = 0; (p = s.find(w, p)) != std::string::npos; p++) n++; return n; };
+	if (countStr(gs, "UNIFORM_BUFFER_LAYOUT(") > 2 || countStr(gs, "TEXTURE_LAYOUT(") > 2) { why = "GS uses uniform buffers or textures"; return false; }
+	// GS uniform block (Vulkan branch): "layout(set = 2, binding = N) uniform ufBlock\n{\n...members...\n};"
+	std::string gsDecl;
+	std::vector<std::string> renamed;
+	if (size_t ub = gs.find("layout(set = 2, binding = "); ub != std::string::npos && ub < gm)
+	{
+		uint32 binding = (uint32)atoi(gs.c_str() + ub + 26);
+		size_t ob = gs.find("{\n", ub), cb = gs.find("};", ub);
+		if (ob == std::string::npos || cb == std::string::npos || cb < ob) { why = "GS uniform block"; return false; }
+		std::string members = gs.substr(ob + 2, cb - ob - 2);
+		ReplaceAllIn(members, "uniform ", "");
+		// members that could collide with the VS block get a GS suffix
+		for (size_t p = 0; p < members.size();)
+		{
+			size_t e = members.find('\n', p);
+			if (e == std::string::npos) e = members.size();
+			std::string line = members.substr(p, e - p);
+			size_t semi = line.find(';');
+			if (semi != std::string::npos)
+			{
+				size_t ne = line.find('[');
+				if (ne == std::string::npos || ne > semi) ne = semi;
+				size_t ns = line.rfind(' ', ne);
+				std::string name = line.substr(ns + 1, ne - ns - 1);
+				if (name.find("GS") == std::string::npos)
+					renamed.push_back(name);
+			}
+			p = e + 1;
+		}
+		for (auto& n : renamed)
+			ReplaceIdent(members, n, n + "_fgs");
+		gsDecl += fmt::format("layout(set = 0, binding = {}, std140) uniform ufBlockFusedGS\n{{\n{}}};\n", FUSED_GS_BINDING_BASE + binding, members);
+	}
+	// GS outputs (the pixel shader inputs)
+	for (size_t p = 0; (p = gs.find("layout(location = ", p)) != std::string::npos && p < gm; p++)
+	{
+		size_t e = gs.find('\n', p);
+		std::string line = gs.substr(p, e - p);
+		if (line.find(") out ") == std::string::npos)
+			continue;
+		gsDecl += line + "\n";
+	}
+	// GS helper functions the VS does not define (clampFI32, mul_nonIEEE, ...): top level "type name(...)\n{ ... }" blocks
+	{
+		size_t region = gs.rfind(";\n", gm);
+		size_t declEnd = gs.find("passG2PParameter");
+		size_t p = gs.find("\n", gs.rfind("out vec4 passG2PParameter", gm));
+		if (declEnd == std::string::npos || p == std::string::npos)
+			p = region;
+		while (p != std::string::npos && p < gm)
+		{
+			size_t ls = p + 1;
+			size_t le = gs.find('\n', ls);
+			if (le == std::string::npos || ls >= gm)
+				break;
+			std::string sig = gs.substr(ls, le - ls);
+			size_t paren = sig.find('(');
+			if (paren != std::string::npos && (sig.find(';') == std::string::npos || sig.find('{') != std::string::npos) && sig.rfind("#", 0) != 0 && sig.rfind("layout", 0) != 0)
+			{
+				// function: find its brace-balanced body
+				size_t ob = gs.find('{', ls);
+				if (ob == std::string::npos || ob > gm)
+					break;
+				int depth = 0;
+				size_t q = ob;
+				for (; q < gs.size(); q++)
+				{
+					if (gs[q] == '{') depth++;
+					else if (gs[q] == '}' && --depth == 0) break;
+				}
+				size_t ns = sig.rfind(' ', paren);
+				std::string name = sig.substr(ns == std::string::npos ? 0 : ns + 1, paren - (ns == std::string::npos ? 0 : ns + 1));
+				std::string fn = gs.substr(ls, q + 1 - ls);
+				bool vsHas = false;
+				for (size_t f = vs.find(name + "("); f != std::string::npos; f = vs.find(name + "(", f + 1))
+				{
+					size_t lineStart = vs.rfind('\n', f);
+					std::string vline = vs.substr(lineStart + 1, f - lineStart - 1);
+					if (vline.find('=') == std::string::npos && vline.find("return") == std::string::npos && vline.find(' ') != std::string::npos && f < vm)
+						vsHas = true;
+				}
+				if (!vsHas)
+					gsDecl += fn + "\n";
+				p = gs.find('\n', q);
+				continue;
+			}
+			p = le;
+		}
+	}
+	// VS: ring outputs become a global struct, main becomes cemu_vs_main
+	size_t ob = vs.find("V2G_LAYOUT out Vertex");
+	size_t cb = ob == std::string::npos ? ob : vs.find("}v2g;", ob);
+	if (cb == std::string::npos) { why = "VS has no v2g block"; return false; }
+	std::string vmembers = vs.substr(vs.find('{', ob) + 1, cb - vs.find('{', ob) - 1);
+	vs.replace(ob, cb + 5 - ob, "struct CemuV2G\n{" + vmembers + "};\nCemuV2G v2g;\nint cemu_pointIndex;");
+	size_t vm2 = vs.find("\nvoid main()\n{");
+	std::string vsHead = vs.substr(0, vm2);
+	std::string vsMain = vs.substr(vm2);
+	vsMain.replace(0, 12, "\nvoid cemu_vs_main()");
+	for (const char* id : {"gl_VertexID", "gl_VertexIndex"})
+		ReplaceIdent(vsMain, id, "cemu_pointIndex");
+	for (const char* id : {"gl_InstanceID", "gl_InstanceIndex"})
+		ReplaceIdent(vsMain, id, "0");
+	// GS body
+	ReplaceAllIn(gbody, "v2g[0].", "v2g.");
+	ReplaceAllIn(gbody, "EmitVertex();", "if (cemu_emitIdx++ == cemu_corner) return;");
+	ReplaceAllIn(gbody, "EndPrimitive();", "");
+	for (auto& n : renamed)
+		ReplaceIdent(gbody, n, n + "_fgs");
+	out = vsHead + "\n" + gsDecl + vsMain +
+		  "\nvoid cemu_gs_main(int cemu_corner)\n{\nint cemu_emitIdx = 0;\n" + gbody + "}\n" +
+		  "void main()\n{\ncemu_pointIndex = int(gl_InstanceIndex);\ncemu_vs_main();\n"
+		  "int c = int(gl_VertexIndex);\nint corner = c < 3 ? c : (c == 3 ? 2 : (c == 4 ? 1 : 3));\n" // strip 0123 -> triangles 012, 213
+		  "cemu_gs_main(corner);\n}\n";
+	return true;
 }
 
 static void ApplyPsOverride(std::string& wgsl, uint64 baseHash, const std::string& all)
@@ -791,6 +958,8 @@ class WebGPUShader : public RendererShader
 	uint32 xfbT = 0; // total 16 byte groups per vertex
 	std::unordered_map<uint64, WGPUShaderModule> variants; // PS variants (key: removed input mask | output conversion mask << 32)
 	uint32 uid = 0;
+	std::string glsl; // GS, and VS that feed a GS: source kept to build the fused VS+GS shader
+	uint32 gsBindingBase = 0; // fused VS+GS: bindings >= this belong to the geometry shader
 };
 
 class WebGPUQuery : public LatteQueryObject
@@ -2997,8 +3166,26 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		m_newShaders++;
 		auto* sh = new WebGPUShader(type, baseHash, auxHash, !isGfxPackSource, isGfxPackSource);
 		sh->uid = m_shaderUidCounter++;
+		if (type == RendererShader::ShaderType::kGeometry || (type == RendererShader::ShaderType::kVertex && source.find("V2G_LAYOUT out Vertex") != std::string::npos))
+			sh->glsl = source;
 		if (type == RendererShader::ShaderType::kGeometry)
+		{
+			static int s_gsDumped = 0;
+			if (getenv("CEMU_WEB_DUMP_GS") && s_gsDumped++ < 6)
+			{
+				size_t p = 0;
+				while (p < source.size())
+				{
+					size_t e = source.find('\n', p);
+					if (e == std::string::npos) e = source.size();
+					printf("[trace]gss %016llx %s\n", (unsigned long long)baseHash, source.substr(p, e - p).c_str());
+					p = e + 1;
+				}
+			}
 			return sh; // no geometry shaders on WebGPU
+		}
+		if (!sh->glsl.empty())
+			return sh; // VS feeding a GS: only used through the fused VS+GS shader (GetFusedGS)
 		int isError = 0;
 		int stage = type == RendererShader::ShaderType::kVertex ? 0 : 1;
 		char* out = wgr_naga_translate(source.data(), (int)source.size(), stage, &isError);
@@ -3530,7 +3717,13 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				WgrScopedTimer _tu(m_tUni);
 				e.buffer = m_uniformRing;
 				sint32 off = -1;
-				if ((sint32)b.binding == shader->resourceMapping.uniformVarsBufferBindingPoint)
+				if (sh->gsBindingBase && b.binding >= sh->gsBindingBase)
+				{
+					// fused VS+GS: geometry shader uniforms
+					if (m_fusedGSShader && (sint32)(b.binding - sh->gsBindingBase) == m_fusedGSShader->resourceMapping.uniformVarsBufferBindingPoint)
+						off = UploadUniformVars(m_fusedGSShader);
+				}
+				else if ((sint32)b.binding == shader->resourceMapping.uniformVarsBufferBindingPoint)
 					off = UploadUniformVars(shader);
 				else
 				{
@@ -3881,7 +4074,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 	uint32 m_vertexRingPos = 0;
 	static constexpr uint32 VERTEX_RING_SIZE = 32 * 1024 * 1024;
 
-	WGPURenderPipeline GetPipeline(LatteFetchShader* fetchShader, LatteDecompilerShader* vs, LatteDecompilerShader* ps, WebGPUShader* wvs, WebGPUShader* wps, WGPUPrimitiveTopology topology, WGPUIndexFormat stripFormat, std::vector<SlotInfo>*& slots, bool rects, uint32 depthMaskVS, uint32 depthMaskPS)
+	WGPURenderPipeline GetPipeline(LatteFetchShader* fetchShader, LatteDecompilerShader* vs, LatteDecompilerShader* ps, WebGPUShader* wvs, WebGPUShader* wps, WGPUPrimitiveTopology topology, WGPUIndexFormat stripFormat, std::vector<SlotInfo>*& slots, bool rects, uint32 depthMaskVS, uint32 depthMaskPS, bool gsQuads = false)
 	{
 		const uint32* regs = LatteGPUState.contextRegister;
 		if (wps && wps->ovrGen != s_psovrGen.load() && !wps->wgslBase.empty())
@@ -3911,6 +4104,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		mix(topology);
 		mix(stripFormat);
 		mix(rects ? 0x5EC7 : 0);
+		mix(gsQuads ? 0x6501 : 0);
 		mix(depthMaskVS);
 		mix(depthMaskPS);
 		mix(m_xfbActive ? 0x7FB : 0);
@@ -4022,6 +4216,13 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				}
 				if (a.empty())
 					continue;
+				if (gsQuads)
+				{
+					// fused GS: one instance per input point, all vertex attributes step per instance
+					if (instance)
+						valid = false;
+					instance = true;
+				}
 				if (stride % 4 != 0)
 					needRepack = true;
 				if (rects && !instance)
@@ -4358,6 +4559,49 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		return m_pipelines[h];
 	}
 
+	std::unordered_map<uint64, WebGPUShader*> m_fusedGS; // key: vs uid << 32 | gs uid (nullptr: not fusable)
+	LatteDecompilerShader* m_fusedGSShader = nullptr; // GS of the fused draw being recorded (its uniforms live in group 0)
+	WebGPUShader* GetFusedGS(LatteDecompilerShader* vs, LatteDecompilerShader* gs)
+	{
+		auto* wv = (WebGPUShader*)vs->shader;
+		auto* wg = (WebGPUShader*)gs->shader;
+		if (!wv || !wg)
+			return nullptr;
+		uint64 key = ((uint64)wv->uid << 32) | wg->uid;
+		auto it = m_fusedGS.find(key);
+		if (it != m_fusedGS.end())
+			return it->second;
+		WebGPUShader* r = nullptr;
+		std::string src, why;
+		if (wv->glsl.empty() || wg->glsl.empty())
+			why = "no GLSL source";
+		else if (BuildFusedGsGlsl(wv->glsl, wg->glsl, src, why))
+		{
+			auto* sh = (WebGPUShader*)shader_create(RendererShader::ShaderType::kVertex, vs->baseHash ^ 0xF05ED00000000000ull ^ gs->baseHash, vs->auxHash, src, false, false);
+			if (sh && sh->module)
+			{
+				sh->gsBindingBase = FUSED_GS_BINDING_BASE;
+				r = sh;
+			}
+			else
+			{
+				why = "translation failed";
+				if (getenv("CEMU_WEB_DUMP_GS"))
+					for (size_t p = 0; p < src.size();)
+					{
+						size_t e = src.find('\n', p);
+						if (e == std::string::npos) e = src.size();
+						printf("[trace]fgs %s\n", src.substr(p, e - p).c_str());
+						p = e + 1;
+					}
+				delete sh;
+			}
+		}
+		printf("[WebGPU] fused GS vs %016llx gs %016llx: %s\n", (unsigned long long)vs->baseHash, (unsigned long long)gs->baseHash, r ? "ok" : why.c_str());
+		m_fusedGS[key] = r;
+		return r;
+	}
+
 	void NoteSmallSkip(int reason)
 	{
 		if (!m_boundFBO)
@@ -4414,7 +4658,11 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		LatteDecompilerShader* ps = LatteSHRC_GetActivePixelShader();
 		LatteDecompilerShader* gs = LatteSHRC_GetActiveGeometryShader();
 		LatteFetchShader* fetchShader = LatteSHRC_GetActiveFetchShader();
-		if (!vs || gs)
+		// geometry shader: point -> quad shaders are fused into the vertex shader (see BuildFusedGsGlsl)
+		WebGPUShader* fusedVS = nullptr;
+		if (vs && gs && !m_xfbActive && primitiveMode == LattePrimitiveMode::POINTS && instanceCount == 1 && !s_noFusedGS)
+			fusedVS = GetFusedGS(vs, gs);
+		if (!vs || (gs && !fusedVS))
 		{
 			m_skip[3]++;
 			NoteSmallSkip(3);
@@ -4422,7 +4670,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				printf("[trace] #%u SKIP(gs) rt %s vs %016llx ps %016llx count %u\n", m_traceDraw++, TraceRT().c_str(), vs ? (unsigned long long)vs->baseHash : 0ull, ps ? (unsigned long long)ps->baseHash : 0ull, count);
 			return;
 		}
-		auto* wvs = (WebGPUShader*)vs->shader;
+		auto* wvs = fusedVS ? fusedVS : (WebGPUShader*)vs->shader;
 		auto* wps = ps ? (WebGPUShader*)ps->shader : nullptr;
 		if (!wvs || !wvs->module || (ps && (!wps || !wps->module)))
 		{
@@ -4612,6 +4860,18 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			indexOffset = GetIndexOffset(indexAllocation);
 		}
 		WGPUIndexFormat stripFormat = (topology == WGPUPrimitiveTopology_TriangleStrip || topology == WGPUPrimitiveTopology_LineStrip) && indexed ? indexFormat : WGPUIndexFormat_Undefined;
+		if (fusedVS)
+		{
+			if (indexed)
+			{
+				static int s_loggedIdx = 0;
+				if (s_loggedIdx++ < 4)
+					printf("[WebGPU] fused GS draw with index buffer not supported (vs %016llx)\n", (unsigned long long)vs->baseHash);
+				return;
+			}
+			topology = WGPUPrimitiveTopology_TriangleList;
+			stripFormat = WGPUIndexFormat_Undefined;
+		}
 
 		// RECTS: each rect is 3 vertices, the 4th corner is generated on the CPU (attributes are assumed to be affine)
 		std::vector<RectVertex> rectVerts;
@@ -4670,7 +4930,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		if (s_debugFlags & 4096)
 			m_waitPipeline = true; // debug: never skip draws while their pipeline compiles
 		double tP0 = WgrNow();
-		WGPURenderPipeline pipeline = GetPipeline(fetchShader, vs, ps, wvs, wps, topology, stripFormat, slots, isRects, depthMaskVS, depthMaskPS);
+		WGPURenderPipeline pipeline = GetPipeline(fetchShader, vs, ps, wvs, wps, topology, stripFormat, slots, isRects, depthMaskVS, depthMaskPS, fusedVS != nullptr);
 		m_tGetPipe += WgrNow() - tP0;
 		m_waitPipeline = false;
 		if (!pipeline)
@@ -4686,7 +4946,9 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 
 		double tB0 = WgrNow();
 		DynOffsets dynVS, dynPS;
+		m_fusedGSShader = fusedVS ? gs : nullptr;
 		WGPUBindGroup bgVS = CreateStageBindGroup(vs, wvs, 0, WGPUShaderStage_Vertex, depthMaskVS, dynVS);
+		m_fusedGSShader = nullptr;
 		WGPUBindGroup bgPS = ps ? CreateStageBindGroup(ps, wps, 1, WGPUShaderStage_Fragment, depthMaskPS, dynPS) : nullptr;
 		m_tBind += WgrNow() - tB0;
 		WgrScopedTimer _tv(m_tVtx);
@@ -5058,6 +5320,8 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		}
 		if (isRects)
 			wgpuRenderPassEncoderDraw(m_pass, rectVerts.size(), instanceCount, 0, baseInstance);
+		else if (fusedVS)
+			wgpuRenderPassEncoderDraw(m_pass, instanceCount ? 6 : 0, count, 0, baseVertex); // instance = input point
 		else if (indexed)
 		{
 			PSSetIndexBuffer(m_indexRing, indexFormat, 0);
