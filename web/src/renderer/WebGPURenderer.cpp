@@ -679,6 +679,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_set_psovr(const char* spec)
 // component of every float input fixes it, so the first color output gets a negligible 1e-30 * sum(inputs).
 // Turned off with CEMU_WEB_NO_KEEPINPUTS.
 static const bool s_keepFsInputs = getenv("CEMU_WEB_NO_KEEPINPUTS") == nullptr;
+static const bool s_noSrgbOut = getenv("CEMU_WEB_NO_SRGB_OUT") != nullptr;
 static void KeepFragmentInputsLive(std::string& wgsl)
 {
 	const size_t st = wgsl.find("struct FragmentOutput");
@@ -1020,6 +1021,7 @@ class WebGPURenderer : public Renderer
 	WGPUTexture m_frameTexture = nullptr;
 	WGPUTextureView m_frameView = nullptr;
 	WGPURenderPipeline m_blitPipeline = nullptr;
+	WGPURenderPipeline m_blitPipelineSRGB = nullptr; // scan buffer is sRGB: encode linear source like Vulkan's blit to an _SRGB image
 	WGPUSampler m_blitSamplerLinear = nullptr;
 	WGPUSampler m_blitSamplerNearest = nullptr;
 	WGPUBindGroupLayout m_blitBGL = nullptr;
@@ -1204,6 +1206,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 	return o;
 }
 @fragment fn fs(v: VO) -> @location(0) vec4f { return vec4f(textureSample(tex, smp, v.uv).rgb, 1.0); }
+@fragment fn fs_srgb(v: VO) -> @location(0) vec4f { let c = clamp(textureSample(tex, smp, v.uv).rgb, vec3f(0.0), vec3f(1.0)); return vec4f(select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)), 1.0); }
 )";
 		WGPUShaderModule mod = CreateModule(code, "blit");
 		WGPUBindGroupLayoutEntry e[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
@@ -1236,6 +1239,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		rpd.vertex.entryPoint = SV("vs");
 		rpd.fragment = &fs;
 		m_blitPipeline = wgpuDeviceCreateRenderPipeline(m_device, &rpd);
+		fs.entryPoint = SV("fs_srgb");
+		m_blitPipelineSRGB = wgpuDeviceCreateRenderPipeline(m_device, &rpd);
 		WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
 		sd.magFilter = WGPUFilterMode_Linear;
 		sd.minFilter = WGPUFilterMode_Linear;
@@ -1818,6 +1823,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 				}
 			}
 		}
+		bool showingRect = false;
 		if (!srcView && s_debugShowRectWH.load() && view && view->baseTexture)
 		{
 			// debug: show a magnified pixel rectangle of the scan buffer (cemu_web_debug_show_rect)
@@ -1847,6 +1853,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 			WGPUExtent3D ext = {rw, rh, 1};
 			wgpuCommandEncoderCopyTextureToTexture(Encoder(), &cs, &cd, &ext);
 			dbgView = srcView = wgpuTextureCreateView(s_rectTex, nullptr);
+			showingRect = true;
 			useLinearTexFilter = false;
 		}
 		if (!srcView)
@@ -1861,7 +1868,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		rpd.colorAttachmentCount = 1;
 		rpd.colorAttachments = &ca;
 		WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
-		wgpuRenderPassEncoderSetPipeline(pass, m_blitPipeline);
+		{
+			// the Wii U scan buffer may be sRGB: copying a linear colour buffer into it encodes (Vulkan blits into an _SRGB image, GL/output shader applySRGBEncoding)
+			const bool dstSRGB = LatteGPUState.tvBufferUsesSRGB && (!dbgView || showingRect) && !s_noSrgbOut;
+			wgpuRenderPassEncoderSetPipeline(pass, dstSRGB ? m_blitPipelineSRGB : m_blitPipeline);
+		}
 		auto blit = [&](WGPUTextureView v, float x, float y, float w, float h) {
 			WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
 			be[0].binding = 0;
