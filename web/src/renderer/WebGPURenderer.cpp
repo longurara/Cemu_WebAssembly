@@ -664,6 +664,52 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_debug_set_psovr(const char* spec)
 
 // debug: replaces the fragment output of pixel shaders. spec: "<hash hex>|<wgsl cond>|<wgsl expr>", several separated
 // by ";;". The expression may use the registers of main_1 (R0f...) and dbgFC (the fragment position).
+// Chrome's D3D12 backend on Intel Xe-LPG passes wrong varyings to pixel shaders that leave some input components
+// unread: Smash Bros characters turned green (the fragment's own math was right, the interpolated sem142 term was
+// not), and the result changed with unrelated edits that let the compiler drop other reads. Reading every
+// component of every float input fixes it, so the first color output gets a negligible 1e-30 * sum(inputs).
+// Turned off with CEMU_WEB_NO_KEEPINPUTS.
+static const bool s_keepFsInputs = getenv("CEMU_WEB_NO_KEEPINPUTS") == nullptr;
+static void KeepFragmentInputsLive(std::string& wgsl)
+{
+	const size_t st = wgsl.find("struct FragmentOutput");
+	if (st == std::string::npos)
+		return;
+	const size_t se = wgsl.find('}', st);
+	const size_t l0 = wgsl.find("@location(", st);
+	if (l0 == std::string::npos || l0 > se || wgsl.find(": vec4<f32>", l0) > wgsl.find(',', l0))
+		return; // the first output is not a float vec4
+	const size_t m = wgsl.find("\nfn main(");
+	const size_t me = m == std::string::npos ? m : wgsl.find(") -> FragmentOutput", m);
+	if (me == std::string::npos)
+		return;
+	std::string sum;
+	for (size_t p = m; (p = wgsl.find("@location(", p)) != std::string::npos && p < me; p++)
+	{
+		const size_t c = wgsl.find(':', p);
+		const size_t ne = wgsl.find_first_of(",)", c); // end of the type (the closing paren of @location comes before ':')
+		if (c == std::string::npos || c > me)
+			break;
+		size_t ns = wgsl.rfind(' ', c);
+		std::string name = wgsl.substr(ns + 1, c - ns - 1);
+		std::string type = wgsl.substr(c + 2, (ne > me ? me : ne) - c - 2);
+		if (type != "vec4<f32>")
+			continue;
+		sum += sum.empty() ? name : " + " + name;
+	}
+	if (sum.empty())
+		return;
+	const size_t r = wgsl.find("return FragmentOutput(", me);
+	if (r == std::string::npos)
+		return;
+	const size_t a0 = r + 22;
+	const size_t a1 = wgsl.find_first_of(",)", a0);
+	if (a1 == std::string::npos)
+		return;
+	const std::string arg = wgsl.substr(a0, a1 - a0);
+	wgsl.replace(a0, a1 - a0, "(" + arg + " + 1e-30f * (" + sum + "))");
+}
+
 static void ApplyPsOverride(std::string& wgsl, uint64 baseHash, const std::string& all)
 {
 	for (size_t s0 = 0; s0 < all.size();)
@@ -3030,6 +3076,15 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				if (wgsl.compare(p + 18, 11, " @invariant") != 0)
 					wgsl.insert(p + 18, " @invariant");
 			}
+		}
+		if (type == RendererShader::ShaderType::kFragment && s_keepFsInputs)
+			KeepFragmentInputsLive(wgsl);
+		// mul_nonIEEE (0 * anything = 0): naga emits an if/return function, a branchless select() is simpler
+		if (size_t f = wgsl.find("fn mul_nonIEEE("); f != std::string::npos)
+		{
+			size_t fe = wgsl.find("\n}\n", f);
+			if (fe != std::string::npos)
+				wgsl.replace(f, fe + 3 - f, "fn mul_nonIEEE(a: f32, b: f32) -> f32 {\n    return select(a * b, 0f, (a == 0f) || (b == 0f));\n}\n");
 		}
 		// GPU7 shaders sample textures inside (emulated) non-uniform control flow, which WGSL rejects by default
 		wgsl.insert(0, "diagnostic(off, derivative_uniformity);\n");
