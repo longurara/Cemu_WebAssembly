@@ -57,8 +57,19 @@ add_library(imgui STATIC ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp
   ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp)
 target_include_directories(imgui PUBLIC ${IMGUI_DIR})
 
-# libcurl: HTTP only, no TLS. Browsers have no raw sockets, so requests fail at runtime;
-# this only exists so the HLE network libraries (nlibcurl, boss, nim) link.
+set(OPENSSL_DIR ${DEPS}/openssl)
+add_library(openssl_crypto STATIC IMPORTED)
+set_target_properties(openssl_crypto PROPERTIES IMPORTED_LOCATION ${OPENSSL_DIR}/libcrypto.a
+  INTERFACE_INCLUDE_DIRECTORIES ${OPENSSL_DIR}/include)
+add_library(openssl_ssl STATIC IMPORTED)
+set_target_properties(openssl_ssl PROPERTIES IMPORTED_LOCATION ${OPENSSL_DIR}/libssl.a
+  INTERFACE_INCLUDE_DIRECTORIES ${OPENSSL_DIR}/include)
+
+# libcurl: HTTP + HTTPS (OpenSSL), backed at runtime by WebNet's WebSocket TCP/UDP/DNS bridge.
+set(OPENSSL_ROOT_DIR ${OPENSSL_DIR} CACHE PATH "" FORCE)
+set(OPENSSL_INCLUDE_DIR ${OPENSSL_DIR}/include CACHE PATH "" FORCE)
+set(OPENSSL_CRYPTO_LIBRARY ${OPENSSL_DIR}/libcrypto.a CACHE FILEPATH "" FORCE)
+set(OPENSSL_SSL_LIBRARY ${OPENSSL_DIR}/libssl.a CACHE FILEPATH "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
 set(BUILD_LIBCURL_DOCS OFF CACHE BOOL "" FORCE)
@@ -66,7 +77,9 @@ set(BUILD_MISC_DOCS OFF CACHE BOOL "" FORCE)
 set(ENABLE_CURL_MANUAL OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(HTTP_ONLY ON CACHE BOOL "" FORCE)
-set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
+set(CURL_CA_BUNDLE "none" CACHE STRING "" FORCE)
+set(CURL_CA_PATH "none" CACHE STRING "" FORCE)
 set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
 set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
 set(CURL_ZLIB OFF CACHE BOOL "" FORCE)
@@ -77,14 +90,6 @@ set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
 set(ENABLE_THREADED_RESOLVER OFF CACHE BOOL "" FORCE)
 set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
 add_subdirectory(${DEPS}/curl ${CMAKE_BINARY_DIR}/curl EXCLUDE_FROM_ALL)
-
-set(OPENSSL_DIR ${DEPS}/openssl)
-add_library(openssl_crypto STATIC IMPORTED)
-set_target_properties(openssl_crypto PROPERTIES IMPORTED_LOCATION ${OPENSSL_DIR}/libcrypto.a
-  INTERFACE_INCLUDE_DIRECTORIES ${OPENSSL_DIR}/include)
-add_library(openssl_ssl STATIC IMPORTED)
-set_target_properties(openssl_ssl PROPERTIES IMPORTED_LOCATION ${OPENSSL_DIR}/libssl.a
-  INTERFACE_INCLUDE_DIRECTORIES ${OPENSSL_DIR}/include)
 
 # ---------------------------------------------------------------- Cemu sources
 include(cmake/cemu_sources.cmake)
@@ -104,7 +109,7 @@ list(FILTER CEMU_ALL_SRC EXCLUDE REGEX "imgui_impl_null")
 
 # Web platform layer (replacements for Win32/POSIX specific files + stubs)
 file(GLOB_RECURSE WEB_PLATFORM_SRC ${WEB_SRC}/platform/*.cpp)
-list(FILTER WEB_PLATFORM_SRC EXCLUDE REGEX "HttpFS\.cpp$")
+list(FILTER WEB_PLATFORM_SRC EXCLUDE REGEX "HttpFS\.cpp$|WebNet\.cpp$")
 
 add_library(cemu_core OBJECT ${CEMU_ALL_SRC} ${WEB_PLATFORM_SRC}
   ${CEMU_SRC}/util/SystemInfo/SystemInfoStub.cpp
@@ -144,16 +149,18 @@ set_target_properties(cemu_node PROPERTIES SUFFIX ".js")
 # HttpFS needs WasmFS internals (file.h, backend.h)
 add_library(cemu_httpfs STATIC ${WEB_SRC}/platform/HttpFS.cpp)
 target_include_directories(cemu_httpfs PRIVATE ${ROOT}/emsdk/upstream/emscripten/system/lib/wasmfs ${DEPS}/rapidjson/include)
+# WebNet: POSIX sockets + DNS multiplexed over the browser WebSocket bridge (/ws-net)
+add_library(cemu_webnet OBJECT ${WEB_SRC}/platform/WebNet.cpp)
 # WebGPU renderer (emdawnwebgpu port, JSPI for async device setup / frame yield)
 add_library(cemu_webgpu STATIC ${WEB_SRC}/renderer/WebGPURenderer.cpp)
 target_link_libraries(cemu_webgpu PRIVATE cemu_core)
 target_compile_options(cemu_webgpu PRIVATE -include Common/precompiled.h --use-port=emdawnwebgpu)
-add_executable(cemu_web ${WEB_SRC}/main_web.cpp)
+add_executable(cemu_web ${WEB_SRC}/main_web.cpp $<TARGET_OBJECTS:cemu_webnet>)
 target_link_libraries(cemu_web PRIVATE cemu_core cemu_httpfs cemu_webgpu)
 target_compile_definitions(cemu_web PRIVATE CEMU_WEB_WASMFS=1 CEMU_WEB_WEBGPU=1)
 target_compile_options(cemu_web PRIVATE -include Common/precompiled.h)
 target_link_options(cemu_web PRIVATE ${CEMU_LINK_FLAGS}
-  -sWASMFS=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=callMain,ENV,HEAPU8
+  -sWASMFS=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=callMain,ENV,HEAPU8,HEAP32
   "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8,$UTF8ToString,$GL"
   -sMODULARIZE=1 -sEXPORT_NAME=CemuModule -sENVIRONMENT=web,worker -sINVOKE_RUN=0
   --use-port=emdawnwebgpu -sJSPI=1 -sOFFSCREENCANVAS_SUPPORT=1 "-sOFFSCREENCANVASES_TO_PTHREAD=''" --profiling-funcs)

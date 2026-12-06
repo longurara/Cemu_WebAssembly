@@ -2,6 +2,7 @@
 // The wasm side mounts OPFS at /opfs via WasmFS, so /opfs/games/<group>/<title>/... is visible to
 // Cemu with synchronous reads from its worker threads.
 import { CemuAudioOutput } from "./audio.js";
+import { CemuNetBridge } from "./net.js";
 import { buildLibrary, collectPicked, importFiles, regionName } from "./library.js";
 import { t, applyI18n, getLang, setLang, LANGUAGES } from "./i18n.js";
 import { icon, applyIcons } from "./icons.js";
@@ -551,6 +552,7 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (query.has("hlestats")) m.ENV.CEMU_WEB_HLESTATS = "1";
       if (query.has("prof")) m.ENV.CEMU_WEB_PROF = "1"; // renderer ms/s timers (cost ~20% of the draw path)
       if (query.has("dumpgs")) m.ENV.CEMU_WEB_DUMP_GS = "1"; // print GLSL of geometry shaders (trace "gss" lines)
+      if (query.has("logflags")) m.ENV.CEMU_LOG_FLAGS = query.get("logflags");
     }],
   });
   window.cemu = module;
@@ -563,6 +565,11 @@ async function startEmulator(path, gameUrl, info = {}) {
   };
   if (audio) audio.module = module;
   input.attach(module, $("canvas"));
+  if (!query.has("nonet")) {
+    const netBridge = new CemuNetBridge();
+    netBridge.attach(module);
+    window.__cemuNetBridge = netBridge;
+  }
   module.callMain([path]);
 }
 

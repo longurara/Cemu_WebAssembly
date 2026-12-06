@@ -19,11 +19,11 @@ extern "C" int pthread_setname_np(pthread_t thread, const char* name)
 	return 0;
 }
 
-// Browsers have no raw TCP/UDP sockets. Emscripten's socket emulation would try to tunnel
-// through WebSockets, which is never what the guest wants, so socket creation simply fails.
+// Fallback stub for non-browser builds (e.g. cemu_node). Browser builds (cemu_web)
+// link WebNet.cpp with a strong socket() implementation over the WebSocket bridge.
 #include <sys/socket.h>
 #include <errno.h>
-extern "C" int socket(int domain, int type, int protocol)
+extern "C" __attribute__((weak)) int socket(int domain, int type, int protocol)
 {
 	errno = EAFNOSUPPORT;
 	return -1;

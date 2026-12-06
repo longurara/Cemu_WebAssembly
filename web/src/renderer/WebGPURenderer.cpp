@@ -688,7 +688,8 @@ static void KeepFragmentInputsLive(std::string& wgsl)
 		return;
 	const size_t se = wgsl.find('}', st);
 	const size_t l0 = wgsl.find("@location(", st);
-	if (l0 == std::string::npos || l0 > se || wgsl.find(": vec4<f32>", l0) > wgsl.find(',', l0))
+	const size_t c0 = l0 == std::string::npos ? std::string::npos : std::min(wgsl.find(',', l0), se);
+	if (l0 == std::string::npos || l0 > se || wgsl.find(": vec4<f32>", l0) > c0)
 		return; // the first output is not a float vec4
 	const size_t m = wgsl.find("\nfn main(");
 	const size_t me = m == std::string::npos ? m : wgsl.find(") -> FragmentOutput", m);
@@ -944,7 +945,7 @@ class WebGPUShader : public RendererShader
 	std::vector<WgslBinding> bindings;
 	char outputKind[8] = {0,0,0,0,0,0,0,0}; // fragment outputs: 0 none, 'f' float, 'u' uint, 'i' sint
 	std::string wgsl;
-	std::string wgslBase; // PS: before the debug output override
+	std::string wgslBase; // PS: before KeepFragmentInputsLive and debug output override
 	uint32 ovrGen = 0;
 	uint64 BaseHash() const { return m_baseHash; }
 	uint32 ioMask = 0; // VS: output locations, PS: input locations
@@ -1041,6 +1042,45 @@ class WebGPURenderer : public Renderer
 {
   public:
 	WebGPURenderer() : Renderer(RendererAPI::Vulkan) { m_selectedDeviceName = "WebGPU"; s_wgr = this; }
+	~WebGPURenderer() override
+	{
+		if (m_encoder)
+		{
+			wgpuCommandEncoderRelease(m_encoder);
+			m_encoder = nullptr;
+		}
+		g_rbPendingMap.clear();
+		s_xfbRanges.clear();
+		if (m_surface)
+		{
+			wgpuSurfaceUnconfigure(m_surface);
+			wgpuSurfaceRelease(m_surface);
+			m_surface = nullptr;
+		}
+		if (m_queue)
+		{
+			wgpuQueueRelease(m_queue);
+			m_queue = nullptr;
+		}
+		if (m_device)
+		{
+			wgpuDeviceDestroy(m_device);
+			wgpuDeviceRelease(m_device);
+			m_device = nullptr;
+		}
+		if (m_adapter)
+		{
+			wgpuAdapterRelease(m_adapter);
+			m_adapter = nullptr;
+		}
+		if (m_instance)
+		{
+			wgpuInstanceRelease(m_instance);
+			m_instance = nullptr;
+		}
+		if (s_wgr == this)
+			s_wgr = nullptr;
+	}
 
 	WGPUInstance m_instance = nullptr;
 	WGPUAdapter m_adapter = nullptr;
@@ -1325,6 +1365,12 @@ class WebGPURenderer : public Renderer
 		CreateDummyTextures();
 		WGPUBindGroupLayoutDescriptor eb = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 		m_emptyBGL = wgpuDeviceCreateBindGroupLayout(m_device, &eb);
+	}
+
+	void Shutdown() override
+	{
+		Submit();
+		Renderer::Shutdown();
 	}
 
 	void ConfigureSurface()
@@ -2039,7 +2085,25 @@ struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 		WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
 		{
 			// the Wii U scan buffer may be sRGB: copying a linear colour buffer into it encodes (Vulkan blits into an _SRGB image, GL/output shader applySRGBEncoding)
-			const bool dstSRGB = LatteGPUState.tvBufferUsesSRGB && (!dbgView || showingRect) && !s_noSrgbOut;
+			bool dstSRGB = LatteGPUState.tvBufferUsesSRGB && (!dbgView || showingRect) && !s_noSrgbOut && !(s_debugFlags & 0x200000);
+			// Cemu samples sRGB sources with hardware decode and then encodes again (identity). Sources whose sRGB
+			// format has no WebGPU sRGB counterpart (e.g. RGB10A2_SRGB, MK8) are sampled raw = already encoded: don't
+			// encode twice (washed-out, glaring image)
+			if (dstSRGB && view && view->baseTexture && HAS_FLAG(view->format, Latte::E_GX2SURFFMT::FMT_BIT_SRGB))
+			{
+				WGPUTextureFormat hf = ((WebGPUTexture*)view->baseTexture)->fi.format;
+				if (StripSrgb(hf) == hf)
+					dstSRGB = false;
+			}
+			static Latte::E_GX2SURFFMT s_loggedScanFmt = (Latte::E_GX2SURFFMT)0xFFFF;
+			static float s_loggedGamma = -100.0f;
+			if (view && (view->format != s_loggedScanFmt || LatteGPUState.tvGamma != s_loggedGamma))
+			{
+				s_loggedScanFmt = view->format;
+				s_loggedGamma = LatteGPUState.tvGamma;
+				printf("[WebGPU] tv gamma (app) %.3f\n", LatteGPUState.tvGamma);
+				printf("[WebGPU] scan source latte fmt %04x host fmt %d tvSRGB %d -> encode %d\n", (uint32)view->format, view->baseTexture ? (int)((WebGPUTexture*)view->baseTexture)->fi.format : -1, (int)LatteGPUState.tvBufferUsesSRGB, (int)dstSRGB);
+			}
 			wgpuRenderPassEncoderSetPipeline(pass, dstSRGB ? m_blitPipelineSRGB : m_blitPipeline);
 		}
 		auto blit = [&](WGPUTextureView v, float x, float y, float w, float h) {
@@ -3304,8 +3368,6 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 					wgsl.insert(p + 18, " @invariant");
 			}
 		}
-		if (type == RendererShader::ShaderType::kFragment && s_keepFsInputs)
-			KeepFragmentInputsLive(wgsl);
 		// mul_nonIEEE (0 * anything = 0): naga emits an if/return function, a branchless select() is simpler
 		if (size_t f = wgsl.find("fn mul_nonIEEE("); f != std::string::npos)
 		{
@@ -3321,8 +3383,11 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		// debug: CEMU_WEB_PSOVR / cemu_web_debug_set_psovr() replace the fragment output of one pixel shader (e.g. to show varyings)
 		if (stage == 1)
 		{
+			// save clean WGSL before KeepFragmentInputsLive so integer RT variants (ConvertFragmentOutputs) stay bit-exact
 			sh->wgslBase = wgsl;
 			sh->ovrGen = s_psovrGen.load();
+			if (s_keepFsInputs)
+				KeepFragmentInputsLive(wgsl);
 			ApplyPsOverride(wgsl, baseHash, GetPsOverrideSpec());
 		}
 		sh->module = CreateModule(wgsl, "latte");
@@ -4082,6 +4147,8 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			// debug: the output override changed at runtime, rebuild this pixel shader (new uid -> new pipelines)
 			wps->ovrGen = s_psovrGen.load();
 			std::string w = wps->wgslBase;
+			if (s_keepFsInputs)
+				KeepFragmentInputsLive(w);
 			ApplyPsOverride(w, wps->BaseHash(), GetPsOverrideSpec());
 			if (w != wps->wgsl)
 			{
@@ -4505,9 +4572,17 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				auto vit = wps->variants.find(key);
 				if (vit == wps->variants.end())
 				{
-					std::string v = missing ? RemoveFragmentInputs(wps->wgsl, missing) : wps->wgsl;
+					// Start from clean wgslBase before KeepFragmentInputsLive so integer targets converted via
+					// ConvertFragmentOutputs receive bit-exact bitcasts (no "+ 1e-30f * (...)" corrupting BC1/BC3 blocks).
+					std::string v = !wps->wgslBase.empty() ? wps->wgslBase : wps->wgsl;
+					if (missing)
+						v = RemoveFragmentInputs(v, missing);
 					if (outConvMask)
 						v = ConvertFragmentOutputs(v, outConvMask);
+					if (s_keepFsInputs && !wps->wgslBase.empty())
+						KeepFragmentInputsLive(v);
+					if (!wps->wgslBase.empty())
+						ApplyPsOverride(v, wps->BaseHash(), GetPsOverrideSpec());
 					vit = wps->variants.emplace(key, CreateModule(v, "latte_psvariant")).first;
 				}
 				fs.module = vit->second;
@@ -4626,6 +4701,12 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		// texture readbacks start once 5 draws passed since the last write to the texture: without this counter
 		// they never started (BotW reads its scene luminance back on the CPU for auto exposure → far too dark)
 		LatteGPUState.drawCallCounter++;
+		if (s_debugFlags.load(std::memory_order_relaxed) & 0x100000) [[unlikely]]
+		{
+			// debug: make every draw 1.5us slower (is the GPU thread on the frame's critical path?)
+			double t = emscripten_get_now();
+			while (emscripten_get_now() - t < 0.0015) {}
+		}
 		m_reportDraws++;
 		if ((m_reportDraws & 63) == 0)
 			ReportTimers();

@@ -82,13 +82,16 @@ class Handler(SimpleHTTPRequestHandler):
 
     def send_rom_listing(self):
         out = []
+        dirs = []
         if ROM_DIR:
-            for dirpath, _, files in os.walk(ROM_DIR):
+            for dirpath, subdirs, files in os.walk(ROM_DIR):
+                if not subdirs and not files and dirpath != ROM_DIR:
+                    dirs.append(os.path.relpath(dirpath, ROM_DIR).replace(os.sep, "/"))
                 for f in files:
                     full = os.path.join(dirpath, f)
                     rel = os.path.relpath(full, ROM_DIR).replace(os.sep, "/")
                     out.append({"path": rel, "size": os.path.getsize(full)})
-        body = json.dumps({"name": os.path.basename(ROM_DIR or ""), "files": out}).encode()
+        body = json.dumps({"name": os.path.basename(ROM_DIR or ""), "files": out, "dirs": dirs}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

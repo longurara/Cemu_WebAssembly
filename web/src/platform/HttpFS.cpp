@@ -265,10 +265,21 @@ int WebHttpFS_Mount(const char* baseUrl, const char* mountPoint)
 		backend->state.sizes[p] = f["size"].GetUint64();
 		paths.push_back(std::move(p));
 	}
+	std::vector<std::string> dirs;
+	if (doc.HasMember("dirs") && doc["dirs"].IsArray())
+	{
+		for (auto& d : doc["dirs"].GetArray())
+		{
+			if (d.IsString())
+				dirs.emplace_back(d.GetString());
+		}
+	}
 	wasmfs::backend_t b = wasmfs::wasmFS.addBackend(std::move(backendOwned));
 	if (wasmfs_create_directory(mountPoint, 0777, b) != 0)
 		return -1;
 	std::string mp = mountPoint;
+	for (auto& d : dirs)
+		MkdirP(mp + "/" + d);
 	for (auto& p : paths)
 	{
 		std::string full = mp + "/" + p;

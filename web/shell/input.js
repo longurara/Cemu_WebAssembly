@@ -10,12 +10,12 @@ export const BTN = {
   A: 1, B: 2, X: 3, Y: 4, L: 5, R: 6, ZL: 7, ZR: 8, Plus: 9, Minus: 10,
   Up: 11, Down: 12, Left: 13, Right: 14, StickL: 15, StickR: 16,
   LUp: 17, LDown: 18, LLeft: 19, LRight: 20, RUp: 21, RDown: 22, RLeft: 23, RRight: 24,
-  Home: 27,
+  Screen: 26, Home: 27,
 };
 
 // layout of the input settings window: [group label key, [[label (literal or i18n key), id], ...]]
 export const LAYOUT = [
-  ["in.buttons", [["A", BTN.A], ["B", BTN.B], ["X", BTN.X], ["Y", BTN.Y], ["L", BTN.L], ["R", BTN.R], ["ZL", BTN.ZL], ["ZR", BTN.ZR], ["+", BTN.Plus], ["−", BTN.Minus], ["in.home", BTN.Home]]],
+  ["in.buttons", [["A", BTN.A], ["B", BTN.B], ["X", BTN.X], ["Y", BTN.Y], ["L", BTN.L], ["R", BTN.R], ["ZL", BTN.ZL], ["ZR", BTN.ZR], ["+", BTN.Plus], ["−", BTN.Minus], ["in.screen", BTN.Screen], ["in.home", BTN.Home]]],
   ["in.dpad", [["in.up", BTN.Up], ["in.down", BTN.Down], ["in.left", BTN.Left], ["in.right", BTN.Right]]],
   ["in.lstick", [["in.up", BTN.LUp], ["in.down", BTN.LDown], ["in.left", BTN.LLeft], ["in.right", BTN.LRight], ["in.press", BTN.StickL]]],
   ["in.rstick", [["in.up", BTN.RUp], ["in.down", BTN.RDown], ["in.left", BTN.RLeft], ["in.right", BTN.RRight], ["in.press", BTN.StickR]]],
@@ -24,7 +24,7 @@ export const LAYOUT = [
 const DEFAULT_MAP = {
   [BTN.A]: "KeyX", [BTN.B]: "KeyZ", [BTN.X]: "KeyS", [BTN.Y]: "KeyA",
   [BTN.L]: "KeyQ", [BTN.R]: "KeyE", [BTN.ZL]: "Digit1", [BTN.ZR]: "Digit3",
-  [BTN.Plus]: "Enter", [BTN.Minus]: "Backspace", [BTN.Home]: "Home",
+  [BTN.Plus]: "Enter", [BTN.Minus]: "Backspace", [BTN.Screen]: "Tab", [BTN.Home]: "Home",
   [BTN.Up]: "KeyT", [BTN.Down]: "KeyG", [BTN.Left]: "KeyF", [BTN.Right]: "KeyH",
   [BTN.LUp]: "ArrowUp", [BTN.LDown]: "ArrowDown", [BTN.LLeft]: "ArrowLeft", [BTN.LRight]: "ArrowRight", [BTN.StickL]: "KeyV",
   [BTN.RUp]: "KeyI", [BTN.RDown]: "KeyK", [BTN.RLeft]: "KeyJ", [BTN.RRight]: "KeyL", [BTN.StickR]: "KeyN",

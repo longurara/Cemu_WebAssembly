@@ -69,7 +69,9 @@ async function listHttpTitles(baseUrl) {
   if (!j) return [];
   const folders = new Set();
   for (const f of j.files) {
-    const m = f.path.match(/^([^/]+)\/meta\/meta\.xml$/i);
+    const m =
+      f.path.match(/^([^/]+)\/meta\/meta\.xml$/i) ||
+      f.path.match(/^((?:[^/]+\/)?mlc01\/sys\/title\/00050010\/10040[012]00)\/meta\/meta\.xml$/i);
     if (m) folders.add(m[1]);
   }
   return [...folders].map((folder) => ({

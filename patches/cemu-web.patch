@@ -84,10 +84,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..20d6179
+index 0000000..a3a486e
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,1827 @@
+@@ -0,0 +1,1860 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -227,11 +227,21 @@ index 0000000..20d6179
 +// every module on every worker multiplied the JIT's memory by the number of guest threads (BotW: gigabytes, tab
 +// crash), so a worker only instantiates the module that contains an entry it is about to call. JIT code never
 +// calls other JIT slots directly (only C helpers), so slots of modules that are not loaded are never reached.
++static std::atomic<uint32> s_wasmJitEpoch{0};
 +static thread_local std::vector<uint8> t_slotLoaded; // indexed by slot - s_tableBase
++static thread_local uint32 t_slotEpoch = 0;
++
++static void WasmJit_ResetBatch();
 +
 +// make sure slot e is callable on this worker; false if e belongs to no flushed module yet
 +static bool WasmJit_Load(uint32 e)
 +{
++	uint32 ep = s_wasmJitEpoch.load(std::memory_order_acquire);
++	if (t_slotEpoch != ep)
++	{
++		t_slotLoaded.clear();
++		t_slotEpoch = ep;
++	}
 +	WasmJitModule* m = nullptr;
 +	{
 +		std::lock_guard _l(s_modMutex);
@@ -256,6 +266,13 @@ index 0000000..20d6179
 +
 +static inline bool WasmJit_IsLoaded(uint32 e)
 +{
++	uint32 ep = s_wasmJitEpoch.load(std::memory_order_relaxed);
++	if (t_slotEpoch != ep) [[unlikely]]
++	{
++		t_slotLoaded.clear();
++		t_slotEpoch = ep;
++		return false;
++	}
 +	uint32 i = e - s_tableBase;
 +	return i < t_slotLoaded.size() && t_slotLoaded[i];
 +}
@@ -310,9 +327,20 @@ index 0000000..20d6179
 +{
 +	PPCRecompiler_leaveRecompilerCode_unvisited = nullptr;
 +	PPCRecompiler_leaveRecompilerCode_visited = (decltype(PPCRecompiler_leaveRecompilerCode_visited))(uintptr_t)1;
-+	s_tableBase = ((uint32)wasmjit_table_length() + 1024 + 255) & ~255u;
++	WasmJit_ResetBatch();
++	{
++		std::lock_guard _l(s_modMutex);
++		for (auto* m : s_modules)
++			delete m;
++		s_modules.clear();
++		s_numModules.store(0, std::memory_order_release);
++	}
++	uint32 minBase = ((uint32)wasmjit_table_length() + 1024 + 255) & ~255u;
++	uint32 prevEnd = (s_nextSlot + 255u) & ~255u;
++	s_tableBase = std::max(minBase, prevEnd);
 +	s_chainEnabled = getenv("CEMU_NOCHAIN") == nullptr;
 +	s_nextSlot = s_tableBase;
++	s_wasmJitEpoch.fetch_add(1, std::memory_order_release);
 +	cemuLog_log(LogType::Force, "WebAssembly recompiler initialized (table base {})", s_tableBase);
 +}
 +
@@ -1639,6 +1667,11 @@ index 0000000..20d6179
 +};
 +static WasmBatch s_batch;
 +static std::mutex s_batchMutex;
++static void WasmJit_ResetBatch()
++{
++	std::lock_guard _l(s_batchMutex);
++	s_batch = WasmBatch();
++}
 +static constexpr size_t kBatchMaxEntries = 512;
 +static constexpr size_t kBatchMaxBytes = 1024 * 1024;
 +
@@ -2553,6 +2586,97 @@ index f817f75..33427f7 100644
 \ No newline at end of file
 +void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 +void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
+diff --git a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
+index d4a3631..333f34a 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
+@@ -3,6 +3,9 @@
+ #include "Cafe/HW/Latte/Core/LatteTexture.h"
+ #include "Cafe/HW/Latte/Renderer/Renderer.h"
+ #include "Common/cpu_features.h"
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++#include <wasm_simd128.h>
++#endif
+ 
+ std::unordered_set<LatteTexture*> g_allTextures;
+ 
+@@ -140,6 +143,24 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+ 		bool isCompressedFormat = hostTexture->IsCompressedFormat();
+ 		if( isCompressedFormat == false )
+ 		{
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++			// Avoid power-of-2 column alignment (48 divides 1920, gcd(1024,48)=16 skips 12 of every 16 cols)
++			v128_t h0 = wasm_i32x4_splat(0);
++			v128_t h1 = wasm_i32x4_splat(0);
++			const uint8* readPtr = (const uint8*)texDataU32;
++			uint32 count = memRange / 112;
++			while (count--)
++			{
++				v128_t v0 = wasm_v128_load(readPtr);
++				v128_t v1 = wasm_v128_load(readPtr + 16);
++				readPtr += 112;
++				h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
++				h1 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h1, 3), wasm_u32x4_shr(h1, 29)), v1);
++			}
++			v128_t h = wasm_v128_xor(h0, h1);
++			hashVal = (uint32)wasm_i32x4_extract_lane(h, 0) + (uint32)wasm_i32x4_extract_lane(h, 1) +
++			          (uint32)wasm_i32x4_extract_lane(h, 2) + (uint32)wasm_i32x4_extract_lane(h, 3);
++#else
+ 			memRange /= (12*sizeof(uint32));
+ 			while( memRange-- )
+ 			{
+@@ -147,6 +168,7 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+ 				hashVal = (hashVal<<3)|(hashVal>>29);
+ 				texDataU32 += 12;
+ 			}
++#endif
+ 		}
+ 		else
+ 		{
+@@ -183,19 +205,41 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+ 				hashVal = h256.m256i_u32[0] + h256.m256i_u32[1] + h256.m256i_u32[2] + h256.m256i_u32[3] + h256.m256i_u32[4] + h256.m256i_u32[5] + h256.m256i_u32[6] + h256.m256i_u32[7];
+ #endif
+ 			}
++#elif defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++			if (true)
++			{
++				// Step by 112 bytes (7 * 16, coprime to common power-of-2 and 16:9 pitches like 1024/1280/1920/2048)
++				// and read 32 bytes per step so every column of a 2048x2048 linear font atlas is covered every 4 rows.
++				// The previous scalar step of 256 bytes divided pitch=2048 evenly and left 96.9% of font atlases unhashed.
++				v128_t h0 = wasm_i32x4_splat(0);
++				v128_t h1 = wasm_i32x4_splat(0);
++				const uint8* readPtr = (const uint8*)texDataU32;
++				uint32 count = memRange / 112;
++				while (count--)
++				{
++					v128_t v0 = wasm_v128_load(readPtr);
++					v128_t v1 = wasm_v128_load(readPtr + 16);
++					readPtr += 112;
++					h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
++					h1 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h1, 3), wasm_u32x4_shr(h1, 29)), v1);
++				}
++				v128_t h = wasm_v128_xor(h0, h1);
++				hashVal = (uint32)wasm_i32x4_extract_lane(h, 0) + (uint32)wasm_i32x4_extract_lane(h, 1) +
++				          (uint32)wasm_i32x4_extract_lane(h, 2) + (uint32)wasm_i32x4_extract_lane(h, 3);
++			}
+ #else
+ 			if( false ) {}
+ #endif
+ 			else
+ 			{
+-				memRange /= (32 * sizeof(uint64));
++				memRange /= (29 * sizeof(uint64));
+ 				uint64 h64 = 0;
+ 				uint64* texDataU64 = (uint64*)texDataU32;
+ 				while (memRange--)
+ 				{
+ 					h64 += *texDataU64;
+ 					h64 = (h64 << 3) | (h64 >> 61);
+-					texDataU64 += 32;
++					texDataU64 += 29;
+ 				}
+ 				hashVal = (h64 & 0xFFFFFFFF) + (h64 >> 32);
+ 			}
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp b/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
 index f758486..ebf113a 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
@@ -2570,7 +2694,7 @@ index f758486..ebf113a 100644
  	if (textureView->baseTexture->overwriteInfo.hasResolutionOverwrite)
  	{
 diff --git a/src/Cafe/HW/Latte/Core/LatteThread.cpp b/src/Cafe/HW/Latte/Core/LatteThread.cpp
-index 743ab67..da6eb19 100644
+index 743ab67..780ef27 100644
 --- a/src/Cafe/HW/Latte/Core/LatteThread.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteThread.cpp
 @@ -115,6 +115,10 @@ void LatteThread_HandleOSScreen()
@@ -2584,33 +2708,74 @@ index 743ab67..da6eb19 100644
  	sint32 w,h;
  	WindowSystem::GetWindowPhysSize(w,h);
  
-@@ -214,6 +218,12 @@ int Latte_ThreadEntry()
+@@ -214,6 +218,40 @@ int Latte_ThreadEntry()
  
  std::thread sLatteThread;
  std::mutex sLatteThreadStateMutex;
 +#if defined(__EMSCRIPTEN__)
 +#include <pthread.h>
 +#include <emscripten/threading.h>
++#include <condition_variable>
++struct LatteWebStopSignal {};
 +static pthread_t sLatteThreadWeb;
++static bool sLatteThreadWebSpawned = false;
 +static bool sLatteThreadIsWeb = false;
++static std::mutex sLatteWebMtx;
++static std::condition_variable sLatteWebCv;
++static bool sLatteWebGo = false;
++static bool sLatteWebIdle = false;
++
++static void* Latte_WebThreadMain(void*)
++{
++	while (true)
++	{
++		try
++		{
++			Latte_ThreadEntry();
++		}
++		catch (const LatteWebStopSignal&)
++		{
++		}
++		std::unique_lock lk(sLatteWebMtx);
++		sLatteWebIdle = true;
++		sLatteWebCv.notify_all();
++		sLatteWebCv.wait(lk, [] { return sLatteWebGo; });
++		sLatteWebGo = false;
++		sLatteWebIdle = false;
++	}
++	return nullptr;
++}
 +#endif
  
  // initializes GPU thread which in turn also activates graphic packs
  // does not return until the thread finished initialization
-@@ -223,6 +233,20 @@ void Latte_Start()
+@@ -223,6 +261,33 @@ void Latte_Start()
  	cemu_assert_debug(!sLatteThreadRunning);
  	sLatteThreadRunning = true;
  	sLatteThreadFinishedInit = false;
++	g_isGPUInitFinished = false;
 +#if defined(__EMSCRIPTEN__)
 +	if (getenv("CEMU_WEB_CANVAS"))
 +	{
-+		// the GPU thread owns the canvas (OffscreenCanvas) so WebGPU can present from it
-+		pthread_attr_t attr;
-+		pthread_attr_init(&attr);
-+		pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
-+		emscripten_pthread_attr_settransferredcanvases(&attr, "canvas"); // id as known to GL.offscreenCanvases of the main pthread
-+		pthread_create(&sLatteThreadWeb, &attr, [](void*) -> void* { Latte_ThreadEntry(); return nullptr; }, nullptr);
-+		pthread_attr_destroy(&attr);
++		// the GPU thread owns the canvas (OffscreenCanvas) so WebGPU can present from it;
++		// keep the thread alive across title switches because a canvas can only be transferred once.
++		if (!sLatteThreadWebSpawned)
++		{
++			pthread_attr_t attr;
++			pthread_attr_init(&attr);
++			pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
++			emscripten_pthread_attr_settransferredcanvases(&attr, "canvas"); // id as known to GL.offscreenCanvases of the main pthread
++			pthread_create(&sLatteThreadWeb, &attr, Latte_WebThreadMain, nullptr);
++			pthread_attr_destroy(&attr);
++			sLatteThreadWebSpawned = true;
++		}
++		else
++		{
++			std::unique_lock lk(sLatteWebMtx);
++			sLatteWebIdle = false;
++			sLatteWebGo = true;
++			sLatteWebCv.notify_all();
++		}
 +		sLatteThreadIsWeb = true;
 +	}
 +	else
@@ -2618,14 +2783,15 @@ index 743ab67..da6eb19 100644
  	sLatteThread = std::thread(Latte_ThreadEntry);
  	// wait until initialized
  	while (!sLatteThreadFinishedInit)
-@@ -238,6 +262,14 @@ void Latte_Stop()
+@@ -238,6 +303,15 @@ void Latte_Stop()
  		return;
  	sLatteThreadRunning = false;
  	_lock.unlock();
 +#if defined(__EMSCRIPTEN__)
 +	if (sLatteThreadIsWeb)
 +	{
-+		pthread_join(sLatteThreadWeb, nullptr);
++		std::unique_lock lk(sLatteWebMtx);
++		sLatteWebCv.wait(lk, [] { return sLatteWebIdle; });
 +		sLatteThreadIsWeb = false;
 +		return;
 +	}
@@ -2633,6 +2799,19 @@ index 743ab67..da6eb19 100644
  	sLatteThread.join();
  }
  
+@@ -268,6 +342,12 @@ void LatteThread_Exit()
+ 	}
+ 	// reset GPU7 state
+ 	std::memset(&LatteGPUState, 0, sizeof(LatteGPUState));
++	std::memset(osScreenTVTex, 0, sizeof(osScreenTVTex));
++	std::memset(osScreenDRCTex, 0, sizeof(osScreenDRCTex));
++#if defined(__EMSCRIPTEN__)
++	if (sLatteThreadIsWeb)
++		throw LatteWebStopSignal{};
++#endif
+ 	#if BOOST_OS_WINDOWS
+ 	ExitThread(0);
+ 	#else
 diff --git a/src/Cafe/HW/Latte/Core/LatteTiming.cpp b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
 index 60f4c52..b22985d 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTiming.cpp
