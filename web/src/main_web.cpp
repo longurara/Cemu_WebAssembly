@@ -269,6 +269,14 @@ int main(int argc, char* argv[])
 			uint64 gw = g_webSchedGpuWaitUs.load();
 			printf("[Cemu] fiber sched lock held %.0f ms/s, holds over 1ms: %llu, gpu thread waited %.0f ms/s\n", (double)(held - s_lastHeld) / 1000.0, (unsigned long long)(lng - s_lastLong), (double)(gw - s_lastGpuWait) / 1000.0);
 			s_lastGpuWait = gw;
+			{
+				extern std::atomic<uint64> g_webSchedWaitUsAll, g_webSchedContended;
+				static uint64 s_lw = 0, s_lc = 0;
+				uint64 w = g_webSchedWaitUsAll.load(), c = g_webSchedContended.load();
+				printf("[Cemu] fiber sched lock waits (all threads): %.0f ms/s, contended acquires %llu/s\n", (double)(w - s_lw) / 1000.0, (unsigned long long)(c - s_lc));
+				s_lw = w;
+				s_lc = c;
+			}
 			s_lastHeld = held;
 			s_lastLong = lng;
 			static uint64 s_lastWakeNs = 0, s_lastSlow = 0;
@@ -279,6 +287,14 @@ int main(int argc, char* argv[])
 			s_lastSlow = slow;
 		}
 		lastSwitches = sw;
+		{
+			extern std::string WebGetGuestThreadBusy();
+			printf("[Cemu] guest thread busy ms/s:%s\n", WebGetGuestThreadBusy().c_str());
+			extern bool g_webHleStatsEnabled;
+			extern std::string WebGetHleStats();
+			if (g_webHleStatsEnabled)
+				printf("[Cemu] guest HLE ms/s:%s\n", WebGetHleStats().c_str());
+		}
 		{
 			static uint64 s_lastEnters = 0, s_lastCalls = 0;
 			uint64 jbytes, jfailed, jenters, jcalls;

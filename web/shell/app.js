@@ -402,7 +402,7 @@ const perf = { fps: 0, frames: 0, draws: 0, drawsPerSec: 0, mhz: 0, jit: null, s
 
 function handleOutput(line) {
   // per-second stat lines, kept for profiling (window.cemuStatLines)
-  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] cp ops") || line.startsWith("[WebGPU] detail") || line.startsWith("[WebGPU] passes") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[Cemu] fiber")) {
+  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] cp ops") || line.startsWith("[WebGPU] detail") || line.startsWith("[WebGPU] passes") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[Cemu] fiber") || line.startsWith("[Cemu] guest thread") || line.startsWith("[Cemu] guest HLE")) {
     const s = (window.cemuStatLines = window.cemuStatLines || []);
     s.push(Math.round(performance.now() / 1000) + " " + line);
     if (s.length > 2000) s.splice(0, s.length - 2000);
@@ -548,6 +548,7 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (query.has("fbkexact")) m.ENV.CEMU_WEB_FBK_EXACT = "1"; // fresh copy per draw for render-target feedback (slow)
       if (query.has("nodirectbc")) m.ENV.CEMU_WEB_NO_DIRECT_BC = "1"; // buffer cache uploads always ordered in the command stream
       if (query.has("dumpshaders")) m.ENV.CEMU_WEB_DUMP_FAILED_SHADERS = "1"; // print GLSL of shaders naga rejects
+      if (query.has("hlestats")) m.ENV.CEMU_WEB_HLESTATS = "1";
       if (query.has("prof")) m.ENV.CEMU_WEB_PROF = "1"; // renderer ms/s timers (cost ~20% of the draw path)
       if (query.has("dumpgs")) m.ENV.CEMU_WEB_DUMP_GS = "1"; // print GLSL of geometry shaders (trace "gss" lines)
     }],

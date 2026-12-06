@@ -84,10 +84,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..76697ed
+index 0000000..20d6179
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,1789 @@
+@@ -0,0 +1,1827 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -131,6 +131,11 @@ index 0000000..76697ed
 +
 +static bool s_chainEnabled = true;
 +
++const char* PPCInterpreter_getHLEName(uint32 funcIndex);
++static constexpr uint32 WEB_HLE_STATS_N = 0x4000;
++bool g_webHleStatsEnabled = getenv("CEMU_WEB_HLESTATS") != nullptr;
++static std::atomic<uint64> g_webHleUs[WEB_HLE_STATS_N], g_webHleCalls[WEB_HLE_STATS_N];
++
 +static void WasmJit_HLE(PPCInterpreter_t* hCPU, uint32 hleFuncId)
 +{
 +	if (hleFuncId == 0xFFD0)
@@ -142,7 +147,40 @@ index 0000000..76697ed
 +	}
 +	auto hleCall = PPCInterpreter_getHLECall(hleFuncId);
 +	cemu_assert(hleCall != nullptr);
++	if (g_webHleStatsEnabled) [[unlikely]]
++	{
++		double t0 = emscripten_get_now();
++		hleCall(hCPU);
++		if (hleFuncId < WEB_HLE_STATS_N)
++		{
++			g_webHleUs[hleFuncId].fetch_add((uint64)((emscripten_get_now() - t0) * 1000.0), std::memory_order_relaxed);
++			g_webHleCalls[hleFuncId].fetch_add(1, std::memory_order_relaxed);
++		}
++		return;
++	}
 +	hleCall(hCPU);
++}
++
++// "name=ms/s(calls)" of the HLE functions with the most wall time since the last call (?hlestats)
++std::string WebGetHleStats()
++{
++	static uint64 s_lastUs[WEB_HLE_STATS_N], s_lastCalls[WEB_HLE_STATS_N];
++	std::vector<std::pair<uint64, uint32>> v;
++	std::vector<uint64> calls(WEB_HLE_STATS_N);
++	for (uint32 i = 0; i < WEB_HLE_STATS_N; i++)
++	{
++		uint64 us = g_webHleUs[i].load(std::memory_order_relaxed), c = g_webHleCalls[i].load(std::memory_order_relaxed);
++		if (us != s_lastUs[i])
++			v.emplace_back(us - s_lastUs[i], i);
++		calls[i] = c - s_lastCalls[i];
++		s_lastUs[i] = us;
++		s_lastCalls[i] = c;
++	}
++	std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
++	std::string out;
++	for (size_t k = 0; k < v.size() && k < 14; k++)
++		out += fmt::format(" {}={:.1f}({})", PPCInterpreter_getHLEName(v[k].second), v[k].first / 1000.0, calls[v[k].second]);
++	return out;
 +}
 +
 +EM_JS(int, wasmjit_table_length, (), {
@@ -2101,6 +2139,41 @@ index 2460e8b..f4c0ea5 100644
  	// x64 data
  	alignas(16) uint64 _x64XMM_xorNegateMaskBottom[2];
  	alignas(16) uint64 _x64XMM_xorNegateMaskPair[2];
+diff --git a/src/Cafe/HW/Latte/Core/LatteAsyncCommands.cpp b/src/Cafe/HW/Latte/Core/LatteAsyncCommands.cpp
+index 12873b0..cff97b7 100644
+--- a/src/Cafe/HW/Latte/Core/LatteAsyncCommands.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteAsyncCommands.cpp
+@@ -1,5 +1,6 @@
+ #include "Cafe/HW/Latte/Core/Latte.h"
+ #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
++#include "Cafe/OS/libs/TCL/TCL.h"
+ #include "Cafe/HW/Latte/Core/LatteShader.h"
+ #include "Cafe/HW/Latte/Core/LatteSurfaceCopy.h"
+ #include "Cafe/HW/Latte/Core/LatteTexture.h"
+@@ -74,6 +75,7 @@ void LatteAsyncCommands_queueForceTextureReadback(MPTR physAddr, MPTR mipAddr, u
+ 	swl_gpuAsyncCommands.LockWrite();
+ 	LatteAsyncCommandQueue.push(asyncCommand);
+ 	swl_gpuAsyncCommands.UnlockWrite();
++	TCL::TCLGPUWake();
+ }
+ 
+ void LatteAsyncCommands_queueDeleteShader(uint64 shaderBaseHash, uint64 shaderAuxHash, LatteConst::ShaderType shaderType)
+@@ -89,6 +91,7 @@ void LatteAsyncCommands_queueDeleteShader(uint64 shaderBaseHash, uint64 shaderAu
+ 	swl_gpuAsyncCommands.LockWrite();
+ 	LatteAsyncCommandQueue.push(asyncCommand);
+ 	swl_gpuAsyncCommands.UnlockWrite();
++	TCL::TCLGPUWake();
+ }
+ 
+ void LatteAsyncCommand_queueTextureCopy(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect)
+@@ -103,6 +106,7 @@ void LatteAsyncCommand_queueTextureCopy(const LatteSurfaceCopyParam& src, const
+ 	swl_gpuAsyncCommands.LockWrite();
+ 	LatteAsyncCommandQueue.push(asyncCommand);
+ 	swl_gpuAsyncCommands.UnlockWrite();
++	TCL::TCLGPUWake();
+ }
+ 
+ void LatteAsyncCommands_waitUntilAllProcessed()
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 index a561a20..878115d 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
@@ -2193,10 +2266,10 @@ index c08c98b..315d59a 100644
  			if ( lookupRangeSize == 0 )
  				lookupRangeSize = 1;
 diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-index 2bd0810..5287872 100644
+index 2bd0810..ee6ce92 100644
 --- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-@@ -165,6 +165,20 @@ void LatteCP_signalEnterWait()
+@@ -165,8 +165,26 @@ void LatteCP_signalEnterWait()
  * Read a U32 from the command buffer
  * If no data is available then wait in a busy loop
  */
@@ -2216,8 +2289,14 @@ index 2bd0810..5287872 100644
 +
  uint32 LatteCP_readU32Deprc()
  {
++#ifdef __EMSCRIPTEN__
++	static const bool s_spinCP = getenv("CEMU_WEB_SPIN_CP") != nullptr;
++	double idleStart = -1.0;
++#endif
  	// no display list active
-@@ -175,6 +189,7 @@ uint32 LatteCP_readU32Deprc()
+ 	while (true)
+ 	{
+@@ -175,6 +193,7 @@ uint32 LatteCP_readU32Deprc()
  			return cmdWord;
  
  		g_renderer->NotifyLatteCommandProcessorIdle(); // let the renderer know in case it wants to flush any commands
@@ -2225,7 +2304,7 @@ index 2bd0810..5287872 100644
  		performanceMonitor.gpuTime_idleTime.beginMeasuring();
  		// no command data available, spin in a busy loop for a bit then check again
  		for (sint32 busy = 0; busy < 80; busy++)
-@@ -184,7 +199,10 @@ uint32 LatteCP_readU32Deprc()
+@@ -184,15 +203,38 @@ uint32 LatteCP_readU32Deprc()
  		LatteThread_HandleOSScreen(); // check if new frame was presented via OSScreen API
  
  		if ( TCL::TCLGPUReadRBWord(cmdWord) )
@@ -2236,15 +2315,35 @@ index 2bd0810..5287872 100644
  		if (Latte_GetStopSignal())
  			LatteThread_Exit();
  
-@@ -193,6 +211,7 @@ uint32 LatteCP_readU32Deprc()
+ 		// still no command data available, do some other tasks
+ 		LatteTiming_HandleTimedVsync();
  		LatteAsyncCommands_checkAndExecute();
++#ifdef __EMSCRIPTEN__
++		// after a short spin, sleep until the CPU submits (TCLWriteCmd wakes us) or the next vsync is due,
++		// instead of spinning on clock_gettime and burning a whole core (bad for 2-4 core machines)
++		{
++			double nowMs = emscripten_get_now();
++			if (idleStart < 0.0)
++				idleStart = nowMs;
++			if (!s_spinCP && nowMs - idleStart > 0.15)
++			{
++				sint64 ticksLeft = (sint64)(LatteGPUState.timer_nextVSync - HighResolutionTimer::now().getTick());
++				double msLeft = (double)ticksLeft * 1000.0 / (double)HighResolutionTimer::getFrequency();
++				if (msLeft > 0.05)
++					TCL::TCLGPUWaitForRBWord(std::min(msLeft, 2.0));
++			}
++			else
++				std::this_thread::yield();
++		}
++#else
  		std::this_thread::yield();
++#endif
  		performanceMonitor.gpuTime_idleTime.endMeasuring();
 +		WEB_CP_TIMER_END(g_webCPIdleMs)
  	}
  	UNREACHABLE;
  }
-@@ -480,6 +499,7 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+@@ -480,6 +522,7 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait for memory address
  		performanceMonitor.gpuTime_fenceTime.beginMeasuring();
@@ -2252,7 +2351,7 @@ index 2bd0810..5287872 100644
  		while (true)
  		{
  			uint32 fenceMemValue = _swapEndianU32(*fencePtr);
-@@ -535,6 +555,18 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+@@ -535,6 +578,18 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
  			LatteTiming_HandleTimedVsync();
  			LatteAsyncCommands_checkAndExecute();
  		}
@@ -2271,7 +2370,7 @@ index 2bd0810..5287872 100644
  		performanceMonitor.gpuTime_fenceTime.endMeasuring();
  	}
  	else
-@@ -633,6 +665,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -633,6 +688,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait
  		LatteCP_signalEnterWait();
@@ -2279,7 +2378,7 @@ index 2bd0810..5287872 100644
  		size_t loopCount = 0;
  		while (true)
  		{
-@@ -647,6 +680,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -647,6 +703,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  			if (semaphoreData->compare_exchange_strong(oldVal, oldVal - 1))
  				break;
  		}
@@ -2287,7 +2386,7 @@ index 2bd0810..5287872 100644
  	}
  	else
  	{
-@@ -963,6 +997,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -963,6 +1020,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  	MPTR reserved1 = LatteReadCMD(); // reserved
  	// wait for flip
  	uint32 currentFlipCount = LatteGPUState.flipCounter;
@@ -2295,7 +2394,7 @@ index 2bd0810..5287872 100644
  	while (true)
  	{
  		_mm_pause();
-@@ -974,6 +1009,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -974,6 +1032,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  		LatteTiming_HandleTimedVsync();
  		std::this_thread::yield();
  	}
@@ -2303,7 +2402,7 @@ index 2bd0810..5287872 100644
  	return cmd;
  }
  
-@@ -1196,6 +1232,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
+@@ -1196,6 +1255,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
  				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
  				LatteCMDPtr cmdData = cmd;
  				cmd += nWords;
@@ -2632,6 +2731,74 @@ index 19df085..3e802be 100644
  				uint32 symbolSectionMPTR = memory_getVirtualOffsetFromPointer(symbolSectionAddress);
  				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection.virtualAddress;
  				sym->symbolAddress = (symbolSectionMPTR + symbolRelativeAddress);
+diff --git a/src/Cafe/OS/libs/TCL/TCL.cpp b/src/Cafe/OS/libs/TCL/TCL.cpp
+index d5ac311..1b3bc6a 100644
+--- a/src/Cafe/OS/libs/TCL/TCL.cpp
++++ b/src/Cafe/OS/libs/TCL/TCL.cpp
+@@ -3,6 +3,9 @@
+ #include "HW/Latte/Core/LattePM4.h"
+ #include "OS/libs/coreinit/coreinit_Time.h"
+ #include "Common/CafeStaticVar.h"
++#ifdef __EMSCRIPTEN__
++#include <emscripten/threading.h>
++#endif
+ 
+ namespace TCL
+ {
+@@ -73,6 +76,31 @@ namespace TCL
+ 	std::atomic<uint32> tclRingBufferA_readIndex{0};
+ 	std::atomic<uint32> tclRingBufferA_writeIndex{0};
+ 
++#ifdef __EMSCRIPTEN__
++	// the GPU thread sleeps on this word instead of spinning (burned a whole core)
++	std::atomic<uint32> tclRingWakeCounter{0};
++	std::atomic<uint32> tclRingWaiters{0};
++
++	void TCLGPUWake()
++	{
++		tclRingWakeCounter.fetch_add(1, std::memory_order::release);
++		if (tclRingWaiters.load(std::memory_order::acquire))
++			emscripten_futex_wake((volatile void*)&tclRingWakeCounter, 0x7FFFFFFF);
++	}
++
++	void TCLGPUWaitForRBWord(double maxMs)
++	{
++		uint32 counter = tclRingWakeCounter.load(std::memory_order::acquire);
++		tclRingWaiters.fetch_add(1, std::memory_order::acq_rel);
++		if (tclRingBufferA_readIndex.load(std::memory_order::relaxed) == tclRingBufferA_writeIndex.load(std::memory_order::acquire))
++			emscripten_futex_wait((volatile void*)&tclRingWakeCounter, counter, maxMs);
++		tclRingWaiters.fetch_sub(1, std::memory_order::acq_rel);
++	}
++#else
++	void TCLGPUWake() {}
++	void TCLGPUWaitForRBWord(double maxMs) { std::this_thread::yield(); }
++#endif
++
+ 	// GPU code calls this to grab the next command word
+ 	bool TCLGPUReadRBWord(uint32& cmdWord)
+ 	{
+@@ -115,6 +143,7 @@ namespace TCL
+ 		}
+ 
+ 		tclRingBufferA_writeIndex.store(writeIndex, std::memory_order::release);
++		TCLGPUWake();
+ 	}
+ 
+ 	#define EVENT_TYPE_TS		5
+diff --git a/src/Cafe/OS/libs/TCL/TCL.h b/src/Cafe/OS/libs/TCL/TCL.h
+index b2be915..fd51b35 100644
+--- a/src/Cafe/OS/libs/TCL/TCL.h
++++ b/src/Cafe/OS/libs/TCL/TCL.h
+@@ -20,6 +20,9 @@ namespace TCL
+ 
+ 	// called from Latte code
+ 	bool TCLGPUReadRBWord(uint32& cmdWord);
++	// web: block the GPU thread until new ring data (or a wake) arrives, at most maxMs
++	void TCLGPUWaitForRBWord(double maxMs);
++	void TCLGPUWake();
+ 	void TCLGPUNotifyNewRetirementTimestamp();
+ 
+ 	COSModule* GetModule();
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp b/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp
 index e22c3eb..3996eba 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_FG.cpp
@@ -2667,7 +2834,7 @@ index 80ec212..ae9dfb1 100644
  			if (flushDC)
  				LatteBufferCache_notifyDCFlush(dst.GetMPTR(), size);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
-index bb31077..23b2631 100644
+index bb31077..3aaea60 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 @@ -2,6 +2,8 @@
@@ -2679,7 +2846,7 @@ index bb31077..23b2631 100644
  
  #if BOOST_OS_WINDOWS
  #include <synchapi.h>
-@@ -11,10 +13,81 @@ CRITICAL_SECTION s_csSchedulerLock;
+@@ -11,10 +13,90 @@ CRITICAL_SECTION s_csSchedulerLock;
  pthread_mutex_t s_ptmSchedulerLock;
  #endif
  
@@ -2691,6 +2858,7 @@ index bb31077..23b2631 100644
 +static std::atomic<uint32> s_schedLongPrinted{0};
 +thread_local bool t_webIsGpuThread = false;
 +std::atomic<uint64> g_webSchedGpuWaitUs{0};
++std::atomic<uint64> g_webSchedWaitUsAll{0}, g_webSchedContended{0}; // all threads: time spent waiting for the lock
 +static bool WebSchedProf() { static const bool s_on = getenv("CEMU_WEB_PROF") != nullptr; return s_on; }
 +static inline void WebSchedLockAcquired() { if (WebSchedProf()) s_schedLockAt = emscripten_get_now(); }
 +static inline void WebSchedLockReleasing()
@@ -2734,6 +2902,14 @@ index bb31077..23b2631 100644
 +	double spinStart = 0;
 +	const bool gpuProf = t_webIsGpuThread && WebSchedProf();
 +	const double gpuWait0 = gpuProf ? emscripten_get_now() : 0.0;
++	if (pthread_mutex_trylock(&s_ptmSchedulerLock) == 0)
++	{
++		WebSchedLockAcquired();
++		s_schedulerLockCount++;
++		return;
++	}
++	const double waitStart = emscripten_get_now();
++	struct WaitAcc { double t0; ~WaitAcc() { g_webSchedWaitUsAll.fetch_add((uint64)((emscripten_get_now() - t0) * 1000.0), std::memory_order_relaxed); g_webSchedContended.fetch_add(1, std::memory_order_relaxed); } } _waitAcc{waitStart};
 +	for (uint32 i = 0;; i++)
 +	{
 +		if (pthread_mutex_trylock(&s_ptmSchedulerLock) == 0)
@@ -2761,7 +2937,7 @@ index bb31077..23b2631 100644
  #else
  	pthread_mutex_lock(&s_ptmSchedulerLock);
  #endif
-@@ -37,6 +110,7 @@ bool __OSTryLockScheduler(void* obj)
+@@ -37,6 +119,7 @@ bool __OSTryLockScheduler(void* obj)
  #endif
  	if (r)
  	{
@@ -2769,7 +2945,7 @@ index bb31077..23b2631 100644
  		s_schedulerLockCount++;
  		return true;
  	}
-@@ -50,6 +124,7 @@ void __OSUnlockScheduler(void* obj)
+@@ -50,6 +133,7 @@ void __OSUnlockScheduler(void* obj)
  #if BOOST_OS_WINDOWS
  	LeaveCriticalSection(&s_csSchedulerLock);
  #else
@@ -2777,7 +2953,7 @@ index bb31077..23b2631 100644
  	pthread_mutex_unlock(&s_ptmSchedulerLock);
  #endif
  }
-@@ -112,7 +187,12 @@ namespace coreinit
+@@ -112,7 +196,12 @@ namespace coreinit
  #else
  		pthread_mutexattr_t ma;
  		pthread_mutexattr_init(&ma);
@@ -2791,10 +2967,20 @@ index bb31077..23b2631 100644
  #endif
  		cafeExportRegister("coreinit", __OSLockScheduler, LogType::Placeholder);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-index 08b93b1..fb9aedf 100644
+index 08b93b1..10b2c2f 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-@@ -13,6 +13,9 @@
+@@ -2,6 +2,9 @@
+ #include "Cafe/HW/Espresso/PPCCallback.h"
+ #include "Cafe/OS/RPL/rpl.h"
+ #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
+ #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
+ #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
+ #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
+@@ -13,6 +16,9 @@
  #include "util/helpers/Semaphore.h"
  #include "util/helpers/ConcurrentQueue.h"
  #include "util/Fiber/Fiber.h"
@@ -2804,7 +2990,7 @@ index 08b93b1..fb9aedf 100644
  
  #include "util/helpers/helpers.h"
  
-@@ -73,6 +76,8 @@ namespace coreinit
+@@ -73,6 +79,8 @@ namespace coreinit
  
  	thread_local uint32 t_assignedCoreIndex;
  	thread_local Fiber* t_schedulerFiber;
@@ -2813,7 +2999,39 @@ index 08b93b1..fb9aedf 100644
  
  	struct OSHostThread
  	{
-@@ -1118,6 +1123,9 @@ namespace coreinit
+@@ -631,8 +639,31 @@ namespace coreinit
+ 		OSExitThread(exitCode);
+ 	}
+ 
++	void __OSCheckSystemEvents();
++
+ 	void OSYieldThread()
+ 	{
++#ifdef __EMSCRIPTEN__
++		// Fast path: games spin on OSYieldThread (BotW ~100k calls/s). Every guest thread is its own pthread here, so the
++		// regular path costs two futex handoffs on the main core (to the idle loop fiber and back) just to find out that
++		// the yielding thread is still the best candidate. If no other ready thread on this core has the same or a
++		// better priority, the result is the same without switching: only the main core's system event check is kept.
++		static const bool s_noFastYield = getenv("CEMU_WEB_NO_FAST_YIELD") != nullptr;
++		if (g_isMulticoreMode && !s_noFastYield)
++		{
++			const uint32 coreIndex = t_assignedCoreIndex;
++			if (coreIndex == 1)
++				__OSCheckSystemEvents();
++			__OSLockScheduler();
++			OSThread_t* cur = OSGetCurrentThread();
++			bool mustSwitch = cur->requestFlags != OSThread_t::REQUEST_FLAG_BIT::REQUEST_FLAG_NONE;
++			for (OSThread_t* t = g_coreRunQueue.GetPtr()[coreIndex].head.GetPtr(); t && !mustSwitch; t = t->linkRun[coreIndex].next.GetPtr())
++				mustSwitch = t != cur && t->effectivePriority <= cur->effectivePriority;
++			__OSUnlockScheduler();
++			if (!mustSwitch)
++				return;
++		}
++#endif
+ 		PPCCore_switchToScheduler();
+ 	}
+ 
+@@ -1118,6 +1149,9 @@ namespace coreinit
  		else
  			executedCycles -= hCPU->skippedCycles;
  		thread->totalCycles += (uint64)executedCycles;
@@ -2823,7 +3041,43 @@ index 08b93b1..fb9aedf 100644
  		// store context and set current thread to null
  		__OSThreadStoreContext(hCPU, thread);
  		OSSetCurrentThread(OSGetCoreId(), nullptr);
-@@ -1339,7 +1347,7 @@ namespace coreinit
+@@ -1245,12 +1279,25 @@ namespace coreinit
+ 		}
+ 	}
+ 
++#ifdef __EMSCRIPTEN__
++	// per guest thread run time (us), guarded by the scheduler lock; read via WebGetGuestThreadBusy()
++	static std::unordered_map<OSThread_t*, std::pair<uint64, uint64>> s_webThreadRun; // thread -> (accumulated us, run start us)
++	static uint64 WebNowUs() { return (uint64)(emscripten_get_now() * 1000.0); }
++#endif
+ 	void __OSThreadSwitchToNext()
+ 	{
+ 		cemu_assert_debug(__OSHasSchedulerLock());
+ 
+ 		OSHostThread* hostThread = (OSHostThread*)Fiber::GetFiberPrivateData();
+         cemu_assert_debug(hostThread);
++#ifdef __EMSCRIPTEN__
++		{
++			auto& r = s_webThreadRun[hostThread->m_thread];
++			if (r.second)
++				r.first += WebNowUs() - r.second;
++			r.second = 0;
++		}
++#endif
+ 
+ 		//if (ppcInterpreterCurrentInstance)
+ 		//	debug_printf("Core %d store thread %08x (t = %d)\n", hostThread->ppcInstance.sprNew.UPIR, memory_getVirtualOffsetFromPointer(hostThread->thread), t_assignedCoreIndex);
+@@ -1297,6 +1344,9 @@ namespace coreinit
+ 		cemu_assert_debug(g_isMulticoreMode == false || hostThread->selectedCore == t_assignedCoreIndex);
+ 
+ 		// received next time slice, load self again
++#ifdef __EMSCRIPTEN__
++		s_webThreadRun[hostThread->m_thread].second = WebNowUs();
++#endif
+ 		__OSLoadThread(hostThread->m_thread, &hostThread->ppcInstance, hostThread->selectedCore);
+ 		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
+ 	}
+@@ -1339,7 +1389,7 @@ namespace coreinit
  		}
  	}
  
@@ -2832,7 +3086,7 @@ index 08b93b1..fb9aedf 100644
  	#include <unistd.h>
  	#include <sys/prctl.h>
  
-@@ -1360,7 +1368,7 @@ namespace coreinit
+@@ -1360,7 +1410,7 @@ namespace coreinit
  
  		ConfigureHostFloatingPointEnvironment();
  
@@ -2841,7 +3095,7 @@ index 08b93b1..fb9aedf 100644
  		if (g_gdbstub)
  		{
  			// need to allow the GDBStub to attach to our thread
-@@ -1426,7 +1434,7 @@ namespace coreinit
+@@ -1426,7 +1476,7 @@ namespace coreinit
  			threadItr.join();
  		sSchedulerThreads.clear();
  		g_schedulerThreadHandles.clear();
@@ -2850,7 +3104,7 @@ index 08b93b1..fb9aedf 100644
  		{
  			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
  			g_schedulerThreadIds.clear();
-@@ -1638,3 +1646,53 @@ namespace coreinit
+@@ -1638,3 +1688,78 @@ namespace coreinit
  		__OSInitTerminatorThreads();
  	}
  }
@@ -2902,6 +3156,31 @@ index 08b93b1..fb9aedf 100644
 +		OSThread_t* t = coreinit::__currentCoreThread[i];
 +		fprintf(stderr, "  core%d running: %08x\n", i, t ? memory_getVirtualOffsetFromPointer(t) : 0);
 +	}
++}
++#endif
++
++#ifdef __EMSCRIPTEN__
++// "name=ms/s" of the busiest guest threads since the last call (time between being scheduled in and switching out)
++std::string WebGetGuestThreadBusy()
++{
++	static std::unordered_map<OSThread_t*, uint64> s_last;
++	std::vector<std::pair<uint64, std::string>> v;
++	__OSLockScheduler();
++	uint64 now = coreinit::WebNowUs();
++	for (auto& [t, r] : coreinit::s_webThreadRun)
++	{
++		uint64 total = r.first + (r.second ? now - r.second : 0);
++		uint64 d = total - s_last[t];
++		s_last[t] = total;
++		const char* name = t->threadName ? t->threadName.GetPtr() : nullptr;
++		v.emplace_back(d, fmt::format("{}@{:08x}", name ? name : "?", memory_getVirtualOffsetFromPointer(t)));
++	}
++	__OSUnlockScheduler();
++	std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
++	std::string out;
++	for (size_t i = 0; i < v.size() && i < 8; i++)
++		out += fmt::format(" {}={:.0f}", v[i].second, v[i].first / 1000.0);
++	return out;
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Event.cpp b/src/Cafe/OS/libs/gx2/GX2_Event.cpp
