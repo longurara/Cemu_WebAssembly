@@ -133,9 +133,18 @@
 </header>
 
 <main id="libraryView">
-  <div class="import-progress" id="importBox" hidden>
-    <div class="import-text" id="importStatus"></div>
-    <progress id="progress" value="0" max="1"></progress>
+  <div class="lib-banners">
+    <div class="perm-banner" id="localPermBanner" hidden>
+      <div class="perm-text" id="localPermText"></div>
+      <div class="perm-actions">
+        <button class="win-btn sm primary" id="localPermGrant" data-i18n="local.grantBtn"></button>
+        <button class="win-btn sm" id="localPermClear" data-i18n="local.clearBtn"></button>
+      </div>
+    </div>
+    <div class="import-progress" id="importBox" hidden>
+      <div class="import-text" id="importStatus"></div>
+      <progress id="progress" value="0" max="1"></progress>
+    </div>
   </div>
   <div class="table-wrap" id="listWrap">
     <table class="game-list">
@@ -283,6 +292,13 @@
       </fieldset>
       <fieldset>
         <legend data-i18n="set.sources"></legend>
+        <label class="row"><span data-i18n="set.loadMode"></span>
+          <select data-set="loadMode">
+            <option value="ask" data-i18n="set.loadMode.ask"></option>
+            <option value="direct" data-i18n="set.loadMode.direct"></option>
+            <option value="opfs" data-i18n="set.loadMode.opfs"></option>
+          </select>
+        </label>
         <label class="chk"><input type="checkbox" data-set="httpSource"> <span data-i18n="set.httpSource"></span></label>
         <label class="chk"><input type="checkbox" data-set="confirmStop"> <span data-i18n="set.confirmStop"></span></label>
       </fieldset>
@@ -667,6 +683,36 @@
     <button class="win-btn" id="tmClearAllCache"><i data-icon="trash"></i><span data-i18n="tm.clearAllCache"></span></button>
     <span class="spacer"></span>
     <button class="win-btn primary" data-close data-i18n="dlg.close"></button>
+  </div>
+</dialog>
+
+<!-- Load Mode Choice dialog (Direct zero-copy vs OPFS copy) -->
+<dialog id="loadModeDlg" class="settings">
+  <div class="dlg-title"><i data-icon="folder"></i><span id="loadModeTitle" data-i18n="loadMode.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="dlg-body">
+    <p class="muted" id="loadModeDesc" data-i18n="loadMode.desc"></p>
+    <div class="mode-choices">
+      <button type="button" class="mode-card recommended" id="loadModeDirect">
+        <div class="mode-card-head">
+          <i data-icon="zap"></i>
+          <strong data-i18n="loadMode.directTitle"></strong>
+          <span class="local-badge" data-i18n="loadMode.recommended"></span>
+        </div>
+        <div class="muted mode-card-desc" data-i18n="loadMode.directDesc"></div>
+      </button>
+      <button type="button" class="mode-card" id="loadModeOpfs">
+        <div class="mode-card-head">
+          <i data-icon="database"></i>
+          <strong data-i18n="loadMode.opfsTitle"></strong>
+        </div>
+        <div class="muted mode-card-desc" data-i18n="loadMode.opfsDesc"></div>
+      </button>
+    </div>
+    <label class="chk" style="margin-top:10px"><input type="checkbox" id="loadModeRemember"> <span data-i18n="loadMode.remember"></span></label>
+  </div>
+  <div class="dialog-actions">
+    <span class="spacer"></span>
+    <button class="win-btn" data-close data-i18n="dlg.cancel"></button>
   </div>
 </dialog>
 

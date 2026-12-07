@@ -1,6 +1,8 @@
-// Game library: titles imported into the origin private file system (OPFS) and titles served over
-// HTTP (dev server /rom). Supports both extracted folders (code/ content/ meta/) and .wua archives.
+// Game library: titles mounted directly from local disk (/local/ Service Worker, zero-copy),
+// titles imported into OPFS, and titles served over HTTP (dev server /rom).
+// Supports both extracted folders (code/ content/ meta/) and .wua archives.
 import { openWuaFromFile, openWuaFromUrl } from "./wua.js";
+import { getMountPermissionSummary, removeLocalMount } from "./localfs.js";
 
 async function opfsRoot() {
   return navigator.storage.getDirectory();
@@ -33,12 +35,173 @@ function expandWuaEntries(archive, info) {
     wuaVersion: t.version,
     wuaKind: t.kind,
     source: info.source,
+    mountId: info.mountId || null,
     launchPath: info.launchPath,
     gameUrl: info.gameUrl,
     fileSize: info.fileSize,
     read: (rel) => archive.readFile(`${t.subPath}/${rel}`),
     remove: info.remove,
   }));
+}
+
+async function hasMetaXml(dirHandle) {
+  try {
+    const meta = await dirHandle.getDirectoryHandle("meta");
+    await meta.getFileHandle("meta.xml");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function listLocalTitles() {
+  const out = [];
+  const wuaTasks = [];
+  const { granted } = await getMountPermissionSummary();
+
+  for (const m of granted) {
+    if (!m.handle) continue;
+    const removeFn = async () => {
+      await removeLocalMount(m.id);
+    };
+
+    if (m.kind === "file") {
+      if (!/\.wua$/i.test(m.name)) continue;
+      wuaTasks.push(
+        (async () => {
+          try {
+            const file = await m.handle.getFile();
+            const archive = await openWuaFromFile(file);
+            return expandWuaEntries(archive, {
+              folder: m.name,
+              source: "local",
+              mountId: m.id,
+              launchPath: `/game/${m.name}`,
+              gameUrl: "/local",
+              fileSize: file.size,
+              remove: removeFn,
+            });
+          } catch {
+            return [];
+          }
+        })()
+      );
+      continue;
+    }
+
+    if (m.kind !== "directory") continue;
+
+    // Single unpacked game folder (e.g., MARIO KART 8 [Game] [000500001010ec00])
+    if (m.prefix) {
+      out.push({
+        folder: m.name,
+        format: "dir",
+        source: "local",
+        mountId: m.id,
+        launchPath: `/game/${m.name}`,
+        gameUrl: "/local",
+        read: (rel) => opfsReadFile(m.handle, rel),
+        remove: removeFn,
+      });
+      continue;
+    }
+
+    // Parent folder containing multiple unpacked game folders, .wua files, and/or mlc01
+    try {
+      for await (const [childName, child] of m.handle.entries()) {
+        if (child.kind === "file" && /\.wua$/i.test(childName)) {
+          wuaTasks.push(
+            (async () => {
+              try {
+                const file = await child.getFile();
+                const archive = await openWuaFromFile(file);
+                return expandWuaEntries(archive, {
+                  folder: childName,
+                  source: "local",
+                  mountId: m.id,
+                  launchPath: `/game/${childName}`,
+                  gameUrl: "/local",
+                  fileSize: file.size,
+                  remove: removeFn,
+                });
+              } catch {
+                return [];
+              }
+            })()
+          );
+        } else if (child.kind === "directory") {
+          if (childName.toLowerCase() === "mlc01") {
+            // Check for Wii U Menu inside mlc01/sys/title/00050010/10040[012]00
+            for (const menuLow of ["10040000", "10040100", "10040200"]) {
+              try {
+                const sys = await child.getDirectoryHandle("sys");
+                const titleDir = await sys.getDirectoryHandle("title");
+                const hi = await titleDir.getDirectoryHandle("00050010");
+                const lo = await hi.getDirectoryHandle(menuLow);
+                if (await hasMetaXml(lo)) {
+                  const sub = `${childName}/sys/title/00050010/${menuLow}`;
+                  out.push({
+                    folder: sub,
+                    format: "dir",
+                    source: "local",
+                    mountId: m.id,
+                    launchPath: `/game/${sub}`,
+                    gameUrl: "/local",
+                    read: (rel) => opfsReadFile(lo, rel),
+                    remove: removeFn,
+                  });
+                }
+              } catch {}
+            }
+            continue;
+          }
+          if (await hasMetaXml(child)) {
+            out.push({
+              folder: childName,
+              format: "dir",
+              source: "local",
+              mountId: m.id,
+              launchPath: `/game/${childName}`,
+              gameUrl: "/local",
+              read: (rel) => opfsReadFile(child, rel),
+              remove: removeFn,
+            });
+          } else {
+            // Also scan 1 level deeper for .wua files inside a subfolder
+            try {
+              for await (const [subName, subHandle] of child.entries()) {
+                if (subHandle.kind === "file" && /\.wua$/i.test(subName)) {
+                  wuaTasks.push(
+                    (async () => {
+                      try {
+                        const file = await subHandle.getFile();
+                        const archive = await openWuaFromFile(file);
+                        return expandWuaEntries(archive, {
+                          folder: subName,
+                          source: "local",
+                          mountId: m.id,
+                          launchPath: `/game/${childName}/${subName}`,
+                          gameUrl: "/local",
+                          fileSize: file.size,
+                          remove: removeFn,
+                        });
+                      } catch {
+                        return [];
+                      }
+                    })()
+                  );
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const wuaLists = await Promise.all(wuaTasks);
+  for (const list of wuaLists) out.push(...list);
+  return out;
 }
 
 async function listOpfsTitles() {
@@ -71,6 +234,21 @@ async function listOpfsTitles() {
       continue;
     }
     if (group.kind !== "directory") continue;
+    // Support single game folders imported directly into /opfs/games/<GameFolder>/(meta/meta.xml)
+    if (await hasMetaXml(group)) {
+      out.push({
+        folder: groupName,
+        format: "dir",
+        source: "opfs",
+        launchPath: `/opfs/games/${groupName}`,
+        gameUrl: null,
+        read: (rel) => opfsReadFile(group, rel),
+        remove: async () => {
+          await games.removeEntry(groupName, { recursive: true });
+        },
+      });
+      continue;
+    }
     for await (const [titleName, title] of group.entries()) {
       if (title.kind === "file" && /\.wua$/i.test(titleName)) {
         wuaTasks.push(
@@ -242,7 +420,7 @@ function decodeTga(buf) {
 // Groups base game + update + DLC by the low half of the title id.
 // meta.xml of updates/DLC carries the base title id; code/app.xml (or WUA title folder name) has the real one.
 export async function buildLibrary({ httpBase = "/rom", includeHttp = true } = {}) {
-  const entries = await listOpfsTitles();
+  const entries = [...(await listLocalTitles()), ...(await listOpfsTitles())];
   if (includeHttp) entries.push(...(await listHttpTitles(httpBase)));
   const metas = await Promise.all(
     entries.map(async (e) => {

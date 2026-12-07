@@ -4,6 +4,12 @@
 import { CemuAudioOutput } from "./audio.js";
 import { CemuNetBridge } from "./net.js";
 import { buildLibrary, collectPicked, importFiles, importWuaFiles, regionName } from "./library.js";
+import { openWuaFromFile } from "./wua.js";
+import {
+  ensureLocalSwReady, supportsDirectMount, addLocalDirectoryMount, addLocalFileMount,
+  clearAllLocalMounts, getMountPermissionSummary, requestPermissionForMounts,
+  ensureMountGrantedById, rebuildLocalListingCache,
+} from "./localfs.js";
 import { t, applyI18n, getLang, setLang, LANGUAGES, CONSOLE_LANGUAGES } from "./i18n.js";
 import { icon, applyIcons } from "./icons.js";
 import {
@@ -23,12 +29,15 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 
 // ---------- settings ----------
 
+const isLocalDevHost = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+
 const DEFAULTS = {
   theme: "dark",
   view: "list",
   sortKey: "name",
   sortDesc: false,
-  httpSource: true,
+  httpSource: isLocalDevHost,
+  loadMode: "ask", // "ask" | "direct" | "opfs"
   confirmStop: true,
   fullscreenMenubar: true,
   saveScreenshot: true,
@@ -72,7 +81,12 @@ const DEFAULTS = {
   upsideDown: false,
   logFlagsHex: "0",
 };
-const settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem("cemu.settings") || "{}") };
+const rawSavedSettings = JSON.parse(localStorage.getItem("cemu.settings") || "{}");
+const settings = { ...DEFAULTS, ...rawSavedSettings };
+// Migrate old default httpSource=true on non-localhost static hosts so /rom/?list doesn't spam 404s
+if (!isLocalDevHost && rawSavedSettings.loadMode === undefined && rawSavedSettings.httpSource === true) {
+  settings.httpSource = false;
+}
 if (localStorage.getItem("cemu.nojit") === "1") settings.jit = false;
 if (localStorage.getItem("cemu.perfOverlay") === "1" && settings.overlayPos === "off") settings.overlayPos = "tl";
 
@@ -265,7 +279,12 @@ function renderLibrary() {
       badge.textContent = "WUA";
       nameCell.append(badge);
     }
-    if (g.source === "http") {
+    if (g.source === "local") {
+      const badge = document.createElement("span");
+      badge.className = "local-badge";
+      badge.textContent = t("fromLocal");
+      nameCell.append(badge);
+    } else if (g.source === "http") {
       const src = document.createElement("span");
       src.className = "src";
       src.textContent = t("fromServer");
@@ -317,15 +336,49 @@ function renderRecent() {
   }
 }
 
+let pendingPermMounts = [];
+
+async function updateLocalPermBanner() {
+  const banner = $("localPermBanner");
+  if (!banner) return;
+  try {
+    const { needsPermission } = await getMountPermissionSummary();
+    pendingPermMounts = needsPermission;
+    if (!needsPermission.length || running) {
+      banner.hidden = true;
+      return;
+    }
+    const names = needsPermission.map((m) => m.name).slice(0, 3).join(", ") +
+      (needsPermission.length > 3 ? ` (+${needsPermission.length - 3})` : "");
+    $("localPermText").textContent = t("local.permNeed", { n: needsPermission.length, names });
+    banner.hidden = false;
+  } catch {
+    banner.hidden = true;
+  }
+}
+
+$("localPermGrant")?.addEventListener("click", async () => {
+  if (!pendingPermMounts.length) return;
+  await requestPermissionForMounts(pendingPermMounts);
+  await refreshGames();
+});
+
+$("localPermClear")?.addEventListener("click", async () => {
+  await clearAllLocalMounts();
+  await refreshGames();
+});
+
 async function refreshGames() {
   if (running) return;
   setStatus("status.scanning");
   try {
-    library = await buildLibrary({ httpBase: query.get("gameurl") || "/rom", includeHttp: settings.httpSource });
+    const includeHttp = settings.httpSource || query.has("gameurl");
+    library = await buildLibrary({ httpBase: query.get("gameurl") || "/rom", includeHttp });
   } catch (e) {
     log("game scan failed: " + e);
     library = [];
   }
+  await updateLocalPermBanner();
   renderLibrary();
 }
 
@@ -350,7 +403,10 @@ function openContextMenu(g, x, y) {
   ctxGame = g;
   const m = $("ctxMenu");
   $("ctxFav").innerHTML = tdata(g.titleId).fav ? icon("check") : "";
-  $("ctxRemove").disabled = g.source !== "opfs";
+  const canRemove = g.source === "opfs" || g.source === "local";
+  $("ctxRemove").disabled = !canRemove;
+  const rmSpan = $("ctxRemove").querySelector("span");
+  if (rmSpan) rmSpan.textContent = g.source === "local" ? t("ctx.unlink") : t("ctx.remove");
   $("ctxStyleList").innerHTML = check(settings.view === "list");
   $("ctxStyleIcons").innerHTML = check(settings.view === "icons");
   $("ctxStyleSmall").innerHTML = check(settings.view === "small");
@@ -426,6 +482,23 @@ $("ctxMenu").addEventListener("click", async (e) => {
       renderLibrary();
       break;
     case "remove": {
+      if (g.source === "local") {
+        const rawParts = [g.base, g.update, g.dlc].filter((p) => p && p.e.source === "local");
+        const unique = [];
+        const seenMounts = new Set();
+        for (const p of rawParts) {
+          const id = p.e.mountId || p.e.launchPath;
+          if (!seenMounts.has(id)) {
+            seenMounts.add(id);
+            unique.push(p);
+          }
+        }
+        if (!confirm(t("remove.confirmLocal", { name: displayName(g) }))) break;
+        for (const p of unique) await p.e.remove();
+        await refreshGames();
+        setStatus("status.removed", { name: displayName(g) });
+        break;
+      }
       const rawParts = [g.base, g.update, g.dlc].filter((p) => p && p.e.source === "opfs");
       const unique = [];
       const seenPaths = new Set();
@@ -465,7 +538,52 @@ function setProgress(done, total, text) {
   $("importStatus").textContent = text || "";
 }
 
-async function importFolder() {
+function promptLoadMode(onChoose) {
+  const dlg = $("loadModeDlg");
+  $("loadModeRemember").checked = false;
+  const pick = (mode) => {
+    if ($("loadModeRemember").checked) {
+      settings.loadMode = mode;
+      saveSettings();
+    }
+    dlg.close();
+    // Call synchronously inside this click handler to preserve Chrome File Picker user-activation
+    onChoose(mode);
+  };
+  $("loadModeDirect").onclick = () => pick("direct");
+  $("loadModeOpfs").onclick = () => pick("opfs");
+  dlg.showModal();
+}
+
+async function mountFolderDirectHandle(handle) {
+  setProgress(0, 0, t("import.reading"));
+  try {
+    await addLocalDirectoryMount(handle);
+    log(`direct-link folder: ${handle.name} (0 MB copied)`);
+  } finally {
+    setProgress(0, 0, "");
+  }
+  await refreshGames();
+  setStatus("status.linked", { name: handle.name });
+}
+
+async function copyFolderToOpfsHandle(handle) {
+  setProgress(0, 0, t("import.reading"));
+  try {
+    const files = await collectPicked(handle);
+    log(`import ${handle.name}: ${files.length} files`);
+    const total = await importFiles(handle.name, files, (done, all, mbps, path) =>
+      setProgress(done, all, t("import.progress", { done: (done / 1e9).toFixed(2), total: (all / 1e9).toFixed(2), mbps: mbps.toFixed(0), path }))
+    );
+    setProgress(0, 0, "");
+    await refreshGames();
+    setStatus("status.imported", { name: handle.name, gb: (total / 1e9).toFixed(2) });
+  } finally {
+    setProgress(0, 0, "");
+  }
+}
+
+async function pickFolderWithMode(mode) {
   if (running) return;
   if (!window.showDirectoryPicker) {
     showDialog(t("import.unsupportedTitle"), `<p>${esc(t("import.unsupported"))}</p>`);
@@ -477,22 +595,106 @@ async function importFolder() {
   } catch {
     return;
   }
-  setProgress(0, 0, t("import.reading"));
-  const files = await collectPicked(handle);
-  log(`import ${handle.name}: ${files.length} files`);
-  const total = await importFiles(handle.name, files, (done, all, mbps, path) =>
-    setProgress(done, all, t("import.progress", { done: (done / 1e9).toFixed(2), total: (all / 1e9).toFixed(2), mbps: mbps.toFixed(0), path }))
-  );
-  setProgress(0, 0, "");
-  await refreshGames();
-  setStatus("status.imported", { name: handle.name, gb: (total / 1e9).toFixed(2) });
+  if (mode === "direct") await mountFolderDirectHandle(handle);
+  else await copyFolderToOpfsHandle(handle);
+}
+
+function importFolder() {
+  if (running) return;
+  if (!window.showDirectoryPicker) {
+    showDialog(t("import.unsupportedTitle"), `<p>${esc(t("import.unsupported"))}</p>`);
+    return;
+  }
+  if (settings.loadMode === "direct" && supportsDirectMount()) {
+    pickFolderWithMode("direct");
+  } else if (settings.loadMode === "opfs" || !supportsDirectMount()) {
+    pickFolderWithMode("opfs");
+  } else {
+    promptLoadMode((mode) => pickFolderWithMode(mode));
+  }
 }
 
 let importingWua = false;
 
+async function mountWuaDirectHandles(handles) {
+  if (running || importingWua || !handles.length) return;
+  importingWua = true;
+  try {
+    setProgress(0, 0, t("import.validatingWua"));
+    const linked = [];
+    const errors = [];
+    for (const fh of handles) {
+      if (!/\.wua$/i.test(fh.name)) {
+        errors.push({ name: fh.name, reason: "ext" });
+        continue;
+      }
+      try {
+        const file = await fh.getFile();
+        const archive = await openWuaFromFile(file);
+        if (!archive) {
+          errors.push({ name: fh.name, reason: "invalid" });
+          continue;
+        }
+        if (!archive.listTitles().length) {
+          errors.push({ name: fh.name, reason: "empty" });
+          continue;
+        }
+        await addLocalFileMount(fh);
+        linked.push(fh.name);
+      } catch (err) {
+        errors.push({ name: fh.name, reason: String(err?.message || err) });
+      }
+    }
+    setProgress(0, 0, "");
+    if (linked.length) {
+      const names = linked.join(", ");
+      log(`direct-link wua: ${names} (0 MB copied)`);
+      await refreshGames();
+      setStatus("status.linked", { name: names });
+    }
+    if (errors.length) {
+      const lines = errors.map((e) => {
+        if (e.reason === "invalid") return t("import.wuaInvalid", { name: e.name });
+        if (e.reason === "empty") return t("import.wuaEmpty", { name: e.name });
+        if (e.reason === "ext") return t("import.wuaExt", { name: e.name });
+        return `${e.name}: ${e.reason}`;
+      });
+      showDialog(t("import.wuaErrTitle"), lines.map((l) => `<p>${esc(l)}</p>`).join(""));
+    }
+  } finally {
+    setProgress(0, 0, "");
+    importingWua = false;
+  }
+}
+
+async function pickWuaDirect() {
+  if (running || importingWua) return;
+  if (typeof window.showOpenFilePicker !== "function") {
+    $("wuaFileInput").click();
+    return;
+  }
+  let handles;
+  try {
+    handles = await window.showOpenFilePicker({
+      multiple: true,
+      types: [{ description: "Wii U Archive (.wua)", accept: { "application/octet-stream": [".wua"] } }],
+    });
+  } catch {
+    return;
+  }
+  if (handles && handles.length) await mountWuaDirectHandles(handles);
+}
+
 function importWua() {
   if (running || importingWua) return;
-  $("wuaFileInput").click();
+  const canDirect = typeof window.showOpenFilePicker === "function" && supportsDirectMount();
+  if (settings.loadMode === "direct" && canDirect) {
+    pickWuaDirect();
+  } else if (settings.loadMode === "opfs" || !canDirect) {
+    $("wuaFileInput").click();
+  } else {
+    promptLoadMode((mode) => (mode === "direct" ? pickWuaDirect() : $("wuaFileInput").click()));
+  }
 }
 
 async function handleWuaImport(fileList) {
@@ -567,13 +769,40 @@ $("wuaFileInput").onchange = (e) => {
     depth = Math.max(0, depth - 1);
     if (depth === 0) overlay.hidden = true;
   });
-  view.addEventListener("drop", (e) => {
+  view.addEventListener("drop", async (e) => {
     depth = 0;
     overlay.hidden = true;
     if (running) return;
     e.preventDefault();
-    const dropped = e.dataTransfer?.files ? [...e.dataTransfer.files] : [];
-    if (dropped.length) handleWuaImport(dropped);
+    const items = e.dataTransfer?.items ? [...e.dataTransfer.items] : [];
+    const fallbackFiles = e.dataTransfer?.files ? [...e.dataTransfer.files] : [];
+    const handlePromises = items
+      .filter((it) => typeof it.getAsFileSystemHandle === "function")
+      .map((it) => it.getAsFileSystemHandle().catch(() => null));
+    const handles = (await Promise.all(handlePromises)).filter(Boolean);
+
+    const runWithHandles = async (mode) => {
+      const dirHandles = handles.filter((h) => h.kind === "directory");
+      const fileHandles = handles.filter((h) => h.kind === "file");
+      if (mode === "direct") {
+        for (const dh of dirHandles) await mountFolderDirectHandle(dh);
+        if (fileHandles.length) await mountWuaDirectHandles(fileHandles);
+      } else {
+        for (const dh of dirHandles) await copyFolderToOpfsHandle(dh);
+        if (fileHandles.length) {
+          const files = await Promise.all(fileHandles.map((fh) => fh.getFile()));
+          await handleWuaImport(files);
+        }
+      }
+    };
+
+    if (handles.length && supportsDirectMount()) {
+      if (settings.loadMode === "direct") await runWithHandles("direct");
+      else if (settings.loadMode === "opfs") await runWithHandles("opfs");
+      else promptLoadMode((mode) => runWithHandles(mode));
+    } else if (fallbackFiles.length) {
+      handleWuaImport(fallbackFiles);
+    }
   });
 })();
 
@@ -940,6 +1169,23 @@ function applyLogFlags() {
 
 async function launchGame(g) {
   if (running) return;
+  if (g.base.e.gameUrl === "/local") {
+    const swOk = await ensureLocalSwReady();
+    if (!swOk) {
+      showDialog(t("import.unsupportedTitle"), `<p>${esc(t("local.swFailed"))}</p>`);
+      return;
+    }
+    const mountIds = [...new Set([g.base, g.update, g.dlc].map((p) => p?.e.mountId).filter(Boolean))];
+    for (const mid of mountIds) {
+      const granted = await ensureMountGrantedById(mid);
+      if (!granted) {
+        showDialog(t("import.unsupportedTitle"), `<p>${esc(t("local.permDenied"))}</p>`);
+        await updateLocalPermBanner();
+        return;
+      }
+    }
+    await rebuildLocalListingCache();
+  }
   const td = tdata(g.titleId);
   td.last = Date.now();
   saveTitleData();
@@ -1846,6 +2092,7 @@ document.addEventListener("click", (e) => {
   applyI18n();
   applyTheme();
   applyScreenMode();
+  ensureLocalSwReady();
   await dialogs.refreshAccountsUi();
   updateMenus();
   setStatus("status.ready");

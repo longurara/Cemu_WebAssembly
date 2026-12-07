@@ -1,0 +1,327 @@
+// Zero-copy local mount registry (IndexedDB + Service Worker /local/ bridge).
+// Stores FileSystemDirectoryHandle / FileSystemFileHandle references without copying
+// game files into browser OPFS storage, and keeps the Service Worker listing in sync.
+
+const DB_NAME = "cemu-local-mounts";
+const DB_VERSION = 1;
+const STORE_MOUNTS = "mounts";
+const STORE_CACHE = "cache";
+
+let swPromise = null;
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_MOUNTS)) {
+        db.createObjectStore(STORE_MOUNTS, { keyPath: "id" });
+      }
+      if (!db.objectStoreNames.contains(STORE_CACHE)) {
+        db.createObjectStore(STORE_CACHE, { keyPath: "key" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGetAll(storeName) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readonly");
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(storeName, value) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).put(value);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDelete(storeName, key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export function supportsDirectMount() {
+  return (
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "indexedDB" in window &&
+    (typeof window.showDirectoryPicker === "function" || typeof window.showOpenFilePicker === "function")
+  );
+}
+
+export async function ensureLocalSwReady() {
+  if (!("serviceWorker" in navigator)) return false;
+  try {
+    if (!swPromise) {
+      swPromise = navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    }
+    const reg = await swPromise;
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      // Wait briefly for clients.claim() from activate
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2500);
+        const onCtrl = () => {
+          clearTimeout(timer);
+          navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+          resolve();
+        };
+        navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+        if (reg.active && navigator.serviceWorker.controller) {
+          clearTimeout(timer);
+          navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+          resolve();
+        }
+      });
+    }
+    return !!navigator.serviceWorker.controller;
+  } catch {
+    return false;
+  }
+}
+
+export async function notifySwRefresh() {
+  const ctrl = navigator.serviceWorker?.controller;
+  if (!ctrl) return;
+  await new Promise((resolve) => {
+    const ch = new MessageChannel();
+    const timer = setTimeout(resolve, 1000);
+    ch.port1.onmessage = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      ctrl.postMessage({ type: "cemu-local-refresh" }, [ch.port2]);
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
+export async function listLocalMounts() {
+  try {
+    return await idbGetAll(STORE_MOUNTS);
+  } catch {
+    return [];
+  }
+}
+
+async function isSingleTitleDir(dirHandle) {
+  try {
+    const meta = await dirHandle.getDirectoryHandle("meta");
+    await meta.getFileHandle("meta.xml");
+    return true;
+  } catch {}
+  try {
+    await dirHandle.getDirectoryHandle("code");
+    return true;
+  } catch {}
+  return false;
+}
+
+export async function addLocalDirectoryMount(dirHandle) {
+  const single = await isSingleTitleDir(dirHandle);
+  const name = dirHandle.name;
+  const prefix = single ? `${name}/` : "";
+  const rec = {
+    id: `dir:${name}`,
+    kind: "directory",
+    name,
+    prefix,
+    handle: dirHandle,
+    addedAt: Date.now(),
+  };
+  await idbPut(STORE_MOUNTS, rec);
+  await ensureLocalSwReady();
+  await rebuildLocalListingCache();
+  return rec;
+}
+
+export async function addLocalFileMount(fileHandle) {
+  const name = fileHandle.name;
+  const rec = {
+    id: `file:${name}`,
+    kind: "file",
+    name,
+    prefix: "",
+    handle: fileHandle,
+    addedAt: Date.now(),
+  };
+  await idbPut(STORE_MOUNTS, rec);
+  await ensureLocalSwReady();
+  await rebuildLocalListingCache();
+  return rec;
+}
+
+export async function removeLocalMount(id) {
+  await idbDelete(STORE_MOUNTS, id);
+  await rebuildLocalListingCache();
+}
+
+export async function clearAllLocalMounts() {
+  const mounts = await listLocalMounts();
+  for (const m of mounts) await idbDelete(STORE_MOUNTS, m.id);
+  await rebuildLocalListingCache();
+}
+
+export async function queryMountPermission(mount) {
+  if (!mount?.handle) return "denied";
+  try {
+    if (typeof mount.handle.queryPermission !== "function") return "granted";
+    return await mount.handle.queryPermission({ mode: "read" });
+  } catch {
+    return "denied";
+  }
+}
+
+export async function getMountPermissionSummary() {
+  const mounts = await listLocalMounts();
+  const granted = [];
+  const needsPermission = [];
+  for (const m of mounts) {
+    const state = await queryMountPermission(m);
+    if (state === "granted") granted.push(m);
+    else needsPermission.push(m);
+  }
+  return { mounts, granted, needsPermission };
+}
+
+export async function requestPermissionForMounts(mounts) {
+  let okCount = 0;
+  for (const m of mounts) {
+    if (!m?.handle || typeof m.handle.requestPermission !== "function") continue;
+    try {
+      const res = await m.handle.requestPermission({ mode: "read" });
+      if (res === "granted") okCount++;
+    } catch {}
+  }
+  await ensureLocalSwReady();
+  await rebuildLocalListingCache();
+  return okCount;
+}
+
+export async function ensureMountGrantedById(id) {
+  const mounts = await listLocalMounts();
+  const m = mounts.find((x) => x.id === id);
+  if (!m?.handle) return false;
+  const cur = await queryMountPermission(m);
+  if (cur === "granted") return true;
+  if (typeof m.handle.requestPermission === "function") {
+    try {
+      const res = await m.handle.requestPermission({ mode: "read" });
+      if (res === "granted") {
+        await rebuildLocalListingCache();
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+async function walkDir(dirHandle, prefix, files, dirs) {
+  const subDirs = [];
+  const fileHandles = [];
+  let hasAny = false;
+  for await (const [name, handle] of dirHandle.entries()) {
+    hasAny = true;
+    if (handle.kind === "directory") subDirs.push([name, handle]);
+    else if (handle.kind === "file") fileHandles.push([name, handle]);
+  }
+  if (!hasAny && prefix) {
+    dirs.push(prefix.replace(/\/$/, ""));
+  }
+  const BATCH = 24;
+  for (let i = 0; i < fileHandles.length; i += BATCH) {
+    const chunk = fileHandles.slice(i, i + BATCH);
+    const items = await Promise.all(
+      chunk.map(async ([name, h]) => {
+        try {
+          const f = await h.getFile();
+          return { path: prefix + name, size: f.size };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const it of items) {
+      if (it) files.push(it);
+    }
+  }
+  for (const [name, h] of subDirs) {
+    await walkDir(h, prefix + name + "/", files, dirs);
+  }
+}
+
+export async function rebuildLocalListingCache() {
+  const { granted } = await getMountPermissionSummary();
+  const files = [];
+  const dirs = [];
+  const seen = new Set();
+
+  for (const m of granted) {
+    try {
+      if (m.kind === "file") {
+        const f = await m.handle.getFile();
+        if (!seen.has(m.name)) {
+          seen.add(m.name);
+          files.push({ path: m.name, size: f.size });
+        }
+      } else if (m.kind === "directory") {
+        const localFiles = [];
+        const localDirs = [];
+        await walkDir(m.handle, m.prefix || "", localFiles, localDirs);
+        for (const f of localFiles) {
+          if (!seen.has(f.path)) {
+            seen.add(f.path);
+            files.push(f);
+          }
+        }
+        for (const d of localDirs) dirs.push(d);
+      }
+    } catch {}
+  }
+
+  try {
+    await idbPut(STORE_CACHE, { key: "listing", files, dirs, updatedAt: Date.now() });
+  } catch {}
+  await notifySwRefresh();
+  return { files, dirs };
+}
+
+export async function readLocalMountFile(mount, relPath) {
+  try {
+    if (mount.kind === "file") {
+      const f = await mount.handle.getFile();
+      return await f.arrayBuffer();
+    }
+    const prefix = mount.prefix || "";
+    const sub = prefix && relPath.startsWith(prefix) ? relPath.slice(prefix.length) : relPath;
+    const parts = sub.split("/").filter(Boolean);
+    let dir = mount.handle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(parts[i]);
+    }
+    const fh = await dir.getFileHandle(parts[parts.length - 1]);
+    const f = await fh.getFile();
+    return await f.arrayBuffer();
+  } catch {
+    return null;
+  }
+}

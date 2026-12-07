@@ -452,7 +452,8 @@ export function initDialogs(ctx) {
       for (const r of rows) {
         const tr = document.createElement("tr");
         const fmtBadge = r.entry.e.format === "wua" ? ' <span class="wua-badge">WUA</span>' : "";
-        tr.innerHTML = `<td>${esc(ctx.displayName(g))}${fmtBadge} <span class="muted">${g.source === "http" ? t("fromServer") : ""}</span></td>
+        const srcTag = g.source === "http" ? t("fromServer") : (g.source === "local" ? t("fromLocal") : "OPFS");
+        tr.innerHTML = `<td>${esc(ctx.displayName(g))}${fmtBadge} <span class="muted">${esc(srcTag)}</span></td>
           <td><span class="badge">${r.kind}</span></td>
           <td>${r.ver}</td>
           <td class="mono">${r.tid.toUpperCase()}</td>
@@ -465,12 +466,15 @@ export function initDialogs(ctx) {
           bSave.onclick = () => { pendingSaveImportId = g.titleId; $("saveZipInput").click(); };
           act.append(bSave);
         }
-        if (r.entry.e.source === "opfs" && !ctx.isRunning()) {
+        if ((r.entry.e.source === "opfs" || r.entry.e.source === "local") && !ctx.isRunning()) {
           const bDel = document.createElement("button");
           bDel.className = "win-btn sm";
-          bDel.textContent = t("tm.delete");
+          bDel.textContent = r.entry.e.source === "local" ? t("tm.unlink") : t("tm.delete");
           bDel.onclick = async () => {
-            if (!confirm(`${t("tm.delete")} ${ctx.displayName(g)} (${r.kind})?`)) return;
+            const msg = r.entry.e.source === "local"
+              ? t("remove.confirmLocal", { name: ctx.displayName(g) })
+              : `${t("tm.delete")} ${ctx.displayName(g)} (${r.kind})?`;
+            if (!confirm(msg)) return;
             await r.entry.e.remove();
             await ctx.refreshGames();
             await renderTitleMgr();

@@ -138,6 +138,9 @@ async function main() {
   Cross-Origin-Resource-Policy: same-origin
   X-Content-Type-Options: nosniff
 
+/sw.js
+  Cache-Control: no-cache
+
 /build/*
   Cache-Control: public, max-age=0, must-revalidate
 
