@@ -567,6 +567,18 @@
         <label class="chk"><input type="checkbox" id="inGyro"> <span data-i18n="in.gyro"></span></label>
         <p class="muted note" data-i18n="in.gyroNote"></p>
       </fieldset>
+
+      <fieldset class="mouse-box" id="inMotionBox">
+        <legend><i data-icon="gamepad"></i> <span data-i18n="in.motionBox"></span></legend>
+        <div class="motion-row">
+          <button type="button" class="win-btn sm primary" id="inMotionConnect" data-i18n="in.motionConnect"></button>
+          <button type="button" class="win-btn sm" id="inMotionDisconnect" data-i18n="in.motionDisconnect" hidden></button>
+          <span class="gp-status" id="inMotionStatus"></span>
+        </div>
+        <label class="chk"><input type="checkbox" id="inMotionSensor"> <span data-i18n="in.motionSensor"></span></label>
+        <div class="motion-live" id="inMotionLive" hidden></div>
+        <p class="muted note" data-i18n="in.motionNote"></p>
+      </fieldset>
     </div>
   </div>
   <div class="dialog-actions">
@@ -750,6 +762,38 @@
     <span class="spacer"></span>
     <button class="win-btn" data-close data-i18n="dlg.cancel"></button>
     <button class="win-btn primary" id="backupExportConfirm"><i data-icon="download"></i><span data-i18n="backup.downloadBtn"></span></button>
+  </div>
+</dialog>
+
+<!-- Wii U System Software Keyboard (swkbd) dialog -->
+<dialog id="swkbdDlg" class="sys-modal">
+  <div class="dlg-title"><i data-icon="keyboard"></i><span id="swkbdTitle" data-i18n="sys.swkbdTitle"></span></div>
+  <div class="dlg-body">
+    <p class="muted" id="swkbdInfo" hidden></p>
+    <input type="text" id="swkbdInput" class="swkbd-input" autocomplete="off" spellcheck="false">
+    <div class="swkbd-meta">
+      <span class="muted" id="swkbdHint" data-i18n="sys.swkbdHint"></span>
+      <span class="muted" id="swkbdCount">0 / 64</span>
+    </div>
+  </div>
+  <div class="dialog-actions">
+    <button type="button" class="win-btn" id="swkbdClear" data-i18n="sys.clear"></button>
+    <span class="spacer"></span>
+    <button type="button" class="win-btn primary" id="swkbdOk" data-i18n="dlg.ok"></button>
+  </div>
+</dialog>
+
+<!-- Wii U System Error Viewer (nn::erreula) dialog -->
+<dialog id="erreulaDlg" class="sys-modal">
+  <div class="dlg-title"><i data-icon="info"></i><span id="erreulaTitle">ErrEula</span></div>
+  <div class="dlg-body">
+    <div class="erreula-code" id="erreulaCode" hidden></div>
+    <p class="erreula-text" id="erreulaText"></p>
+  </div>
+  <div class="dialog-actions">
+    <span class="spacer"></span>
+    <button type="button" class="win-btn" id="erreulaBtn2" hidden></button>
+    <button type="button" class="win-btn primary" id="erreulaBtn1">OK</button>
   </div>
 </dialog>
 

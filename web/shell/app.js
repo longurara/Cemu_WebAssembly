@@ -9,7 +9,9 @@ import {
   ensureLocalSwReady, supportsDirectMount, addLocalDirectoryMount, addLocalFileMount,
   clearAllLocalMounts, getMountPermissionSummary, requestPermissionForMounts,
   ensureMountGrantedById, buildScopedLocalListing, clearScopedListingCaches,
+  prepareLocalFsBridge,
 } from "./localfs.js";
+import { MotionManager } from "./motion.js";
 import { t, applyI18n, getLang, setLang, LANGUAGES, CONSOLE_LANGUAGES } from "./i18n.js";
 import { icon, applyIcons } from "./icons.js";
 import {
@@ -831,8 +833,10 @@ let paused = false;
 let audio = null;
 let wakeLock = null;
 const input = new InputMapper();
+const motion = new MotionManager();
 const vpad = createVirtualGamePad($("vpadOverlay"), input);
 window.cemuInput = input;
+window.cemuMotion = motion;
 const perf = { fps: 0, frames: 0, draws: 0, drawsPerSec: 0, mhz: 0, jit: null, shaders: 0, booted: false };
 
 async function syncWakeLock() {
@@ -1195,14 +1199,6 @@ async function launchGame(g) {
     if (g.base.e.gameUrl === "/local") {
       setStatus("status.scanning");
       const swOk = await ensureLocalSwReady();
-      if (!swOk) {
-        // Hard reload (Ctrl+Shift+R) tells Chrome to bypass Service Workers; offer 1-click normal reload
-        showDialog(
-          t("import.unsupportedTitle"),
-          `<p>${esc(t("local.swFailed"))}</p><p style="margin-top:8px"><button class="win-btn primary" onclick="location.reload()">Reload (F5)</button></p>`
-        );
-        return;
-      }
       const mountIds = [...new Set([g.base, g.update, g.dlc].map((p) => p?.e.mountId).filter(Boolean))];
       for (const mid of mountIds) {
         const granted = await ensureMountGrantedById(mid);
@@ -1216,12 +1212,21 @@ async function launchGame(g) {
         .filter((p) => p && p.e.gameUrl === "/local" && p.e.launchPath)
         .map((p) => p.e.launchPath.replace(/^\/game\//, ""));
       setProgress(0, 0, t("local.indexing", { n: 0, name: displayName(g) }));
+      let scopedListing = null;
       try {
-        await buildScopedLocalListing(localTargets, (n, target) => {
+        scopedListing = await buildScopedLocalListing(localTargets, (n, target) => {
           setProgress(0, 0, t("local.indexing", { n, name: target }));
         });
       } finally {
         setProgress(0, 0, "");
+      }
+      const directOk = await prepareLocalFsBridge(scopedListing);
+      if (!directOk && !swOk) {
+        showDialog(
+          t("import.unsupportedTitle"),
+          `<p>${esc(t("local.swFailed"))}</p><p style="margin-top:8px"><button class="win-btn primary" onclick="location.reload()">Reload (F5)</button></p>`
+        );
+        return;
       }
     }
     const td = tdata(g.titleId);
@@ -1353,6 +1358,7 @@ async function startEmulator(path, gameUrl, info = {}) {
   };
   if (audio) audio.module = module;
   input.attach(module, $("canvas"), $("padCanvas"));
+  motion.attach(module);
   applyLiveVideoSettings();
   const netBridge = new CemuNetBridge();
   if (!query.has("nonet") && (isLocalDevHost || query.has("wsnet"))) {
@@ -1363,6 +1369,164 @@ async function startEmulator(path, gameUrl, info = {}) {
   window.__cemuNetBridge = netBridge;
   module.callMain([path]);
 }
+
+// ---------- Wii U System UI Bridge (swkbd, nn::erreula, native overlay notifications) ----------
+
+const swkbdDlg = $("swkbdDlg");
+const swkbdInput = $("swkbdInput");
+const swkbdInfo = $("swkbdInfo");
+const swkbdCount = $("swkbdCount");
+let swkbdMaxLen = 64;
+let swkbdKeyboardOnly = false;
+let swkbdInitialText = "";
+
+function pushSwkbdTextToWasm(text, confirm) {
+  if (!module?._cemu_web_swkbd_buf || !module?._cemu_web_swkbd_set_text) return;
+  const bytes = new TextEncoder().encode(String(text || ""));
+  const maxBytes = 16383;
+  const n = Math.min(bytes.length, maxBytes);
+  const ptr = module._cemu_web_swkbd_buf();
+  module.HEAPU8.set(bytes.subarray(0, n), ptr);
+  module.HEAPU8[ptr + n] = 0;
+  module._cemu_web_swkbd_set_text(ptr, confirm ? 1 : 0);
+}
+
+function updateSwkbdCounter() {
+  if (swkbdCount && swkbdInput) {
+    swkbdCount.textContent = `${swkbdInput.value.length} / ${swkbdMaxLen}`;
+  }
+}
+
+swkbdInput?.addEventListener("input", () => {
+  if (swkbdInput.value.length > swkbdMaxLen) {
+    swkbdInput.value = swkbdInput.value.slice(0, swkbdMaxLen);
+  }
+  updateSwkbdCounter();
+  if (swkbdKeyboardOnly) pushSwkbdTextToWasm(swkbdInput.value, false);
+});
+
+swkbdInput?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    pushSwkbdTextToWasm(swkbdInput.value, true);
+    if (swkbdDlg?.open) swkbdDlg.close();
+  }
+});
+
+$("swkbdClear")?.addEventListener("click", () => {
+  if (!swkbdInput) return;
+  swkbdInput.value = "";
+  updateSwkbdCounter();
+  if (swkbdKeyboardOnly) pushSwkbdTextToWasm("", false);
+  swkbdInput.focus();
+});
+
+$("swkbdOk")?.addEventListener("click", () => {
+  if (!swkbdInput) return;
+  pushSwkbdTextToWasm(swkbdInput.value, true);
+  if (swkbdDlg?.open) swkbdDlg.close();
+});
+
+swkbdDlg?.addEventListener("cancel", (e) => {
+  // Submitting initial text on Escape prevents games from waiting forever on SwkbdIsDecideOkButton
+  e.preventDefault();
+  pushSwkbdTextToWasm(swkbdInput ? swkbdInput.value : swkbdInitialText, true);
+  swkbdDlg.close();
+});
+
+window.__cemuOnSwkbdAppear = (initialText, infoText, maxLen, keyboardOnly) => {
+  input.releaseAll();
+  if (document.pointerLockElement) document.exitPointerLock?.();
+  swkbdMaxLen = Math.max(1, Math.min(4095, Number(maxLen) || 64));
+  swkbdKeyboardOnly = !!keyboardOnly;
+  swkbdInitialText = String(initialText || "");
+  if (swkbdInfo) {
+    const info = String(infoText || "").trim();
+    swkbdInfo.textContent = info;
+    swkbdInfo.hidden = !info;
+  }
+  if (swkbdInput) {
+    swkbdInput.maxLength = swkbdMaxLen;
+    swkbdInput.value = swkbdInitialText.slice(0, swkbdMaxLen);
+  }
+  updateSwkbdCounter();
+  if (swkbdDlg && !swkbdDlg.open) swkbdDlg.showModal();
+  requestAnimationFrame(() => {
+    swkbdInput?.focus();
+    swkbdInput?.select();
+  });
+};
+
+window.__cemuOnSwkbdDisappear = () => {
+  if (swkbdDlg?.open) swkbdDlg.close();
+};
+
+const erreulaDlg = $("erreulaDlg");
+const erreulaTitle = $("erreulaTitle");
+const erreulaCode = $("erreulaCode");
+const erreulaText = $("erreulaText");
+const erreulaBtn1 = $("erreulaBtn1");
+const erreulaBtn2 = $("erreulaBtn2");
+
+function selectErrEulaButton(idx) {
+  module?._cemu_web_erreula_select?.(idx);
+  if (erreulaDlg?.open) erreulaDlg.close();
+}
+
+erreulaBtn1?.addEventListener("click", () => selectErrEulaButton(0));
+erreulaBtn2?.addEventListener("click", () => selectErrEulaButton(1));
+erreulaDlg?.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  selectErrEulaButton(0);
+});
+
+window.__cemuOnErrEulaAppear = (errorType, errorCode, title, text, btn1, btn2) => {
+  input.releaseAll();
+  if (document.pointerLockElement) document.exitPointerLock?.();
+  if (erreulaTitle) erreulaTitle.textContent = (title && title.trim()) ? title : t("sys.erreulaDefault");
+  if (erreulaCode) {
+    if (errorCode && errorCode > 0) {
+      const hi = String(Math.floor(errorCode / 10000)).padStart(3, "0");
+      const lo = String(errorCode % 10000).padStart(4, "0");
+      erreulaCode.textContent = t("sys.errCode", { code: `${hi}-${lo}` });
+      erreulaCode.hidden = false;
+    } else {
+      erreulaCode.hidden = true;
+    }
+  }
+  if (erreulaText) {
+    const body = (text && text.trim()) ? text : (errorCode > 0 ? "" : t("sys.unknownErr"));
+    erreulaText.textContent = body;
+  }
+  // ErrorDialogType: 0=Code, 1=Text, 2=TextOneButton, 3=TextTwoButton
+  if (erreulaBtn1) {
+    erreulaBtn1.textContent = (btn1 && btn1.trim()) ? btn1 : (errorType >= 2 ? "Yes" : t("dlg.ok"));
+  }
+  if (erreulaBtn2) {
+    if (errorType === 3) {
+      erreulaBtn2.textContent = (btn2 && btn2.trim()) ? btn2 : "No";
+      erreulaBtn2.hidden = false;
+    } else {
+      erreulaBtn2.hidden = true;
+    }
+  }
+  if (erreulaDlg && !erreulaDlg.open) erreulaDlg.showModal();
+  requestAnimationFrame(() => erreulaBtn1?.focus());
+};
+
+window.__cemuOnErrEulaDisappear = () => {
+  if (erreulaDlg?.open) erreulaDlg.close();
+};
+
+window.__cemuPushNotification = (text, durationMs) => {
+  if (!text) return;
+  notify("cemu_" + Date.now(), String(text), { iconName: "info", ttl: Math.max(1500, Math.min(10000, Number(durationMs) || 3500)) });
+};
+
+window.__cemuShowSystemError = (title, msg) => {
+  if (!msg) return;
+  notify("cemu_err", `${title ? title + ": " : ""}${msg}`, { iconName: "info", ttl: 6000 });
+};
 
 function setPaused(on) {
   if (!running) return;
@@ -2058,13 +2222,77 @@ function renderMapping() {
     $("inInvertY").checked = !!p.invertY;
     $("inTouch").checked = p.touch !== false;
     $("inGyro").checked = p.gyro !== false;
+    $("inMotionBox").hidden = activeSlot !== 0;
+    renderMotionUi();
   }
   renderProfiles();
 }
 
+function renderMotionUi(errMsg = "") {
+  const stEl = $("inMotionStatus");
+  const btnConn = $("inMotionConnect");
+  const btnDisc = $("inMotionDisconnect");
+  const chkSens = $("inMotionSensor");
+  const liveEl = $("inMotionLive");
+  if (!stEl || !btnConn || !btnDisc || !chkSens) return;
+  const st = motion.getStatus();
+  btnConn.disabled = !motion.supportsWebHid();
+  btnDisc.hidden = st.source !== "webhid";
+  chkSens.checked = !!st.deviceMotionOn;
+  chkSens.disabled = !motion.supportsDeviceMotion();
+  if (errMsg) {
+    stEl.innerHTML = `<span class="gp-dot"></span> ${esc(t("in.motionErr", { err: errMsg }))}`;
+  } else if (st.source === "webhid") {
+    stEl.innerHTML = `<span class="gp-dot on"></span> ${esc(t("in.motionConnected", { name: st.name }))}`;
+  } else if (st.source === "devicemotion") {
+    stEl.innerHTML = `<span class="gp-dot on"></span> ${esc(t("in.motionSensorOn"))}`;
+  } else if (!motion.supportsWebHid()) {
+    stEl.innerHTML = `<span class="gp-dot"></span> ${esc(t("in.motionNoWebHid"))}`;
+  } else {
+    stEl.innerHTML = `<span class="gp-dot"></span> ${esc(t("in.motionIdle"))}`;
+  }
+  if (liveEl && !st.connected) liveEl.hidden = true;
+}
+
+motion.onChange = () => renderMotionUi();
+
+$("inMotionConnect")?.addEventListener("click", async () => {
+  try {
+    const ok = await motion.connectWebHid();
+    if (ok) renderMotionUi();
+  } catch (err) {
+    renderMotionUi(err?.message || String(err));
+  }
+});
+
+$("inMotionDisconnect")?.addEventListener("click", async () => {
+  await motion.disconnectWebHid();
+  renderMotionUi();
+});
+
+$("inMotionSensor")?.addEventListener("change", async (e) => {
+  try {
+    await motion.setDeviceMotion(e.target.checked);
+    renderMotionUi();
+  } catch (err) {
+    e.target.checked = false;
+    renderMotionUi(err?.message || String(err));
+  }
+});
+
 function updateStickPreview() {
   if (!$("inputDlg").open) { stickRaf = 0; return; }
   stickRaf = requestAnimationFrame(updateStickPreview);
+  const ml = $("inMotionLive");
+  if (ml) {
+    const ms = motion.getLiveState();
+    if (ms.active) {
+      ml.hidden = false;
+      ml.textContent = `Gyro (rad/s): X ${ms.gx.toFixed(2)}  Y ${ms.gy.toFixed(2)}  Z ${ms.gz.toFixed(2)}   |   Accel (g): X ${ms.ax.toFixed(2)}  Y ${ms.ay.toFixed(2)}  Z ${ms.az.toFixed(2)}`;
+    } else {
+      ml.hidden = true;
+    }
+  }
   const slot = currentSlot();
   const st = input.getGamepadLiveState(slot.gamepadIndex) || (activeSlot === 0 ? input.getGamepadLiveState(0) : null);
   const lk = $("stickLKnob"), rk = $("stickRKnob"), lb = $("gpLiveBtns");

@@ -620,3 +620,26 @@ dialog.wide-dlg { width: 680px; max-width: calc(100vw - 24px); }
 .tm-actions { display: flex; gap: 4px; flex-wrap: wrap; }
 .win-btn.sm { min-width: 0; padding: 2px 8px; font-size: 11.5px; }
 .badge { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 11px; background: var(--input); border: 1px solid var(--input-line); }
+
+/* ---------- Wii U system dialogs (swkbd & nn::erreula) ---------- */
+dialog.sys-modal { width: 460px; max-width: calc(100vw - 24px); }
+.swkbd-input {
+  width: 100%; box-sizing: border-box; font-size: 15px; padding: 8px 10px;
+  background: var(--input); color: var(--fg); border: 1px solid var(--input-line); border-radius: 5px;
+  outline: none;
+}
+.swkbd-input:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.swkbd-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 11.5px; }
+.erreula-code {
+  display: inline-block; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+  padding: 2px 8px; margin-bottom: 8px; border-radius: 4px;
+  background: var(--input); border: 1px solid var(--input-line); color: var(--warn);
+}
+.erreula-text { margin: 0; white-space: pre-wrap; line-height: 1.45; }
+
+/* ---------- WebHID / DeviceMotion status & preview ---------- */
+.motion-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.motion-live {
+  font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted);
+  margin-top: 4px; padding: 4px 8px; border-radius: 4px; background: var(--input); border: 1px solid var(--input-line);
+}

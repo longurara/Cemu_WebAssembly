@@ -9454,6 +9454,28 @@ index 26ddb06..0a9f308 100644
 +#endif
  void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32 count, LattePrimitiveMode primitiveMode, uint32& indexMax, Renderer::INDEX_TYPE& renderIndexType, uint32& outputCount, Renderer::IndexAllocation& indexAllocation);
 \ No newline at end of file
+diff --git a/src/Cafe/HW/Latte/Core/LatteOverlay.cpp b/src/Cafe/HW/Latte/Core/LatteOverlay.cpp
+index 8fdc8f3..522608c 100644
+--- a/src/Cafe/HW/Latte/Core/LatteOverlay.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteOverlay.cpp
+@@ -48,10 +48,17 @@ extern std::vector< std::pair<std::string, int> > g_friend_notifications;
+ std::mutex g_notification_mutex;
+ std::vector< std::pair<std::string, int> > g_notifications;
+ 
++#ifdef CEMU_WEB
++void WebUI_PushNotification(const char* textUtf8, int durationMs);
++#endif
++
+ void LatteOverlay_pushNotification(const std::string& text, sint32 duration)
+ {
+ 	std::unique_lock lock(g_notification_mutex);
+ 	g_notifications.emplace_back(text, duration);
++#ifdef CEMU_WEB
++	WebUI_PushNotification(text.c_str(), (int)duration);
++#endif
+ }
+ 
+ struct OverlayList
 diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 index 9c8bd67..e9e00f3 100644
 --- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
@@ -12616,6 +12638,139 @@ index 951ddfe..6da44ac 100644
  	void MapThreadExports();
  	void InitializeThread();
  
+diff --git a/src/Cafe/OS/libs/erreula/erreula.cpp b/src/Cafe/OS/libs/erreula/erreula.cpp
+index a2ca126..fa90ddb 100644
+--- a/src/Cafe/OS/libs/erreula/erreula.cpp
++++ b/src/Cafe/OS/libs/erreula/erreula.cpp
+@@ -11,6 +11,13 @@
+ #include "Cafe/OS/libs/vpad/vpad.h"
+ #include "OS/libs/coreinit/coreinit_DynLoad.h"
+ 
++#ifdef CEMU_WEB
++#include <mutex>
++void WebUI_NotifyErrEulaAppear(int errorType, uint32 errorCode, const char* titleUtf8, const char* textUtf8, const char* btn1Utf8, const char* btn2Utf8);
++void WebUI_NotifyErrEulaDisappear();
++static std::mutex s_erreulaWebMutex;
++#endif
++
+ namespace nn
+ {
+ namespace erreula
+@@ -262,7 +269,15 @@ namespace erreula
+ 
+ 	void ErrEulaDestroy()
+ 	{
++#ifdef CEMU_WEB
++		{
++			std::lock_guard<std::mutex> _webLk(s_erreulaWebMutex);
++			g_errEula.errEulaInstance.reset();
++		}
++		WebUI_NotifyErrEulaDisappear();
++#else
+ 		g_errEula.errEulaInstance.reset();
++#endif
+ 	}
+ 
+ 	// check if any dialog button was selected
+@@ -311,15 +326,37 @@ namespace erreula
+ 
+ 	void ErrEulaAppearError(AppearArg* arg)
+ 	{
++#ifdef CEMU_WEB
++		std::unique_lock<std::mutex> _webLk(s_erreulaWebMutex);
++#endif
+ 		g_errEula.currentDialog = *arg;
+ 		if(g_errEula.errEulaInstance)
+ 			g_errEula.errEulaInstance->DoAppearError(arg);
++#ifdef CEMU_WEB
++		std::string titleUtf8 = arg->title ? boost::nowide::narrow(GetText(arg->title.GetPtr())) : std::string();
++		std::string textUtf8 = arg->text ? boost::nowide::narrow(GetText(arg->text.GetPtr())) : std::string();
++		std::string btn1Utf8 = arg->button1Text ? boost::nowide::narrow(GetText(arg->button1Text.GetPtr())) : std::string();
++		std::string btn2Utf8 = arg->button2Text ? boost::nowide::narrow(GetText(arg->button2Text.GetPtr())) : std::string();
++		int errType = (int)(uint32)arg->errorType.value();
++		uint32 errCode = (uint32)arg->errorCode;
++		_webLk.unlock();
++		WebUI_NotifyErrEulaAppear(errType, errCode, titleUtf8.c_str(), textUtf8.c_str(), btn1Utf8.c_str(), btn2Utf8.c_str());
++#endif
+ 	}
+ 
+ 	void ErrEulaDisappearError()
+ 	{
++#ifdef CEMU_WEB
++		{
++			std::lock_guard<std::mutex> _webLk(s_erreulaWebMutex);
++			if(g_errEula.errEulaInstance)
++				g_errEula.errEulaInstance->DoDisappearError();
++		}
++		WebUI_NotifyErrEulaDisappear();
++#else
+ 		if(g_errEula.errEulaInstance)
+ 			g_errEula.errEulaInstance->DoDisappearError();
++#endif
+ 	}
+ 
+ 	ErrEulaState ErrEulaGetStateErrorViewer()
+@@ -487,6 +524,29 @@ namespace erreula
+ 		ImGui::GetStyle().Alpha = originalAlpha;
+ 	}
+ 
++#ifdef CEMU_WEB
++	void webSelectButton(int buttonIndex)
++	{
++		std::lock_guard<std::mutex> _webLk(s_erreulaWebMutex);
++		if (!g_errEula.errEulaInstance)
++			return;
++		if (!g_errEula.errEulaInstance->IsDecideSelectButtonError())
++		{
++			g_errEula.errEulaInstance->SetButtonSelection(
++				buttonIndex == 1 ? ErrEulaInstance::BUTTON_SELECTION::RIGHT : ErrEulaInstance::BUTTON_SELECTION::LEFT);
++		}
++	}
++
++	bool webIsActive()
++	{
++		std::lock_guard<std::mutex> _webLk(s_erreulaWebMutex);
++		if (!g_errEula.errEulaInstance)
++			return false;
++		auto st = g_errEula.errEulaInstance->GetState();
++		return st == ErrEulaState::Appearing || st == ErrEulaState::Visible;
++	}
++#endif
++
+ 	class : public COSModule
+ 	{
+ 		public:
+@@ -534,7 +594,15 @@ namespace erreula
+ 			}
+ 			else if (reason == coreinit::RplEntryReason::Unloaded)
+ 			{
++#ifdef CEMU_WEB
++				{
++					std::lock_guard<std::mutex> _webLk(s_erreulaWebMutex);
++					g_errEula.errEulaInstance.reset();
++				}
++				WebUI_NotifyErrEulaDisappear();
++#else
+ 				g_errEula.errEulaInstance.reset();
++#endif
+ 				// todo - refactor and clean up these variables to be part of errEulaInstance
+ 				g_errEula.regionType = 0;
+ 				g_errEula.langType = 0;
+diff --git a/src/Cafe/OS/libs/erreula/erreula.h b/src/Cafe/OS/libs/erreula/erreula.h
+index 4bcbf9f..deaff76 100644
+--- a/src/Cafe/OS/libs/erreula/erreula.h
++++ b/src/Cafe/OS/libs/erreula/erreula.h
+@@ -6,6 +6,10 @@ namespace nn
+ 	namespace erreula
+ 	{
+ 		void render(bool mainWindow);
++#ifdef CEMU_WEB
++		void webSelectButton(int buttonIndex);
++		bool webIsActive();
++#endif
+ 
+ 		COSModule* GetModule();
+ 	}
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Command.cpp b/src/Cafe/OS/libs/gx2/GX2_Command.cpp
 index 08397ec..2725dea 100644
 --- a/src/Cafe/OS/libs/gx2/GX2_Command.cpp
@@ -12981,6 +13136,425 @@ index f4933a6..a1b4b8c 100644
  		LatteAsyncCommand_queueTextureCopy(srcCopy, dstCopy, copyRect);
  		// cpu copies have to be finished by the time GX2CopySurface returns
  		// since we delegate the copy to the Latte thread, we have to wait for it to finish here
+diff --git a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
+index af00c8e..68f671d 100644
+--- a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
++++ b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
+@@ -1,6 +1,124 @@
+ #include "H264DecInternal.h"
+ #include "util/highresolutiontimer/HighResolutionTimer.h"
+ 
++#ifdef CEMU_WEB
++#include <emscripten.h>
++#include <cstdlib>
++#include <cstring>
++
++EM_JS(int, webcodecs_h264_create, (), {
++	if (typeof Worker !== 'function' || typeof VideoDecoder !== 'function' || typeof SharedArrayBuffer === 'undefined') return 0;
++	try {
++		var sab = new SharedArrayBuffer(8 * 1024 * 1024);
++		var ctrl = new Int32Array(sab, 0, 32);
++		ctrl.fill(0);
++		var worker = new Worker('/h264_webcodecs_worker.js');
++		worker.postMessage({ type: 'init', sab: sab });
++		var map = globalThis.__cemuH264WC || (globalThis.__cemuH264WC = Object.create(null));
++		var id = (globalThis.__cemuH264WCNext = (globalThis.__cemuH264WCNext || 0) + 1);
++		map[id] = { worker: worker, sab: sab, ctrl: ctrl, u8: new Uint8Array(sab) };
++		return id;
++	} catch (e) {
++		return 0;
++	}
++});
++
++EM_JS(int, webcodecs_h264_configure, (int id, const char* codecStr, int w, int h), {
++	var map = globalThis.__cemuH264WC;
++	var inst = map && map[id];
++	if (!inst) return 0;
++	var s = UTF8ToString(codecStr);
++	var enc = new TextEncoder().encode(s);
++	if (enc.length > 64) return 0;
++	inst.u8.set(enc, 4096);
++	Atomics.store(inst.ctrl, 1, 1); // configure
++	Atomics.store(inst.ctrl, 2, enc.length);
++	Atomics.store(inst.ctrl, 15, w | 0);
++	Atomics.store(inst.ctrl, 16, h | 0);
++	Atomics.store(inst.ctrl, 0, 1);
++	inst.worker.postMessage(1);
++	Atomics.wait(inst.ctrl, 0, 1, 5000);
++	var st = Atomics.load(inst.ctrl, 0);
++	Atomics.store(inst.ctrl, 0, 0);
++	return st === 2 ? 1 : 0;
++});
++
++EM_JS(int, webcodecs_h264_decode, (int id, const uint8_t* data, uint32_t len, uint32_t sliceIdx, int isKey, int waitForFrame), {
++	var map = globalThis.__cemuH264WC;
++	var inst = map && map[id];
++	if (!inst || len === 0 || len > (8 * 1024 * 1024 - 4096)) return -1;
++	inst.u8.set(HEAPU8.subarray(data, data + len), 4096);
++	Atomics.store(inst.ctrl, 1, 2); // decode
++	Atomics.store(inst.ctrl, 2, len | 0);
++	Atomics.store(inst.ctrl, 3, sliceIdx | 0);
++	Atomics.store(inst.ctrl, 4, isKey ? 1 : 0);
++	Atomics.store(inst.ctrl, 15, waitForFrame ? 1 : 0);
++	Atomics.store(inst.ctrl, 0, 1);
++	inst.worker.postMessage(2);
++	Atomics.wait(inst.ctrl, 0, 1, 5000);
++	var st = Atomics.load(inst.ctrl, 0);
++	var qLen = Atomics.load(inst.ctrl, 5);
++	Atomics.store(inst.ctrl, 0, 0);
++	return st === 2 ? qLen : -1;
++});
++
++EM_JS(int, webcodecs_h264_flush, (int id), {
++	var map = globalThis.__cemuH264WC;
++	var inst = map && map[id];
++	if (!inst) return -1;
++	Atomics.store(inst.ctrl, 1, 3); // flush
++	Atomics.store(inst.ctrl, 0, 1);
++	inst.worker.postMessage(3);
++	Atomics.wait(inst.ctrl, 0, 1, 8000);
++	var st = Atomics.load(inst.ctrl, 0);
++	var qLen = Atomics.load(inst.ctrl, 5);
++	Atomics.store(inst.ctrl, 0, 0);
++	return st === 2 ? qLen : -1;
++});
++
++EM_JS(int, webcodecs_h264_pop_frame, (int id, int32_t* metaOut, uint8_t* dstBuf, uint32_t dstCap), {
++	var map = globalThis.__cemuH264WC;
++	var inst = map && map[id];
++	if (!inst) return 0;
++	Atomics.store(inst.ctrl, 1, 4); // popFrame
++	Atomics.store(inst.ctrl, 0, 1);
++	inst.worker.postMessage(4);
++	Atomics.wait(inst.ctrl, 0, 1, 5000);
++	var st = Atomics.load(inst.ctrl, 0);
++	var nv12Len = Atomics.load(inst.ctrl, 14);
++	if (st !== 2 || nv12Len <= 0 || nv12Len > dstCap) {
++		Atomics.store(inst.ctrl, 0, 0);
++		return 0;
++	}
++	var mIdx = metaOut >> 2;
++	HEAP32[mIdx + 0] = Atomics.load(inst.ctrl, 6);  // sliceIdx
++	HEAP32[mIdx + 1] = Atomics.load(inst.ctrl, 7);  // width
++	HEAP32[mIdx + 2] = Atomics.load(inst.ctrl, 8);  // height
++	HEAP32[mIdx + 3] = Atomics.load(inst.ctrl, 9);  // cropEnable
++	HEAP32[mIdx + 4] = Atomics.load(inst.ctrl, 10); // cropTop
++	HEAP32[mIdx + 5] = Atomics.load(inst.ctrl, 11); // cropBottom
++	HEAP32[mIdx + 6] = Atomics.load(inst.ctrl, 12); // cropLeft
++	HEAP32[mIdx + 7] = Atomics.load(inst.ctrl, 13); // cropRight
++	HEAPU8.set(inst.u8.subarray(4096, 4096 + nv12Len), dstBuf);
++	Atomics.store(inst.ctrl, 0, 0);
++	return nv12Len;
++});
++
++EM_JS(void, webcodecs_h264_destroy, (int id), {
++	var map = globalThis.__cemuH264WC;
++	var inst = map && map[id];
++	if (!inst) return;
++	delete map[id];
++	try {
++		Atomics.store(inst.ctrl, 1, 5);
++		Atomics.store(inst.ctrl, 0, 1);
++		inst.worker.postMessage(5);
++		Atomics.wait(inst.ctrl, 0, 1, 500);
++	} catch (e) {}
++	try { inst.worker.terminate(); } catch (e) {}
++});
++#endif
++
+ extern "C"
+ {
+ #include "../dependencies/ih264d/common/ih264_typedefs.h"
+@@ -87,6 +205,16 @@ namespace H264
+ 
+ 			m_numDecodedFrames = 0;
+ 			m_hasBufferSizeInfo = false;
++#ifdef CEMU_WEB
++			m_wcDisabled = !isBufferedMode || (getenv("CEMU_WEB_NO_WEBCODECS") != nullptr);
++			m_wcConfigured = false;
++			m_wcEmittedAny = false;
++			m_wcInFlight = 0;
++			m_wcReplayQueue.clear();
++			m_wcCodecStr.clear();
++			m_cachedSps.clear();
++			m_cachedPps.clear();
++#endif
+ 		}
+ 
+ 		void Destroy()
+@@ -138,6 +266,10 @@ namespace H264
+ 		// called from async worker thread
+ 		void Decode(DecodedSlice& decodedSlice)
+ 		{
++#ifdef CEMU_WEB
++			if (!m_wcDisabled && TryDecodeWebCodecs(decodedSlice))
++				return;
++#endif
+ 			if (!m_hasBufferSizeInfo)
+ 			{
+ 				uint32 numByteConsumed = 0;
+@@ -257,6 +389,16 @@ namespace H264
+ 
+ 		void Flush()
+ 		{
++#ifdef CEMU_WEB
++			if (m_wcConfigured && m_wcHandle > 0)
++			{
++				int qLen = webcodecs_h264_flush(m_wcHandle);
++				if (qLen > 0)
++					DrainWebCodecsFrames();
++				m_wcInFlight = 0;
++				return;
++			}
++#endif
+ 			auto releaseDisplayFrame = [this](uint32 displayBufferId)
+ 			{
+ 				ivd_rel_display_frame_ip_t s_video_rel_disp_ip{ 0 };
+@@ -504,8 +646,244 @@ namespace H264
+ 					Decode(decodedSlice);
+ 				}
+ 			}
++#ifdef CEMU_WEB
++			if (m_wcHandle > 0)
++			{
++				webcodecs_h264_destroy(m_wcHandle);
++				m_wcHandle = 0;
++			}
++#endif
++		}
++
++#ifdef CEMU_WEB
++		void PushWebCodecsNV12Frame(uint32 sliceIdx, uint32 width, uint32 height, const uint8* nv12, uint32 nv12Len)
++		{
++			if (sliceIdx >= m_decodedSliceArray.size())
++				return;
++			uint32 outHeight = height;
++			if (H264_IsBotW() && width == 1920 && outHeight == 1088)
++				outHeight = 1080;
++			const size_t yNeeded = (size_t)width * outHeight;
++			const size_t uvNeeded = (size_t)width * (outHeight / 2);
++			if ((size_t)width * height + (size_t)width * (height / 2) > nv12Len)
++				return;
++
++			uint8* bufOut = (uint8*)m_decodedSliceArray[sliceIdx].result.imageOutput;
++			const size_t outputStride = (width + 0xFF) & ~0xFF;
++			const uint8* yIn = nv12;
++			uint8* yOut = bufOut;
++			for (uint32 row = 0; row < outHeight; row++)
++			{
++				memcpy(yOut, yIn, width);
++				yIn += width;
++				yOut += outputStride;
++			}
++			const uint8* uvIn = nv12 + (size_t)width * height;
++			uint8* uvOut = bufOut + outputStride * outHeight;
++			for (uint32 row = 0; row < outHeight / 2; row++)
++			{
++				memcpy(uvOut, uvIn, width);
++				uvIn += width;
++				uvOut += outputStride;
++			}
++
++			std::unique_lock _l(m_decodeQueueMtx);
++			auto& entry = m_decodedSliceArray[sliceIdx];
++			if (!entry.isUsed)
++				return;
++			entry.result.isDecoded = true;
++			entry.result.hasFrame = true;
++			entry.result.frameWidth = (sint32)width;
++			entry.result.frameHeight = (sint32)outHeight;
++			entry.result.bytesPerRow = (uint32)outputStride;
++			entry.result.cropEnable = false;
++			entry.result.cropTop = 0;
++			entry.result.cropBottom = 0;
++			entry.result.cropLeft = 0;
++			entry.result.cropRight = 0;
++			m_displayQueue.push_back(sliceIdx);
++			_l.unlock();
++			coreinit::OSSignalEvent(m_displayQueueEvt);
++			m_wcEmittedAny = true;
++			m_wcReplayQueue.clear();
++			if (m_wcInFlight > 0)
++				m_wcInFlight--;
++			m_numDecodedFrames++;
++		}
++
++		void DrainWebCodecsFrames()
++		{
++			if (m_wcHandle <= 0)
++				return;
++			if (m_wcFrameScratch.size() < 4 * 1024 * 1024)
++				m_wcFrameScratch.resize(4 * 1024 * 1024);
++			int32_t meta[8] = {};
++			while (true)
++			{
++				int got = webcodecs_h264_pop_frame(m_wcHandle, meta, m_wcFrameScratch.data(), (uint32_t)m_wcFrameScratch.size());
++				if (got <= 0)
++					break;
++				PushWebCodecsNV12Frame((uint32)meta[0], (uint32)meta[1], (uint32)meta[2], m_wcFrameScratch.data(), (uint32)got);
++			}
+ 		}
+ 
++		bool TryDecodeWebCodecs(DecodedSlice& decodedSlice)
++		{
++			const uint8* data = decodedSlice.dataToDecode.m_data;
++			const uint32 len = decodedSlice.dataToDecode.m_length;
++			if (!data || len < 5)
++				return false;
++
++			// Scan Annex-B NAL units for SPS (7), PPS (8), IDR (5), Slice (1)
++			bool hasSps = false, hasPps = false, isKey = false, hasSlice = false;
++			std::string newCodec;
++			struct NalRange { uint32 start; uint32 scLen; uint32 end; uint8 type; };
++			std::vector<NalRange> nals;
++			uint32 i = 0;
++			while (i + 3 < len)
++			{
++				uint32 scLen = 0;
++				if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
++					scLen = 3;
++				else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1)
++					scLen = 4;
++				if (scLen)
++				{
++					if (!nals.empty())
++						nals.back().end = i;
++					uint8 hdr = data[i + scLen];
++					nals.push_back({ i, scLen, len, (uint8)(hdr & 0x1F) });
++					i += scLen + 1;
++				}
++				else
++				{
++					i++;
++				}
++			}
++			for (const auto& nr : nals)
++			{
++				const uint32 bodyStart = nr.start + nr.scLen;
++				if (nr.type == 7 && bodyStart + 4 <= nr.end)
++				{
++					hasSps = true;
++					char cbuf[16];
++					snprintf(cbuf, sizeof(cbuf), "avc1.%02X%02X%02X", data[bodyStart + 1], data[bodyStart + 2], data[bodyStart + 3]);
++					newCodec = cbuf;
++					m_cachedSps.assign(data + nr.start, data + nr.end);
++				}
++				else if (nr.type == 8 && bodyStart < nr.end)
++				{
++					hasPps = true;
++					m_cachedPps.assign(data + nr.start, data + nr.end);
++				}
++				else if (nr.type == 5)
++				{
++					isKey = true;
++					hasSlice = true;
++				}
++				else if (nr.type == 1)
++				{
++					hasSlice = true;
++				}
++			}
++			if (!hasSlice)
++				return false;
++
++			const bool needReconfig = !m_wcConfigured || (!newCodec.empty() && newCodec != m_wcCodecStr);
++			if (needReconfig)
++			{
++				if (newCodec.empty() && m_wcCodecStr.empty())
++				{
++					m_wcDisabled = true;
++					return false;
++				}
++				if (!isKey)
++				{
++					if (!m_wcEmittedAny)
++						m_wcDisabled = true;
++					return false;
++				}
++				if (m_wcConfigured && m_wcHandle > 0)
++				{
++					int q = webcodecs_h264_flush(m_wcHandle);
++					if (q > 0)
++						DrainWebCodecsFrames();
++				}
++				if (m_wcHandle <= 0)
++					m_wcHandle = webcodecs_h264_create();
++				if (m_wcHandle <= 0)
++				{
++					m_wcDisabled = true;
++					return false;
++				}
++				const std::string& targetCodec = !newCodec.empty() ? newCodec : m_wcCodecStr;
++				if (!webcodecs_h264_configure(m_wcHandle, targetCodec.c_str(), 0, 0))
++				{
++					webcodecs_h264_destroy(m_wcHandle);
++					m_wcHandle = 0;
++					m_wcDisabled = true;
++					return false;
++				}
++				m_wcCodecStr = targetCodec;
++				m_wcConfigured = true;
++				printf("[H264] WebCodecs hardware decoder configured (%s)\n", m_wcCodecStr.c_str());
++			}
++
++			const uint8* sendPtr = data;
++			uint32 sendLen = len;
++			if (isKey && (!hasSps || !hasPps) && !m_cachedSps.empty() && !m_cachedPps.empty())
++			{
++				m_wcSendScratch.clear();
++				m_wcSendScratch.reserve(m_cachedSps.size() + m_cachedPps.size() + len);
++				m_wcSendScratch.insert(m_wcSendScratch.end(), m_cachedSps.begin(), m_cachedSps.end());
++				m_wcSendScratch.insert(m_wcSendScratch.end(), m_cachedPps.begin(), m_cachedPps.end());
++				m_wcSendScratch.insert(m_wcSendScratch.end(), data, data + len);
++				sendPtr = m_wcSendScratch.data();
++				sendLen = (uint32)m_wcSendScratch.size();
++			}
++
++			const uint32 sliceIndex = (uint32)std::distance(m_decodedSliceArray.data(), &decodedSlice);
++			m_wcInFlight++;
++			const int waitForFrame = (m_wcInFlight > 5) ? 1 : 0;
++			int qLen = webcodecs_h264_decode(m_wcHandle, sendPtr, sendLen, sliceIndex, isKey ? 1 : 0, waitForFrame);
++			if (qLen < 0)
++			{
++				m_wcInFlight = 0;
++				if (!m_wcEmittedAny)
++				{
++					printf("[H264] WebCodecs decode failed before first frame, replaying %zu slices on ih264d\n", m_wcReplayQueue.size());
++					webcodecs_h264_destroy(m_wcHandle);
++					m_wcHandle = 0;
++					m_wcConfigured = false;
++					m_wcDisabled = true;
++					std::vector<uint32> replay = std::move(m_wcReplayQueue);
++					m_wcReplayQueue.clear();
++					for (uint32 idx : replay)
++						Decode(m_decodedSliceArray[idx]);
++					return false;
++				}
++				return true;
++			}
++			if (!m_wcEmittedAny)
++				m_wcReplayQueue.push_back(sliceIndex);
++			if (qLen > 0)
++				DrainWebCodecsFrames();
++			return true;
++		}
++
++		int m_wcHandle{ 0 };
++		bool m_wcDisabled{ false };
++		bool m_wcConfigured{ false };
++		bool m_wcEmittedAny{ false };
++		uint32 m_wcInFlight{ 0 };
++		std::vector<uint32> m_wcReplayQueue;
++		std::string m_wcCodecStr;
++		std::vector<uint8> m_cachedSps;
++		std::vector<uint8> m_cachedPps;
++		std::vector<uint8> m_wcSendScratch;
++		std::vector<uint8> m_wcFrameScratch;
++#endif
++
+ 		iv_obj_t* m_codecCtx{nullptr};
+ 		bool m_hasBufferSizeInfo{ false };
+ 		bool m_isBufferedMode{ false };
 diff --git a/src/Cafe/OS/libs/mic/mic.cpp b/src/Cafe/OS/libs/mic/mic.cpp
 index 2e7cbed..c18dd7d 100644
 --- a/src/Cafe/OS/libs/mic/mic.cpp
@@ -13122,6 +13696,266 @@ index c88c5e3..9c21bd3 100644
  		s_last_check = now;
  
  		// if we're too far behind, skip forward
+diff --git a/src/Cafe/OS/libs/swkbd/swkbd.cpp b/src/Cafe/OS/libs/swkbd/swkbd.cpp
+index 3bec4e1..c4e27be 100644
+--- a/src/Cafe/OS/libs/swkbd/swkbd.cpp
++++ b/src/Cafe/OS/libs/swkbd/swkbd.cpp
+@@ -8,6 +8,57 @@
+ #include "util/helpers/helpers.h"
+ #include "resource/IconsFontAwesome5.h"
+ 
++#ifdef CEMU_WEB
++#include <mutex>
++void WebUI_NotifySwkbdAppear(const char* initUtf8, const char* infoUtf8, int maxLen, int keyboardOnly);
++void WebUI_NotifySwkbdDisappear();
++static std::mutex s_swkbdWebMutex;
++
++static std::string swkbd_utf16beToUtf8(const uint16be* src, sint32 maxChars)
++{
++	std::string out;
++	if (!src)
++		return out;
++	for (sint32 i = 0; i < maxChars; i++)
++	{
++		uint16 c = (uint16)src[i];
++		if (c == 0)
++			break;
++		uint32 cp = c;
++		if (c >= 0xD800 && c <= 0xDBFF && i + 1 < maxChars)
++		{
++			uint16 lo = (uint16)src[i + 1];
++			if (lo >= 0xDC00 && lo <= 0xDFFF)
++			{
++				cp = 0x10000 + (((uint32)(c - 0xD800) << 10) | (uint32)(lo - 0xDC00));
++				i++;
++			}
++		}
++		if (cp < 0x80)
++			out.push_back((char)cp);
++		else if (cp < 0x800)
++		{
++			out.push_back((char)(0xC0 | (cp >> 6)));
++			out.push_back((char)(0x80 | (cp & 0x3F)));
++		}
++		else if (cp < 0x10000)
++		{
++			out.push_back((char)(0xE0 | (cp >> 12)));
++			out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
++			out.push_back((char)(0x80 | (cp & 0x3F)));
++		}
++		else
++		{
++			out.push_back((char)(0xF0 | (cp >> 18)));
++			out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
++			out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
++			out.push_back((char)(0x80 | (cp & 0x3F)));
++		}
++	}
++	return out;
++}
++#endif
++
+ constinit COSStaticData s_swkbdStaticData;
+ 
+ #define SWKBD_FORM_STRING_MAX_LENGTH	(4096) // counted in 16-bit characters
+@@ -190,6 +241,9 @@ static_assert(offsetof(swkbdAppearArg_t, cursorIndex) == 0xC4, "appearArg.cursor
+ 
+ uint32 SwkbdAppearInputForm(const swkbdAppearArg_t* appearArg)
+ {
++#ifdef CEMU_WEB
++	std::unique_lock<std::mutex> _webLk(s_swkbdWebMutex);
++#endif
+ 	swkbdInternalState->formStringLength = 0;
+ 	swkbdInternalState->isActive = true;
+ 	swkbdInternalState->decideButtonWasPressed = false;
+@@ -214,12 +268,20 @@ uint32 SwkbdAppearInputForm(const swkbdAppearArg_t* appearArg)
+ 			swkbdInternalState->formStringBuffer[i] = c;
+ 			swkbdInternalState->formStringLength++;
+ 		}
++		swkbdInternalState->formStringBuffer[swkbdInternalState->formStringLength] = '\0';
+ 	}
+ 	else
+ 	{
+ 		swkbdInternalState->formStringBuffer[0] = '\0';
+ 		swkbdInternalState->formStringLength = 0;
+ 	}
++#ifdef CEMU_WEB
++	std::string initUtf8 = swkbd_utf16beToUtf8(initialString, swkbdInternalState->maxTextLength);
++	std::string infoUtf8 = swkbd_utf16beToUtf8(appearArg->infoText.GetPtr(), 512);
++	int maxLen = (int)swkbdInternalState->maxTextLength;
++	_webLk.unlock();
++	WebUI_NotifySwkbdAppear(initUtf8.c_str(), infoUtf8.c_str(), maxLen, 0);
++#endif
+ 	return 1;
+ }
+ 
+@@ -232,6 +294,9 @@ uint32 SwkbdAppearKeyboard(const SwkbdKeyboardArg_t* keyboardArg)
+ 		debug_printf("+0x%03x: 0x%08x\n", i, memory_readU32(argPtr+i));
+ 	}
+ 
++#ifdef CEMU_WEB
++	std::unique_lock<std::mutex> _webLk(s_swkbdWebMutex);
++#endif
+ 	swkbdInternalState->formStringLength = 0;
+ 	swkbdInternalState->isActive = true;
+ 	swkbdInternalState->keyboardOnlyMode = true;
+@@ -239,25 +304,52 @@ uint32 SwkbdAppearKeyboard(const SwkbdKeyboardArg_t* keyboardArg)
+ 	swkbdInternalState->formStringBuffer[0] = '\0';
+ 	swkbdInternalState->formStringLength = 0;
+ 	swkbdInternalState->keyboardArg = *keyboardArg;
++#ifdef CEMU_WEB
++	int maxLen = 64;
++	uint32 bufSz = (uint32)swkbdInternalState->keyboardArg.receiverArg.stringBufSize;
++	if (bufSz > 1)
++		maxLen = (int)std::min<uint32>(bufSz - 1, SWKBD_FORM_STRING_MAX_LENGTH - 1);
++	_webLk.unlock();
++	WebUI_NotifySwkbdAppear("", "", maxLen, 1);
++#endif
+ 	return 1;
+ }
+ 
+ uint32 SwkbdDisappearInputForm()
+ {
+ 	debug_printf("SwkbdDisappearInputForm__3RplFv\n");
++#ifdef CEMU_WEB
++	{
++		std::lock_guard<std::mutex> _webLk(s_swkbdWebMutex);
++		swkbdInternalState->isActive = false;
++	}
++	WebUI_NotifySwkbdDisappear();
++#else
+ 	swkbdInternalState->isActive = false;
++#endif
+ 	return 1;
+ }
+ 
+ uint32 SwkbdDisappearKeyboard()
+ {
+ 	debug_printf("SwkbdDisappearKeyboard__3RplFv\n");
++#ifdef CEMU_WEB
++	{
++		std::lock_guard<std::mutex> _webLk(s_swkbdWebMutex);
++		swkbdInternalState->isActive = false;
++	}
++	WebUI_NotifySwkbdDisappear();
++#else
+ 	swkbdInternalState->isActive = false;
++#endif
+ 	return 1;
+ }
+ 
+ uint16be* SwkbdGetInputFormString()
+ {
++#ifdef CEMU_WEB
++	std::lock_guard<std::mutex> _webLk(s_swkbdWebMutex);
++#endif
+ 	for(sint32 i=0; i<swkbdInternalState->formStringLength; i++)
+ 		swkbdInternalState->formStringBufferBE[i] = swkbdInternalState->formStringBuffer[i];
+ 	cemu_assert(swkbdInternalState->formStringLength < SWKBD_FORM_STRING_MAX_LENGTH);
+@@ -667,6 +759,78 @@ void swkbd_keyInput(uint32 keyCode)
+ 	}
+ }
+ 
++#ifdef CEMU_WEB
++bool swkbd_webIsActive()
++{
++	std::lock_guard<std::mutex> _webLk(s_swkbdWebMutex);
++	return swkbdInternalState != nullptr && swkbdInternalState->isActive;
++}
++
++void swkbd_webSetText(const char* utf8Text, bool confirm)
++{
++	std::lock_guard<std::mutex> _webLk(s_swkbdWebMutex);
++	if (swkbdInternalState == nullptr || !swkbdInternalState->isActive)
++		return;
++	sint32 maxLength = swkbdInternalState->maxTextLength;
++	if (swkbdInternalState->keyboardOnlyMode)
++	{
++		uint32 stringBufferSize = swkbdInternalState->keyboardArg.receiverArg.stringBufSize;
++		maxLength = (stringBufferSize > 1) ? (sint32)(stringBufferSize - 1) : 0;
++	}
++	if (maxLength <= 0 || maxLength >= SWKBD_FORM_STRING_MAX_LENGTH)
++		maxLength = SWKBD_FORM_STRING_MAX_LENGTH - 1;
++
++	sint32 outLen = 0;
++	if (utf8Text)
++	{
++		const unsigned char* p = (const unsigned char*)utf8Text;
++		while (*p && outLen < maxLength)
++		{
++			uint32 cp = 0;
++			if (*p < 0x80)
++			{
++				cp = *p++;
++			}
++			else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80)
++			{
++				cp = ((uint32)(p[0] & 0x1F) << 6) | (uint32)(p[1] & 0x3F);
++				p += 2;
++			}
++			else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80)
++			{
++				cp = ((uint32)(p[0] & 0x0F) << 12) | ((uint32)(p[1] & 0x3F) << 6) | (uint32)(p[2] & 0x3F);
++				p += 3;
++			}
++			else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80)
++			{
++				cp = ((uint32)(p[0] & 0x07) << 18) | ((uint32)(p[1] & 0x3F) << 12) | ((uint32)(p[2] & 0x3F) << 6) | (uint32)(p[3] & 0x3F);
++				p += 4;
++			}
++			else
++			{
++				p++;
++				continue;
++			}
++			if (cp <= 0xFFFF)
++			{
++				swkbdInternalState->formStringBuffer[outLen++] = (wchar_t)(uint16)cp;
++			}
++			else if (cp <= 0x10FFFF && outLen + 1 < maxLength)
++			{
++				cp -= 0x10000;
++				swkbdInternalState->formStringBuffer[outLen++] = (wchar_t)(uint16)(0xD800 | (cp >> 10));
++				swkbdInternalState->formStringBuffer[outLen++] = (wchar_t)(uint16)(0xDC00 | (cp & 0x3FF));
++			}
++		}
++	}
++	swkbdInternalState->formStringLength = outLen;
++	swkbdInternalState->formStringBuffer[outLen] = '\0';
++	swkbd_inputStringChanged();
++	if (confirm)
++		swkbd_finishInput();
++}
++#endif
++
+ namespace swkbd
+ {
+ 	class : public COSModule
+@@ -679,6 +843,9 @@ namespace swkbd
+ 
+ 		void RPLUnmapped() override
+ 		{
++#ifdef CEMU_WEB
++			WebUI_NotifySwkbdDisappear();
++#endif
+ 			s_swkbdStaticData.Deallocate();
+ 		}
+ 
+diff --git a/src/Cafe/OS/libs/swkbd/swkbd.h b/src/Cafe/OS/libs/swkbd/swkbd.h
+index db466ea..74dc43a 100644
+--- a/src/Cafe/OS/libs/swkbd/swkbd.h
++++ b/src/Cafe/OS/libs/swkbd/swkbd.h
+@@ -3,6 +3,10 @@
+ void swkbd_render(bool mainWindow);
+ bool swkbd_hasKeyboardInputHook();
+ void swkbd_keyInput(uint32 keyCode);
++#ifdef CEMU_WEB
++void swkbd_webSetText(const char* utf8Text, bool confirm);
++bool swkbd_webIsActive();
++#endif
+ 
+ namespace swkbd
+ {
 diff --git a/src/Common/GLInclude/GLInclude.h b/src/Common/GLInclude/GLInclude.h
 index e6a4e8c..c6c92b3 100644
 --- a/src/Common/GLInclude/GLInclude.h
@@ -13384,6 +14218,71 @@ index 41baffb..5279179 100644
  
  	bool is_battery_low() const;
  
+diff --git a/src/input/emulated/VPADController.cpp b/src/input/emulated/VPADController.cpp
+index a791c5f..a5ee26f 100644
+--- a/src/input/emulated/VPADController.cpp
++++ b/src/input/emulated/VPADController.cpp
+@@ -236,12 +236,27 @@ void VPADController::update_touch(VPADStatus_t& status)
+ 	status.tpProcessed2 = status.tpData;
+ }
+ 
++#ifdef CEMU_WEB
++bool WebMotion_GetSample(MotionSample& outSample);
++#endif
++
+ void VPADController::update_motion(VPADStatus_t& status)
+ {
++	MotionSample motionSample;
++	bool hasNativeMotion = false;
+ 	if (has_motion())
+ 	{
+-		auto motionSample = get_motion_data();
+-
++		motionSample = get_motion_data();
++		hasNativeMotion = true;
++	}
++#ifdef CEMU_WEB
++	else if (WebMotion_GetSample(motionSample))
++	{
++		hasNativeMotion = true;
++	}
++#endif
++	if (hasNativeMotion)
++	{
+ 		glm::vec3 acc;
+ 		motionSample.getVPADAccelerometer(&acc[0]);
+ 		//const auto& acc = motionSample.getVPADAccelerometer();
+diff --git a/src/input/emulated/WPADController.cpp b/src/input/emulated/WPADController.cpp
+index 2eae0f8..08dbb6c 100644
+--- a/src/input/emulated/WPADController.cpp
++++ b/src/input/emulated/WPADController.cpp
+@@ -256,9 +256,26 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
+ 		status.mpls.dir.Z.z = 1;
+ 	}
+ 
++#ifdef CEMU_WEB
++	extern bool WebMotion_GetSample(MotionSample& outSample);
++	MotionSample motion_sample;
++	bool hasNativeMotion = false;
++	if (has_motion())
++	{
++		motion_sample = get_motion_data();
++		hasNativeMotion = true;
++	}
++	else if (WebMotion_GetSample(motion_sample))
++	{
++		hasNativeMotion = true;
++	}
++	if (hasNativeMotion)
++	{
++#else
+ 	if (has_motion())
+ 	{
+ 		auto motion_sample = get_motion_data();
++#endif
+ 
+ 		glm::vec3 acc;
+ 		motion_sample.getAccelerometer(&acc[0]);
 diff --git a/src/util/Fiber/Fiber.h b/src/util/Fiber/Fiber.h
 index c72c62f..e1d1bcf 100644
 --- a/src/util/Fiber/Fiber.h

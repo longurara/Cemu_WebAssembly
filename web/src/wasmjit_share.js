@@ -9,6 +9,16 @@ if (!ENVIRONMENT_IS_PTHREAD && typeof PThread !== "undefined") {
   var __wjAttach = function(w) {
     if (!w || __wjHooked.has(w)) return;
     __wjHooked.add(w);
+    // Attach direct LocalFS SharedArrayBuffer + dedicated MessagePort + preloaded .wua File handles
+    // so pthreads can read /local/ via FileReaderSync / LocalFsWorker without XHR or Service Worker IPC.
+    var lfs = globalThis.__cemuLocalFsInit;
+    if (lfs && lfs.sab && lfs.worker) {
+      try {
+        var ch = new MessageChannel();
+        lfs.worker.postMessage({ type: "attach", port: ch.port1 }, [ch.port1]);
+        w.postMessage({ _lfs: "init", sab: lfs.sab, port: ch.port2, files: lfs.preloadedFiles || null }, [ch.port2]);
+      } catch (err) {}
+    }
     w.addEventListener("message", function(e) {
       var d = e.data;
       if (!d || !d._wj) return;
@@ -60,7 +70,18 @@ if (!ENVIRONMENT_IS_PTHREAD && typeof PThread !== "undefined") {
   var __wjNextReq = 1;
   self.addEventListener("message", function(e) {
     var d = e.data;
-    if (!d || d._wj !== "res") return;
+    if (!d) return;
+    if (d._lfs === "init") {
+      globalThis.__cemuLfs = {
+        sab: d.sab,
+        ctrl: new Int32Array(d.sab, 0, 64),
+        u8: new Uint8Array(d.sab),
+        port: d.port,
+        files: d.files || Object.create(null),
+      };
+      return;
+    }
+    if (d._wj !== "res") return;
     var cb = __wjPending[d.reqId];
     if (cb) {
       delete __wjPending[d.reqId];

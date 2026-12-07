@@ -452,3 +452,50 @@ export async function readLocalMountFile(mount, relPath) {
     return null;
   }
 }
+
+// Direct Worker + FileReaderSync bridge for /local/ reads (bypasses Sync XHR & Service Worker IPC).
+const LFS_SAB_SIZE = 16384 + 4 * 1048576; // 16 KiB header/paths + 4 x 1 MiB data slots
+let localFsWorker = null;
+let localFsSab = null;
+
+export async function prepareLocalFsBridge(listing = null) {
+  if (typeof SharedArrayBuffer === "undefined" || typeof Worker === "undefined") {
+    window.__cemuLocalFsInit = null;
+    return false;
+  }
+  try {
+    if (!localFsSab) localFsSab = new SharedArrayBuffer(LFS_SAB_SIZE);
+    new Int32Array(localFsSab, 0, 64).fill(0);
+    if (!localFsWorker) {
+      localFsWorker = new Worker("/localfs_worker.js");
+    }
+    // Pre-resolve single-file mounts (.wua/.wud/.wux) so every pthread can read them via
+    // local FileReaderSync with 0 IPC hops (no worker round-trip, no XHR, no Service Worker).
+    const preloadedFiles = {};
+    const { granted } = await getMountPermissionSummary();
+    for (const m of granted) {
+      if (m.kind === "file" && m.handle && m.name) {
+        try {
+          preloadedFiles[m.name] = await m.handle.getFile();
+        } catch {}
+      }
+    }
+    const listingJson = listing ? JSON.stringify(listing) : "";
+    localFsWorker.postMessage({
+      type: "init",
+      sab: localFsSab,
+      listingJson,
+      preloadedFiles,
+    });
+    window.__cemuLocalFsInit = {
+      sab: localFsSab,
+      worker: localFsWorker,
+      preloadedFiles,
+    };
+    return true;
+  } catch (err) {
+    console.warn("[LocalFS] direct worker bridge unavailable, using SW fallback:", err);
+    window.__cemuLocalFsInit = null;
+    return false;
+  }
+}
