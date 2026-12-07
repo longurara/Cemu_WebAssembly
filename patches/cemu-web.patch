@@ -121,10 +121,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..08fcd54
+index 0000000..bab0238
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,5059 @@
+@@ -0,0 +1,5076 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -3806,10 +3806,27 @@ index 0000000..08fcd54
 +			op(OP_F64_NEG);
 +			break;
 +		case IMLOperation::OP_FPR_ROUND_TO_SINGLE_PRECISION_BOTTOM:
++		{
++			// WebAssembly has no hardware FTZ mode (unlike x86 MXCSR.FTZ / ARM64 FPCR.FZ).
++			// Flush float32 subnormals (exponent == 0) to signed zero branchlessly so games
++			// like BotW that guard frsqrte with `lenSq > 0.0f` do not square 1/sqrt(subnormal)
++			// into +Inf -> NaN. Preserves normal f32, ±0.0, ±Inf, and NaN payloads identically.
++			const uint32 t = lTiBase + 3;
 +			lget(r);
 +			op(OP_F32_DEMOTE_F64);
++			op(OP_I32_REINTERPRET_F32);
++			ltee(t);
++			lget(t);
++			i32cu(0x80000000u);
++			op(OP_I32_AND);
++			lget(t);
++			i32cu(0x7F800000u);
++			op(OP_I32_AND);
++			op(OP_SELECT);
++			op(OP_F32_REINTERPRET_I32);
 +			op(OP_F64_PROMOTE_F32);
 +			break;
++		}
 +		case IMLOperation::OP_FPR_EXPAND_F32_TO_F64:
 +			lget(r);
 +			op(OP_I64_REINTERPRET_F64);
@@ -5305,10 +5322,20 @@ index 6430140..8d2ce04 100644
  	}
  
 diff --git a/src/Cafe/HW/Espresso/Recompiler/IML/IMLOptimizer.cpp b/src/Cafe/HW/Espresso/Recompiler/IML/IMLOptimizer.cpp
-index c8a8553..429be16 100644
+index c8a8553..691ecb1 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/IML/IMLOptimizer.cpp
 +++ b/src/Cafe/HW/Espresso/Recompiler/IML/IMLOptimizer.cpp
-@@ -730,12 +730,22 @@ static bool IMLIsSinglePrecisionRegister(const IMLSinglePrecisionRegisters& sing
+@@ -184,7 +184,8 @@ void PPCRecompiler_optimizeDirectIntegerCopiesScanForward(ppcImlGenContext_t* pp
+ 		imlInstruction->CheckRegisterUsage(&registersUsed);
+ 		if (registersUsed.readGPR1.IsValidAndSameRegID(gprIndex) ||
+ 			registersUsed.readGPR2.IsValidAndSameRegID(gprIndex) ||
+-			registersUsed.readGPR3.IsValidAndSameRegID(gprIndex))
++			registersUsed.readGPR3.IsValidAndSameRegID(gprIndex) ||
++			registersUsed.readGPR4.IsValidAndSameRegID(gprIndex))
+ 		{
+ 			break;
+ 		}
+@@ -730,12 +731,22 @@ static bool IMLIsSinglePrecisionRegister(const IMLSinglePrecisionRegisters& sing
  static void IMLUpdateSinglePrecisionRegisters(const IMLInstruction& inst, IMLSinglePrecisionRegisters& singlePrecisionRegisters)
  {
  	// calls and macros can change registers without reporting them
@@ -5331,7 +5358,7 @@ index c8a8553..429be16 100644
  
  	IMLReg result = IMLREG_INVALID;
  	bool knownSingle = false;
-@@ -746,6 +756,9 @@ static void IMLUpdateSinglePrecisionRegisters(const IMLInstruction& inst, IMLSin
+@@ -746,6 +757,9 @@ static void IMLUpdateSinglePrecisionRegisters(const IMLInstruction& inst, IMLSin
  		{
  		case IMLOperation::OP_FPR_ROUND_TO_SINGLE_PRECISION_BOTTOM:
  		case IMLOperation::OP_FPR_LOAD_ONE:
@@ -5341,7 +5368,7 @@ index c8a8553..429be16 100644
  			knownSingle = true;
  			break;
  		case IMLOperation::OP_FPR_NEGATE:
-@@ -755,6 +768,20 @@ static void IMLUpdateSinglePrecisionRegisters(const IMLInstruction& inst, IMLSin
+@@ -755,6 +769,20 @@ static void IMLUpdateSinglePrecisionRegisters(const IMLInstruction& inst, IMLSin
  			break;
  		}
  	}
@@ -5362,7 +5389,7 @@ index c8a8553..429be16 100644
  	else if (inst.type == IMLType::FPR_R_R && inst.operation == IMLOperation::OP_FPR_ASSIGN)
  	{
  		result = inst.op_fpr_r_r.regR;
-@@ -790,7 +817,16 @@ void IMLOptimizer_OptimizeSinglePrecisionStores(ppcImlGenContext_t& ppcImlGenCon
+@@ -790,7 +818,16 @@ void IMLOptimizer_OptimizeSinglePrecisionStores(ppcImlGenContext_t& ppcImlGenCon
  			if (inst.type == IMLType::FPR_STORE || inst.type == IMLType::FPR_STORE_INDEXED)
  				hasStore |= inst.op_storeLoad.mode == PPCREC_FPR_ST_MODE_SINGLE && !inst.op_storeLoad.flags2.notExpanded;
  			hasProducer |= inst.type == IMLType::FPR_R &&
@@ -8822,7 +8849,7 @@ index c08c98b..315d59a 100644
  			if ( lookupRangeSize == 0 )
  				lookupRangeSize = 1;
 diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-index 2bd0810..7c8591d 100644
+index 2bd0810..4079ed3 100644
 --- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 @@ -158,15 +158,37 @@ void LatteCP_signalEnterWait()
@@ -8999,7 +9026,29 @@ index 2bd0810..7c8591d 100644
  	return cmd;
  }
  
-@@ -1196,6 +1279,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
+@@ -996,6 +1079,21 @@ LatteCMDPtr LatteCP_itHLECopyColorBufferToScanBuffer(LatteCMDPtr cmd, uint32 nWo
+ 
+ void LatteCP_dumpCommandBufferError(LatteCMDPtr cmdStart, LatteCMDPtr cmdEnd, LatteCMDPtr cmdError)
+ {
++#ifdef __EMSCRIPTEN__
++	// Deduplicate repeated dumps of the same static display list (a single bad DL runs 60x/s and would flood #log)
++	static struct { LatteCMDPtr s, e; } s_seen[8]{};
++	static uint32 s_seenCount = 0;
++	for (uint32 i = 0; i < std::min<uint32>(s_seenCount, 8); i++)
++	{
++		if (s_seen[i].s == cmdStart && s_seen[i].e == cmdEnd)
++			return;
++	}
++	if (s_seenCount < 8)
++		s_seen[s_seenCount] = { cmdStart, cmdEnd };
++	else
++		return;
++	s_seenCount++;
++#endif
+ 	cemuLog_log(LogType::Force, "Detected error in GPU command buffer");
+ 	cemuLog_log(LogType::Force, "Dumping contents and info");
+ 	cemuLog_log(LogType::Force, "Buffer 0x{0:08x} Size 0x{1:08x}", memory_getVirtualOffsetFromPointer(cmdStart), memory_getVirtualOffsetFromPointer(cmdEnd));
+@@ -1196,6 +1294,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
  				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
  				LatteCMDPtr cmdData = cmd;
  				cmd += nWords;
@@ -9007,7 +9056,7 @@ index 2bd0810..7c8591d 100644
  				switch (itCode)
  				{
  				case IT_SET_CONTEXT_REG:
-@@ -1524,7 +1608,7 @@ void LatteCP_ProcessRingbuffer()
+@@ -1524,7 +1623,7 @@ void LatteCP_ProcessRingbuffer()
  			case IT_INDIRECT_BUFFER_PRIV:
  			{
  				LatteCP_itIndirectBufferDepr(cmd, nWords);
@@ -11914,7 +11963,7 @@ index ca03b0e..cadae57 100644
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-index 08b93b1..74bffb6 100644
+index 08b93b1..e1aa4db 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 @@ -2,6 +2,14 @@
@@ -12234,7 +12283,7 @@ index 08b93b1..74bffb6 100644
  		// store floating point and Gekko registers
  		for (uint32 i = 0; i < 32; i++)
  		{
-@@ -1088,6 +1280,7 @@ namespace coreinit
+@@ -1088,10 +1280,15 @@ namespace coreinit
  		{
  			thread->context.gqr[i] = hCPU->spr.UGQR[0 + i];
  		}
@@ -12242,7 +12291,15 @@ index 08b93b1..74bffb6 100644
  
  		thread->context.srr0 = hCPU->instructionPointer;
  	}
-@@ -1118,6 +1311,9 @@ namespace coreinit
+ 
++#ifdef __EMSCRIPTEN__
++	std::atomic<PPCInterpreter_t*> g_webCoreLiveHcpu[3] = { nullptr, nullptr, nullptr };
++#endif
++
+ 	void __OSStoreThread(OSThread_t* thread, PPCInterpreter_t* hCPU)
+ 	{
+ 		if (thread->state == OSThread_t::THREAD_STATE::STATE_RUNNING)
+@@ -1118,7 +1315,13 @@ namespace coreinit
  		else
  			executedCycles -= hCPU->skippedCycles;
  		thread->totalCycles += (uint64)executedCycles;
@@ -12250,9 +12307,13 @@ index 08b93b1..74bffb6 100644
 +		::g_webGuestCycles.fetch_add((uint64)executedCycles, std::memory_order_relaxed);
 +#endif
  		// store context and set current thread to null
++#ifdef __EMSCRIPTEN__
++		g_webCoreLiveHcpu[OSGetCoreId()].store(nullptr, std::memory_order_release);
++#endif
  		__OSThreadStoreContext(hCPU, thread);
  		OSSetCurrentThread(OSGetCoreId(), nullptr);
-@@ -1134,6 +1330,11 @@ namespace coreinit
+ 		PPCInterpreter_setCurrentInstance(nullptr);
+@@ -1134,7 +1337,15 @@ namespace coreinit
  		hCPU->coreInterruptMask = 1;
  		PPCInterpreter_setCurrentInstance(hCPU);
  		OSSetCurrentThread(OSGetCoreId(), thread);
@@ -12262,9 +12323,13 @@ index 08b93b1..74bffb6 100644
 +		hCPU->webCurThreadMptrBE = _swapEndianU32(curThreadMptr);
 +#endif
  		__OSThreadLoadContext(hCPU, thread);
++#ifdef __EMSCRIPTEN__
++		g_webCoreLiveHcpu[coreIndex].store(hCPU, std::memory_order_release);
++#endif
  		thread->context.upir = coreIndex;
  		thread->quantumTicks = ppcThreadQuantum;
-@@ -1148,7 +1349,28 @@ namespace coreinit
+ 		// statistics
+@@ -1148,7 +1359,28 @@ namespace coreinit
  	{
  		uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
  		// run one timeslice
@@ -12293,7 +12358,7 @@ index 08b93b1..74bffb6 100644
  		hCPU->skippedCycles = 0;
  		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
  		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
-@@ -1199,6 +1421,10 @@ namespace coreinit
+@@ -1199,6 +1431,10 @@ namespace coreinit
  
  	void __OSCheckSystemEvents()
  	{
@@ -12304,7 +12369,7 @@ index 08b93b1..74bffb6 100644
  		// AX update
  		snd_core::AXOut_update();
  		// alarm update
-@@ -1216,6 +1442,9 @@ namespace coreinit
+@@ -1216,6 +1452,9 @@ namespace coreinit
  		bool isMainCore = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
  		sint32 coreIndex = t_assignedCoreIndex;
  		__OSUnlockScheduler();
@@ -12314,7 +12379,7 @@ index 08b93b1..74bffb6 100644
  		while (true)
  		{
  			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
-@@ -1226,12 +1455,26 @@ namespace coreinit
+@@ -1226,12 +1465,26 @@ namespace coreinit
  				{
  					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
  					__OSSwitchToThreadFiber(nextThread, coreIndex);
@@ -12341,7 +12406,7 @@ index 08b93b1..74bffb6 100644
  				if(g_isMulticoreMode == false)
  					coreIndex = (coreIndex + 1) % 3;
  			}
-@@ -1245,12 +1488,24 @@ namespace coreinit
+@@ -1245,12 +1498,24 @@ namespace coreinit
  		}
  	}
  
@@ -12366,7 +12431,7 @@ index 08b93b1..74bffb6 100644
  
  		//if (ppcInterpreterCurrentInstance)
  		//	debug_printf("Core %d store thread %08x (t = %d)\n", hostThread->ppcInstance.sprNew.UPIR, memory_getVirtualOffsetFromPointer(hostThread->thread), t_assignedCoreIndex);
-@@ -1280,6 +1535,27 @@ namespace coreinit
+@@ -1280,6 +1545,27 @@ namespace coreinit
  		bool isMainThread = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
  
  		// find next thread to run
@@ -12394,7 +12459,7 @@ index 08b93b1..74bffb6 100644
  		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
  		if(isMainThread)
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
-@@ -1292,11 +1568,18 @@ namespace coreinit
+@@ -1292,11 +1578,18 @@ namespace coreinit
  		{
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
  		}
@@ -12413,7 +12478,7 @@ index 08b93b1..74bffb6 100644
  		__OSLoadThread(hostThread->m_thread, &hostThread->ppcInstance, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
  	}
-@@ -1316,6 +1599,10 @@ namespace coreinit
+@@ -1316,6 +1609,10 @@ namespace coreinit
  		PPCInterpreter_t* hCPU = &hostThread->ppcInstance;
  		__OSLoadThread(hostThread->m_thread, hCPU, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
@@ -12424,7 +12489,7 @@ index 08b93b1..74bffb6 100644
  		__OSUnlockScheduler(); // lock is always held when switching to a fiber, so we need to unlock it here
  		while (true)
  		{
-@@ -1332,6 +1619,40 @@ namespace coreinit
+@@ -1332,6 +1629,40 @@ namespace coreinit
  			hCPU->reservedMemAddr = 0;
  			hCPU->reservedMemValue = 0;
  
@@ -12465,7 +12530,7 @@ index 08b93b1..74bffb6 100644
  			// reschedule
  			__OSLockScheduler();
  			__OSThreadSwitchToNext();
-@@ -1339,7 +1660,7 @@ namespace coreinit
+@@ -1339,7 +1670,7 @@ namespace coreinit
  		}
  	}
  
@@ -12474,7 +12539,7 @@ index 08b93b1..74bffb6 100644
  	#include <unistd.h>
  	#include <sys/prctl.h>
  
-@@ -1360,7 +1681,7 @@ namespace coreinit
+@@ -1360,7 +1691,7 @@ namespace coreinit
  
  		ConfigureHostFloatingPointEnvironment();
  
@@ -12483,7 +12548,7 @@ index 08b93b1..74bffb6 100644
  		if (g_gdbstub)
  		{
  			// need to allow the GDBStub to attach to our thread
-@@ -1426,7 +1747,7 @@ namespace coreinit
+@@ -1426,7 +1757,7 @@ namespace coreinit
  			threadItr.join();
  		sSchedulerThreads.clear();
  		g_schedulerThreadHandles.clear();
@@ -12492,7 +12557,7 @@ index 08b93b1..74bffb6 100644
  		{
  			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
  			g_schedulerThreadIds.clear();
-@@ -1602,7 +1923,11 @@ namespace coreinit
+@@ -1602,7 +1933,11 @@ namespace coreinit
  		cafeExportRegister("coreinit", OSSleepThread, LogType::CoreinitThread);
  		cafeExportRegister("coreinit", OSWakeupThread, LogType::CoreinitThread);
  
@@ -12504,7 +12569,7 @@ index 08b93b1..74bffb6 100644
  		cafeExportRegister("coreinit", OSSleepTicks, LogType::CoreinitThread);
  
  		cafeExportRegister("coreinit", OSSetThreadDeallocator, LogType::CoreinitThread);
-@@ -1631,6 +1956,9 @@ namespace coreinit
+@@ -1631,6 +1966,9 @@ namespace coreinit
  		{
  			g_coreRunQueueThreadCount[i].reset();
  			OSInitThreadQueue(g_coreRunQueue.GetPtr() + i);
@@ -12514,7 +12579,7 @@ index 08b93b1..74bffb6 100644
  		}
  		for (sint32 i = 0; i < Espresso::CORE_COUNT; i++)
  			__currentCoreThread[i] = nullptr;
-@@ -1638,3 +1966,109 @@ namespace coreinit
+@@ -1638,3 +1976,173 @@ namespace coreinit
  		__OSInitTerminatorThreads();
  	}
  }
@@ -12537,6 +12602,7 @@ index 08b93b1..74bffb6 100644
 +
 +void WebDumpThreads()
 +{
++	extern volatile uint32_t g_webZone;
 +	s_activeThreadListSRWLock.LockRead();
 +	for (OSThread_t* t : s_activeThreads)
 +	{
@@ -12564,7 +12630,70 @@ index 08b93b1..74bffb6 100644
 +	for (int i = 0; i < 3; i++)
 +	{
 +		OSThread_t* t = coreinit::__currentCoreThread[i];
-+		fprintf(stderr, "  core%d running: %08x\n", i, t ? memory_getVirtualOffsetFromPointer(t) : 0);
++		PPCInterpreter_t* live = coreinit::g_webCoreLiveHcpu[i].load(std::memory_order_acquire);
++		if (live)
++		{
++			uint32 lpc = live->instructionPointer;
++			uint32 llr = live->spr.LR;
++			uint32 lsp = live->gpr[1];
++			fprintf(stderr, "  core%d running: %08x live_pc=%08x (%s) live_lr=%08x sp=%08x\n",
++				i, t ? memory_getVirtualOffsetFromPointer(t) : 0, lpc, WebHLENameAt(lpc), llr, lsp);
++			std::string bt = "    live_bt:";
++			uint32 sp = lsp;
++			for (int d = 0; d < 16 && sp >= 0x01000000 && sp < 0x50000000 && memory_isAddressRangeAccessible(sp, 8); d++)
++			{
++				uint32 next = memory_readU32(sp);
++				if (next <= sp || !memory_isAddressRangeAccessible(next, 8))
++					break;
++				uint32 retLr = memory_readU32(next + 4);
++				bt += fmt::format(" {:08x}", retLr);
++				sp = next;
++			}
++			fprintf(stderr, "%s\n", bt.c_str());
++		}
++		else
++		{
++			fprintf(stderr, "  core%d running: %08x\n", i, t ? memory_getVirtualOffsetFromPointer(t) : 0);
++		}
++	}
++	// 250ms live PC hotspot sampler across all 3 cores (catches tight-loop / 1-FPS spin hotspots)
++	std::unordered_map<uint64, uint32> pcHits[3];
++	uint32 activeCnt[3] = {0, 0, 0};
++	uint32 gpuZoneHits = 0;
++	for (int s = 0; s < 250; s++)
++	{
++		for (int c = 0; c < 3; c++)
++		{
++			PPCInterpreter_t* live = coreinit::g_webCoreLiveHcpu[c].load(std::memory_order_acquire);
++			if (live)
++			{
++				activeCnt[c]++;
++				uint64 key = ((uint64)live->instructionPointer << 32) | (uint64)live->spr.LR;
++				pcHits[c][key]++;
++			}
++		}
++		if (g_webZone != 1)
++			gpuZoneHits++;
++		std::this_thread::sleep_for(std::chrono::milliseconds(1));
++	}
++	fprintf(stderr, "  [sample 250ms] gpuBusy=%u/250 (zone=0x%x)\n", gpuZoneHits, (uint32)g_webZone);
++	for (int c = 0; c < 3; c++)
++	{
++		if (activeCnt[c] == 0)
++			continue;
++		std::vector<std::pair<uint64, uint32>> sorted(pcHits[c].begin(), pcHits[c].end());
++		std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.second > b.second; });
++		std::string line = fmt::format("  [sample core{} {}/250]:", c, activeCnt[c]);
++		for (size_t k = 0; k < sorted.size() && k < 8; k++)
++		{
++			uint32 pc = (uint32)(sorted[k].first >> 32);
++			uint32 lr = (uint32)(sorted[k].first & 0xFFFFFFFFu);
++			const char* hn = WebHLENameAt(pc);
++			line += hn[0]
++				? fmt::format(" {:08x}({}):lr={:08x}x{}", pc, hn, lr, sorted[k].second)
++				: fmt::format(" {:08x}:lr={:08x}x{}", pc, lr, sorted[k].second);
++		}
++		fprintf(stderr, "%s\n", line.c_str());
 +	}
 +}
 +#endif
