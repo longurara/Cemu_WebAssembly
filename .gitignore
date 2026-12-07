@@ -4,6 +4,7 @@
 /Cemu/
 /build-web/
 /build-*/
+/dist/
 /run/
 /.claude/
 /screenshots/

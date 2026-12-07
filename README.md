@@ -96,6 +96,19 @@ Open `http://localhost:8080/` in your browser. You can also import games directl
 
 > A Python fallback (`python web/serve.py --port 8080 --rom-dir <path>`) is also available for static/offline testing.
 
+### Deploying to Netlify
+
+This repository includes `netlify.toml` (with the required `COOP`/`COEP` headers for `SharedArrayBuffer`) and `web/tools/build_netlify.mjs`:
+
+1. Import the GitHub repository in **Netlify → Add new site → Import an existing project** — Netlify automatically detects `netlify.toml` (`command = "node web/tools/build_netlify.mjs"`, `publish = "dist"`).
+2. During each Netlify deploy, `web/tools/build_netlify.mjs` copies `web/shell/` into `dist/` and fetches the 4 prebuilt runtime files (`cemu_web.js`, `cemu_web.wasm`, `naga_shim.wasm`, `zstd_web.wasm`) from the `wasm-latest` GitHub Release into `dist/build/`.
+3. Whenever you rebuild the Wasm binaries locally, refresh the release assets with:
+   ```bash
+   node web/tools/publish_wasm_release.mjs
+   ```
+   and trigger a redeploy on Netlify (or push a commit to `main`).
+4. On static hosting (without `serve.mjs`), users load their own unpacked dumps or `.wua` files via **File → Load**; networking (`/ws-net`) gracefully falls back to offline mode.
+
 ### Useful URL Query Flags
 
 - `?nojit` — Disable the PowerPC → Wasm JIT and run on the interpreter.
