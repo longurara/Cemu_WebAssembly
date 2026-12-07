@@ -880,6 +880,7 @@ int main(int argc, char* argv[])
 	if (!CemuWebLaunch(_utf8ToPath(argv[1])))
 		return 1;
 	// keep the runtime alive, emulation runs on its own threads
+	const bool webProf = getenv("CEMU_WEB_PROF") != nullptr;
 	uint64 lastSwaps = 0;
 	uint64 lastCycles = 0;
 	uint64 lastSwitches = 0;
@@ -899,8 +900,9 @@ int main(int argc, char* argv[])
 		printf("[Cemu] frames/s: %llu  total frames: %llu  draws: %llu  guest MHz: %.1f\n", (unsigned long long)dSwaps, (unsigned long long)swaps, (unsigned long long)draws, (double)(cycles - lastCycles) / 1e6);
 		lastSwaps = swaps;
 		lastCycles = cycles;
-		uint64 sw = g_webFiberSwitches.load();
+		if (webProf)
 		{
+			uint64 sw = g_webFiberSwitches.load();
 			extern std::atomic<uint64> g_webFiberWakeNs, g_webFiberSlowWakes, g_webSchedHeldUs, g_webSchedLongHolds;
 			static uint64 s_lastHeld = 0, s_lastLong = 0;
 			uint64 held = g_webSchedHeldUs.load(), lng = g_webSchedLongHolds.load();
@@ -925,9 +927,7 @@ int main(int argc, char* argv[])
 			printf("[Cemu] fiber switches/s: %llu  wake latency avg %.1f us, total %.0f ms/s, slow(>20us) %llu  vsync signals: %llu polls: %llu\n", (unsigned long long)n, n ? (double)(wns - s_lastWakeNs) / 1e3 / n : 0.0, (double)(wns - s_lastWakeNs) / 1e6, (unsigned long long)(slow - s_lastSlow), (unsigned long long)g_webVsyncSignals.load(), (unsigned long long)g_webVsyncPolls.load());
 			s_lastWakeNs = wns;
 			s_lastSlow = slow;
-		}
-		lastSwitches = sw;
-		{
+			lastSwitches = sw;
 			extern std::string WebGetGuestThreadBusy();
 			printf("[Cemu] guest thread busy ms/s:%s\n", WebGetGuestThreadBusy().c_str());
 			extern bool g_webHleStatsEnabled;

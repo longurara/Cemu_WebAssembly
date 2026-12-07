@@ -48,7 +48,7 @@ const DEFAULTS = {
   accountId: "80000001",
   netService: 0, // Offline
   renderer: "webgpu",
-  vsync: 0,
+  vsync: 1,
   asyncCompile: true,
   drawdoneSync: false,
   overrideGamma: false,
@@ -96,10 +96,18 @@ const settings = { ...DEFAULTS, ...rawSavedSettings };
 if (!isLocalDevHost && rawSavedSettings.loadMode === undefined && rawSavedSettings.httpSource === true) {
   settings.httpSource = false;
 }
+// Migrate old default vsync=0 once to Host-Driven VSync (1) to eliminate 60Hz beat-frequency micro-stutter
+if (!rawSavedSettings.vsyncV2 && rawSavedSettings.vsync === 0) {
+  settings.vsync = 1;
+  settings.vsyncV2 = true;
+  localStorage.setItem("cemu.settings", JSON.stringify(settings));
+}
+if (query.has("vsync")) settings.vsync = Math.max(0, Math.min(2, +query.get("vsync") || 0));
 if (localStorage.getItem("cemu.nojit") === "1") settings.jit = false;
 if (localStorage.getItem("cemu.perfOverlay") === "1" && settings.overlayPos === "off") settings.overlayPos = "tl";
 
 function saveSettings() {
+  settings.vsyncV2 = true;
   localStorage.setItem("cemu.settings", JSON.stringify(settings));
 }
 
@@ -841,7 +849,7 @@ async function syncWakeLock() {
 document.addEventListener("visibilitychange", syncWakeLock);
 
 function handleOutput(line) {
-  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] cp ops") || line.startsWith("[WebGPU] detail") || line.startsWith("[WebGPU] passes") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[WebGPU] streamout draws") || line.startsWith("[Cemu] fiber") || line.startsWith("[Cemu] guest thread") || line.startsWith("[Cemu] guest HLE") || line.startsWith("[Cemu] FPS:") || line.startsWith("[wasmjit]")) {
+  if (line.startsWith("[Cemu] frames/s") || line.startsWith("[Cemu] jit funcs") || line.startsWith("[WebGPU] frame pace") || line.startsWith("[WebGPU] ms/s") || line.startsWith("[WebGPU] readback forced") || line.startsWith("[WebGPU] gpu thread") || line.startsWith("[WebGPU] cp ops") || line.startsWith("[WebGPU] detail") || line.startsWith("[WebGPU] passes") || line.startsWith("[WebGPU] draw breakdown") || line.startsWith("[WebGPU] streamout draws") || line.startsWith("[Cemu] fiber") || line.startsWith("[Cemu] guest thread") || line.startsWith("[Cemu] guest HLE") || line.startsWith("[Cemu] FPS:") || line.startsWith("[wasmjit]")) {
     const s = (window.cemuStatLines = window.cemuStatLines || []);
     s.push(Math.round(performance.now() / 1000) + " " + line);
     if (s.length > 2000) s.splice(0, s.length - 2000);

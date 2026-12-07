@@ -45,28 +45,82 @@
 #include <unordered_map>
 #include <map>
 #include <deque>
+#include <thread>
+#include <condition_variable>
 #include "Cafe/HW/Latte/Core/WebZone.h"
+
+extern void LatteTiming_WebNudgePhaseNs(sint64 deltaNs);
+extern bool LatteTiming_getCustomVsyncFrequency(sint32& customFrequency);
 
 // ------------------------------------------------------------------------------------ JS glue
 
+EM_ASYNC_JS(double, wgr_measure_disp_dt, (), {
+	if (typeof requestAnimationFrame !== 'function') return 16.6667;
+	const dts = [];
+	let prev = 0;
+	for (let i = 0; i < 8; i++) {
+		const ts = await new Promise(resolve => {
+			let done = false;
+			const tm = setTimeout(() => { if (!done) { done = true; resolve(-1); } }, 200);
+			requestAnimationFrame(t => { if (!done) { done = true; clearTimeout(tm); resolve(t); } });
+		});
+		if (ts < 0) break;
+		if (prev > 0) {
+			const dt = ts - prev;
+			if (dt >= 2.0 && dt <= 50.0) dts.push(dt);
+		}
+		prev = ts;
+	}
+	if (!dts.length) return 16.6667;
+	dts.sort((a, b) => a - b);
+	return dts[dts.length >> 1];
+});
+
 EM_ASYNC_JS(void, wgr_yield, (), {
-	// yield to the event loop so the OffscreenCanvas frame gets committed
+	// yield to the event loop so the OffscreenCanvas frame gets committed (reuse single MessageChannel to avoid 60/s DOM GC churn)
+	if (!self._wgrYieldCh) {
+		self._wgrYieldCh = new MessageChannel();
+		self._wgrYieldCh.port1.onmessage = () => {
+			const fn = self._wgrYieldResolve;
+			self._wgrYieldResolve = null;
+			if (fn) fn();
+		};
+	}
 	await new Promise(r => {
-		const ch = new MessageChannel();
-		ch.port1.onmessage = () => r();
-		ch.port2.postMessage(0);
+		self._wgrYieldResolve = r;
+		self._wgrYieldCh.port2.postMessage(0);
 	});
 });
 
-EM_ASYNC_JS(void, wgr_yield_vsync, (), {
+EM_ASYNC_JS(double, wgr_yield_vsync, (), {
+	const t0 = performance.now();
 	if (typeof requestAnimationFrame === 'function') {
-		await new Promise(r => requestAnimationFrame(() => r()));
-	} else {
-		await new Promise(r => {
-			const ch = new MessageChannel();
-			ch.port1.onmessage = () => r();
-			ch.port2.postMessage(0);
+		const ok = await new Promise(resolve => {
+			let done = false;
+			const tm = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 40);
+			requestAnimationFrame(() => {
+				if (!done) {
+					done = true;
+					clearTimeout(tm);
+					resolve(true);
+				}
+			});
 		});
+		return ok ? (performance.now() - t0) : -1.0;
+	} else {
+		if (!self._wgrYieldCh) {
+			self._wgrYieldCh = new MessageChannel();
+			self._wgrYieldCh.port1.onmessage = () => {
+				const fn = self._wgrYieldResolve;
+				self._wgrYieldResolve = null;
+				if (fn) fn();
+			};
+		}
+		await new Promise(r => {
+			self._wgrYieldResolve = r;
+			self._wgrYieldCh.port2.postMessage(0);
+		});
+		return -1.0;
 	}
 });
 
@@ -1357,6 +1411,8 @@ class WebGPURenderer final : public Renderer
 		}
 		m_rbBufPool.clear();
 		g_rbPendingMap.clear();
+		for (int i = 0; i < MAX_INFLIGHT_FRAMES; i++)
+			m_frameDoneValid[i] = false;
 		if (m_padSurface)
 		{
 			wgpuSurfaceUnconfigure(m_padSurface);
@@ -1810,6 +1866,8 @@ class WebGPURenderer final : public Renderer
 		CreateDummyTextures();
 		WGPUBindGroupLayoutDescriptor eb = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 		m_emptyBGL = wgpuDeviceCreateBindGroupLayout(m_device, &eb);
+		m_dispDtMs = wgr_measure_disp_dt();
+		printf("[WebGPU] display refresh ~%.2f Hz (%.2f ms)\n", 1000.0 / std::max(1.0, m_dispDtMs), m_dispDtMs);
 	}
 
 	void Shutdown() override
@@ -2415,6 +2473,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		m_vertexMirror.Flush(m_queue, m_vertexRing);
 		wgpuQueueSubmit(m_queue, 1, &cb);
 		m_submitSerial++;
+		m_submitsInReport++;
 		MapSubmittedOccBatches();
 		if (!g_rbPendingMap.empty())
 			WebGPUReadback_MapSubmitted(m_submitSerial);
@@ -2993,6 +3052,17 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		const uint32_t zonePrev = g_webZone;
 		g_webZone = 0x2001;
 		Submit();
+		if (s_wgrProf)
+		{
+			double subNow = emscripten_get_now();
+			if (m_lastSubmitNow > 0.0)
+			{
+				double sdt = subNow - m_lastSubmitNow;
+				if (sdt >= 0.0 && sdt < 2000.0 && m_submitDts.size() < 256)
+					m_submitDts.push_back((float)sdt);
+			}
+			m_lastSubmitNow = subNow;
+		}
 		g_webZone = 0x2002;
 		if (m_frameView)
 		{
@@ -3011,11 +3081,70 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		{
 			WgrScopedTimer _t(m_tYield);
 			g_webZone = 0x2003;
-			if (GetConfig().vsync.GetValue() > 0)
-				wgr_yield_vsync();
+			const int vsyncMode = GetConfig().vsync.GetValue();
+			const uint32 maxInflight = (vsyncMode >= 2) ? 1u : (uint32)MAX_INFLIGHT_FRAMES;
+			// Cap GPU queue depth so heavy GPU scenes cannot pile up commands inside Dawn IPC and trigger multi-frame stalls.
+			if (m_queue && m_instance)
+			{
+				uint32 slot = m_frameDoneIdx % maxInflight;
+				if (m_frameDoneValid[slot])
+				{
+					WGPUFutureWaitInfo wi = {m_frameDoneFuts[slot], false};
+					if (wgpuInstanceWaitAny(m_instance, 1, &wi, 0) != WGPUWaitStatus_Success)
+						wgpuInstanceWaitAny(m_instance, 1, &wi, UINT64_MAX);
+					m_frameDoneValid[slot] = false;
+				}
+				WGPUQueueWorkDoneCallbackInfo wcb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+				wcb.mode = WGPUCallbackMode_WaitAnyOnly;
+				wcb.callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void*, void*) {};
+				m_frameDoneFuts[slot] = wgpuQueueOnSubmittedWorkDone(m_queue, wcb);
+				m_frameDoneValid[slot] = true;
+				m_frameDoneIdx = (slot + 1) % maxInflight;
+			}
+			if (vsyncMode >= 1)
+			{
+				double waitMs = wgr_yield_vsync();
+				if (waitMs >= 0.0)
+				{
+					m_lastRafWaitMs = waitMs;
+					// Gentle deadband VBlank-margin PLL: on integer refresh multiples (59.94/60/119.88/120/180/240 Hz),
+					// keep Submit() centered safely away from VBlank edges so zero frames slip across a VBlank boundary.
+					if (m_dispDtMs >= 2.0 && m_dispDtMs <= 35.0)
+					{
+						sint32 customHz = 0;
+						double targetHz = (LatteTiming_getCustomVsyncFrequency(customHz) && customHz > 0) ? (double)customHz : 60.0;
+						double targetMs = 1000.0 / targetHz;
+						double div = std::max(1.0, std::round(targetMs / m_dispDtMs));
+						if (std::abs(targetMs / div - m_dispDtMs) <= 0.8)
+						{
+							double safeMargin = std::min(m_dispDtMs * 0.25, 3.0);
+							double nudgeMs = 0.0;
+							if (waitMs < safeMargin)
+								nudgeMs = -(safeMargin - waitMs) * 0.12; // pull earlier -> increase margin before VBlank
+							else if (waitMs > m_dispDtMs - safeMargin && waitMs < m_dispDtMs + 2.0)
+								nudgeMs = (waitMs - (m_dispDtMs - safeMargin)) * 0.12; // push later -> stay clear of previous VBlank
+							if (nudgeMs != 0.0)
+								LatteTiming_WebNudgePhaseNs((sint64)(nudgeMs * 1e6));
+						}
+					}
+				}
+			}
 			else
+			{
 				wgr_yield(); // let the browser present the canvas frame
+			}
 			g_webZone = 0x2004;
+		}
+		if (s_wgrProf)
+		{
+			double swapNow = emscripten_get_now();
+			if (m_lastSwapNow > 0.0)
+			{
+				double dt = swapNow - m_lastSwapNow;
+				if (dt >= 0.0 && dt < 2000.0 && m_swapDts.size() < 256)
+					m_swapDts.push_back((float)dt);
+			}
+			m_lastSwapNow = swapNow;
 		}
 		ReportTimers();
 		g_webZone = zonePrev;
@@ -3026,6 +3155,59 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		double now = emscripten_get_now();
 		if (now - m_tLastReport >= 1000.0)
 		{
+			if (!s_wgrProf)
+			{
+				if (m_newShaders > 0)
+					printf("[WebGPU] shaders 0 (%u new)\n", m_newShaders);
+				m_newPipelines = m_newShaders = m_pipelineWaits = 0;
+				m_uploadBytes = 0;
+				m_reportDraws = 0;
+				m_submitsInReport = 0;
+				m_readbackForced = 0;
+				m_feedbackCopiesMade = m_feedbackCopiesReused = 0;
+				m_bcDirectUploads = m_bcStagedUploads = 0;
+				m_bgHits = m_bgMisses = m_uniformReused = m_uniformUploaded = m_stateSkipped = 0;
+				m_statLastPassSerial = m_passSerial;
+				m_statFboPasses = m_statProxyPasses = 0;
+				m_feedbackByTex.clear();
+				m_feedbackByShader.clear();
+				m_endPassSites.clear();
+				m_xfbDraws = 0;
+				m_tLastReport = now;
+				return;
+			}
+			if (!m_swapDts.empty())
+			{
+				std::sort(m_swapDts.begin(), m_swapDts.end());
+				size_t n = m_swapDts.size();
+				float mn = m_swapDts[0];
+				float p50 = m_swapDts[n / 2];
+				float p95 = m_swapDts[std::min(n - 1, (n * 95) / 100)];
+				float p99 = m_swapDts[std::min(n - 1, (n * 99) / 100)];
+				float mx = m_swapDts[n - 1];
+				uint32 jank20 = 0, jank25 = 0;
+				for (float d : m_swapDts)
+				{
+					if (d > 20.0f) jank20++;
+					if (d > 25.0f) jank25++;
+				}
+				printf("[WebGPU] frame pace (%zu frames, vsync=%d, disp=%.2fms, wait=%.2fms): min=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms jank>20ms=%u >25ms=%u submits=%u\n",
+					n, GetConfig().vsync.GetValue(), m_dispDtMs, m_lastRafWaitMs,
+					mn, p50, p95, p99, mx, jank20, jank25, m_submitsInReport);
+				m_swapDts.clear();
+			}
+			if (!m_submitDts.empty())
+			{
+				std::sort(m_submitDts.begin(), m_submitDts.end());
+				size_t sn = m_submitDts.size();
+				uint32 sj20 = 0;
+				for (float d : m_submitDts) if (d > 20.0f) sj20++;
+				printf("[WebGPU] frame pace (emu submit, %zu frames): min=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms jank>20ms=%u\n",
+					sn, m_submitDts[0], m_submitDts[sn / 2], m_submitDts[std::min(sn - 1, (sn * 95) / 100)],
+					m_submitDts[std::min(sn - 1, (sn * 99) / 100)], m_submitDts[sn - 1], sj20);
+				m_submitDts.clear();
+			}
+			m_submitsInReport = 0;
 			printf("[WebGPU] ms/s: beginSeq %.0f draw %.0f (pipelines %.0f, %u new, %u waited) shaders %.0f (%u new) yield %.0f uploads %.1f MB draws %u\n", m_tBegin, m_tDraw, m_tPipeline, m_newPipelines, m_pipelineWaits, m_tShader, m_newShaders, m_tYield, m_uploadBytes / 1e6, m_reportDraws);
 			extern std::atomic<uint32> g_rbStarted, g_rbCollected, g_rbOk, g_rbSkipped, g_rbInitiated;
 			printf("[WebGPU] readback forced %u wait %.0f ms/s started %u collected %u ok %u skipped %u initiated %u\n", m_readbackForced, m_tReadbackWait, g_rbStarted.load(), g_rbCollected.load(), g_rbOk.load(), g_rbSkipped.load(), g_rbInitiated.load());
@@ -3087,7 +3269,6 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			g_webCPIdleMs = g_webCPSemWaitMs = g_webCPFlipWaitMs = g_webCPWaitRegMemMs = 0;
 			printf("[WebGPU] draw breakdown ms/s: sync %.0f getPipeline %.0f bindGroups %.0f vertex+draw %.0f | bg cache hits %u misses %u | uniforms reused %u uploaded %u | state calls skipped %u\n", m_tSync, m_tGetPipe, m_tBind, m_tVtx, m_bgHits, m_bgMisses, m_uniformReused, m_uniformUploaded, m_stateSkipped);
 			printf("[WebGPU] detail: indices %.0f ms, uniforms %.0f ms (cmp %.1f MB copy %.1f MB flush %.1f MB)\n", m_tIdx, m_tUni, m_uniformCmpBytes / 1e6, m_uniformCopyBytes / 1e6, m_uniformFlushBytes / 1e6);
-			if (s_wgrProf)
 			{
 				extern std::atomic<uint32> g_webFibersLive, g_webFibersPeak, g_webFibersCreated;
 				struct mallinfo mi = mallinfo();
@@ -3103,11 +3284,10 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			m_bgHits = m_bgMisses = m_uniformReused = m_uniformUploaded = m_stateSkipped = 0;
 			m_tBegin = m_tDraw = m_tPipeline = m_tShader = m_tYield = 0;
 			m_tSync = m_tGetPipe = m_tBind = m_tVtx = 0;
-			m_newPipelines = m_newShaders = 0;
+			m_newPipelines = m_newShaders = m_pipelineWaits = 0;
 			m_uploadBytes = 0;
 			m_reportDraws = 0;
 			m_tLastReport = now;
-			FlushWgslCache();
 			if (m_xfbDraws || m_xfbSkipped)
 				printf("[WebGPU] streamout draws %u skipped %u\n", m_xfbDraws, m_xfbSkipped);
 			m_xfbDraws = 0;
@@ -3893,6 +4073,17 @@ fn sampleTex(uv: vec2f) -> vec3f {
 	double m_tShader = 0, m_tPipeline = 0, m_tDraw = 0, m_tBegin = 0, m_tYield = 0, m_tLastReport = 0;
 	double m_tSync = 0, m_tGetPipe = 0, m_tBind = 0, m_tVtx = 0;
 	uint32 m_newPipelines = 0, m_newShaders = 0, m_reportDraws = 0;
+	static constexpr int MAX_INFLIGHT_FRAMES = 2;
+	WGPUFuture m_frameDoneFuts[MAX_INFLIGHT_FRAMES]{};
+	bool m_frameDoneValid[MAX_INFLIGHT_FRAMES]{};
+	uint32 m_frameDoneIdx = 0;
+	double m_dispDtMs = 16.6667;
+	double m_lastRafWaitMs = 0.0;
+	double m_lastSwapNow = 0.0;
+	double m_lastSubmitNow = 0.0;
+	std::vector<float> m_swapDts;
+	std::vector<float> m_submitDts;
+	uint32 m_submitsInReport = 0;
 	bool m_rtStatsEnabled = getenv("CEMU_WEB_RTSTATS") != nullptr;
 	bool m_xfbActive = false;
 	uint32 m_xfbDraws = 0, m_xfbSkipped = 0;
@@ -4191,10 +4382,14 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		uint32 payloadCrc;
 	};
 	std::unordered_map<WgslCacheKey, std::string, WgslCacheKeyHash> m_wgslCache;
-	FILE* m_wgslCacheFp = nullptr;
+	std::string m_wgslCachePath;
+	std::mutex m_wgslWriteMtx;
+	std::condition_variable m_wgslWriteCv;
+	std::vector<uint8> m_wgslWriteBuf;
+	bool m_wgslWriterStop = false;
+	std::thread m_wgslWriterThread;
 	uint64 m_wgslCacheTitleId = 0xFFFFFFFFFFFFFFFFull;
 	bool m_wgslCacheDisabled = false;
-	uint32 m_wgslCacheDirty = 0;
 	uint32 m_wgslCacheHits = 0;
 	uint32 m_wgslCacheMisses = 0;
 
@@ -4214,23 +4409,64 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		return WgslCacheKey{h1, h2, (uint32)n, (uint32)stage};
 	}
 
-	void FlushWgslCache()
+	void StartWgslWriter(const std::string& pathStr)
 	{
-		if (m_wgslCacheFp && m_wgslCacheDirty > 0)
+		StopWgslWriter();
+		m_wgslCachePath = pathStr;
+		m_wgslWriterStop = false;
+		m_wgslWriterThread = std::thread([this]() {
+			FILE* fp = nullptr;
+			std::vector<uint8> batch;
+			while (true)
+			{
+				{
+					std::unique_lock lk(m_wgslWriteMtx);
+					m_wgslWriteCv.wait_for(lk, std::chrono::seconds(3), [this]() {
+						return m_wgslWriterStop || m_wgslWriteBuf.size() >= 32768;
+					});
+					if (!m_wgslWriteBuf.empty())
+						batch.swap(m_wgslWriteBuf);
+					if (batch.empty() && m_wgslWriterStop)
+						break;
+				}
+				if (!batch.empty())
+				{
+					if (!fp && !m_wgslCachePath.empty())
+						fp = fopen(m_wgslCachePath.c_str(), "ab");
+					if (fp)
+					{
+						fwrite(batch.data(), 1, batch.size(), fp);
+						fflush(fp);
+					}
+					batch.clear();
+				}
+			}
+			if (fp)
+			{
+				fflush(fp);
+				fclose(fp);
+			}
+		});
+	}
+
+	void StopWgslWriter()
+	{
+		if (m_wgslWriterThread.joinable())
 		{
-			fflush(m_wgslCacheFp);
-			m_wgslCacheDirty = 0;
+			{
+				std::lock_guard lk(m_wgslWriteMtx);
+				m_wgslWriterStop = true;
+			}
+			m_wgslWriteCv.notify_all();
+			m_wgslWriterThread.join();
 		}
+		m_wgslWriteBuf.clear();
+		m_wgslCachePath.clear();
 	}
 
 	void CloseWgslCache()
 	{
-		if (m_wgslCacheFp)
-		{
-			fflush(m_wgslCacheFp);
-			fclose(m_wgslCacheFp);
-			m_wgslCacheFp = nullptr;
-		}
+		StopWgslWriter();
 		if (m_wgslCacheHits || m_wgslCacheMisses)
 		{
 			printf("[WebGPU] shader cache summary: %u hits, %u translated (%zu entries)\n",
@@ -4238,7 +4474,6 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		}
 		m_wgslCache.clear();
 		m_wgslCacheTitleId = 0xFFFFFFFFFFFFFFFFull;
-		m_wgslCacheDirty = 0;
 		m_wgslCacheHits = 0;
 		m_wgslCacheMisses = 0;
 	}
@@ -4319,26 +4554,19 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			{
 				// Truncate cleanly to the last verified record
 				truncate(pathStr.c_str(), (off_t)validEnd);
-				m_wgslCacheFp = fopen(pathStr.c_str(), "ab");
 			}
-			else
+			else if (FILE* wf = fopen(pathStr.c_str(), "wb"))
 			{
-				m_wgslCacheFp = fopen(pathStr.c_str(), "wb");
-				if (m_wgslCacheFp)
-				{
-					WgslCacheFileHeader hdr{};
-					memcpy(hdr.magic, WGSL_CACHE_MAGIC, sizeof(WGSL_CACHE_MAGIC));
-					hdr.version = WGSL_CACHE_VERSION;
-					hdr.reserved = 0;
-					fwrite(&hdr, sizeof(hdr), 1, m_wgslCacheFp);
-					fflush(m_wgslCacheFp);
-				}
+				WgslCacheFileHeader hdr{};
+				memcpy(hdr.magic, WGSL_CACHE_MAGIC, sizeof(WGSL_CACHE_MAGIC));
+				hdr.version = WGSL_CACHE_VERSION;
+				hdr.reserved = 0;
+				fwrite(&hdr, sizeof(hdr), 1, wf);
+				fflush(wf);
+				fclose(wf);
 			}
 		}
-		else
-		{
-			m_wgslCacheFp = fopen(pathStr.c_str(), "ab");
-		}
+		StartWgslWriter(pathStr);
 
 		if (!m_wgslCache.empty())
 			printf("[WebGPU] shader cache: loaded %zu cached WGSL shaders (%s)\n", m_wgslCache.size(), fname.c_str());
@@ -4371,23 +4599,24 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		auto [it, inserted] = m_wgslCache.emplace(key, wgsl);
 		if (!inserted)
 			return;
-		if (m_wgslCacheFp)
+		WgslCacheRecHeader rec{};
+		rec.h1 = key.h1;
+		rec.h2 = key.h2;
+		rec.srcLen = key.srcLen;
+		rec.stage = key.stage;
+		rec.wgslLen = (uint32)wgsl.size();
+		rec.payloadCrc = (uint32)crc32(0, (const Bytef*)wgsl.data(), rec.wgslLen);
+		bool wake = false;
 		{
-			WgslCacheRecHeader rec{};
-			rec.h1 = key.h1;
-			rec.h2 = key.h2;
-			rec.srcLen = key.srcLen;
-			rec.stage = key.stage;
-			rec.wgslLen = (uint32)wgsl.size();
-			rec.payloadCrc = (uint32)crc32(0, (const Bytef*)wgsl.data(), rec.wgslLen);
-			if (fwrite(&rec, sizeof(rec), 1, m_wgslCacheFp) == 1 &&
-				fwrite(wgsl.data(), 1, rec.wgslLen, m_wgslCacheFp) == rec.wgslLen)
-			{
-				m_wgslCacheDirty++;
-				if (m_wgslCacheDirty >= 32)
-					FlushWgslCache();
-			}
+			std::lock_guard lk(m_wgslWriteMtx);
+			size_t oldSz = m_wgslWriteBuf.size();
+			m_wgslWriteBuf.resize(oldSz + sizeof(rec) + rec.wgslLen);
+			memcpy(m_wgslWriteBuf.data() + oldSz, &rec, sizeof(rec));
+			memcpy(m_wgslWriteBuf.data() + oldSz + sizeof(rec), wgsl.data(), rec.wgslLen);
+			wake = m_wgslWriteBuf.size() >= 32768;
 		}
+		if (wake)
+			m_wgslWriteCv.notify_one();
 	}
 
 	RendererShader* shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool compileAsync, bool isGfxPackSource) override
