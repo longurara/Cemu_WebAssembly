@@ -26,6 +26,9 @@
   --status: #1c1c1c;
   --good: #6ccb5f;
   --warn: #fcb93c;
+  --scroll-thumb: rgba(255, 255, 255, 0.22);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.40);
+  --scroll-thumb-active: rgba(255, 255, 255, 0.56);
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -54,9 +57,29 @@
   --status: #f0f0f0;
   --good: #0f7b0f;
   --warn: #9d5d00;
+  --scroll-thumb: rgba(0, 0, 0, 0.22);
+  --scroll-thumb-hover: rgba(0, 0, 0, 0.40);
+  --scroll-thumb-active: rgba(0, 0, 0, 0.55);
 }
 
 * { box-sizing: border-box; }
+
+/* Sleek Win11-style custom scrollbars (dark & light) */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:active { background: var(--scroll-thumb-active); border: 2px solid transparent; background-clip: content-box; }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+}
 html, body { height: 100%; }
 body {
   margin: 0;
@@ -133,10 +156,10 @@ kbd { font: inherit; color: var(--muted); margin-left: auto; padding-left: 28px;
 .mode-choices { display: grid; gap: 8px; margin-top: 8px; }
 .mode-card {
   display: grid; gap: 4px; text-align: left; padding: 10px 12px; border-radius: 5px;
-  background: var(--input); color: var(--text); border: 1px solid var(--border);
+  background: var(--input); color: var(--text); border: 1px solid var(--input-line);
   cursor: pointer; font: inherit; transition: border-color .12s, background .12s;
 }
-.mode-card:hover { border-color: var(--accent); background: var(--hover); }
+.mode-card:hover { border-color: var(--accent); background: var(--menu-hover); }
 .mode-card.recommended { border-color: rgba(52, 211, 153, 0.55); }
 .mode-card-head { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 .mode-card-head .ico { width: 15px; height: 15px; color: var(--accent); }
