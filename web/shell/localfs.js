@@ -36,6 +36,25 @@ async function idbGetAll(storeName) {
   });
 }
 
+async function idbGet(storeName, key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readonly");
+    const req = tx.objectStore(storeName).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function hasLocalListingCache() {
+  try {
+    const rec = await idbGet(STORE_CACHE, "listing");
+    return !!(rec && Array.isArray(rec.files) && rec.files.length > 0);
+  } catch {
+    return false;
+  }
+}
+
 async function idbPut(storeName, value) {
   const db = await openDb();
   return new Promise((resolve, reject) => {
@@ -149,8 +168,9 @@ export async function addLocalDirectoryMount(dirHandle) {
     addedAt: Date.now(),
   };
   await idbPut(STORE_MOUNTS, rec);
+  await clearScopedListingCaches();
   await ensureLocalSwReady();
-  await rebuildLocalListingCache();
+  await notifySwRefresh();
   return rec;
 }
 
@@ -166,19 +186,21 @@ export async function addLocalFileMount(fileHandle) {
   };
   await idbPut(STORE_MOUNTS, rec);
   await ensureLocalSwReady();
-  await rebuildLocalListingCache();
+  await notifySwRefresh();
   return rec;
 }
 
 export async function removeLocalMount(id) {
   await idbDelete(STORE_MOUNTS, id);
-  await rebuildLocalListingCache();
+  await clearScopedListingCaches();
+  await notifySwRefresh();
 }
 
 export async function clearAllLocalMounts() {
   const mounts = await listLocalMounts();
   for (const m of mounts) await idbDelete(STORE_MOUNTS, m.id);
-  await rebuildLocalListingCache();
+  await clearScopedListingCaches();
+  await notifySwRefresh();
 }
 
 export async function queryMountPermission(mount) {
@@ -213,7 +235,7 @@ export async function requestPermissionForMounts(mounts) {
     } catch {}
   }
   await ensureLocalSwReady();
-  await rebuildLocalListingCache();
+  await notifySwRefresh();
   return okCount;
 }
 
@@ -227,7 +249,7 @@ export async function ensureMountGrantedById(id) {
     try {
       const res = await m.handle.requestPermission({ mode: "read" });
       if (res === "granted") {
-        await rebuildLocalListingCache();
+        await notifySwRefresh();
         return true;
       }
     } catch {}
@@ -235,7 +257,19 @@ export async function ensureMountGrantedById(id) {
   return false;
 }
 
-async function walkDir(dirHandle, prefix, files, dirs) {
+export async function clearScopedListingCaches() {
+  try {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_CACHE, "readwrite");
+      tx.objectStore(STORE_CACHE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {}
+}
+
+async function walkDir(dirHandle, prefix, files, dirs, onProgress) {
   const subDirs = [];
   const fileHandles = [];
   let hasAny = false;
@@ -247,7 +281,7 @@ async function walkDir(dirHandle, prefix, files, dirs) {
   if (!hasAny && prefix) {
     dirs.push(prefix.replace(/\/$/, ""));
   }
-  const BATCH = 24;
+  const BATCH = 32;
   for (let i = 0; i < fileHandles.length; i += BATCH) {
     const chunk = fileHandles.slice(i, i + BATCH);
     const items = await Promise.all(
@@ -263,39 +297,132 @@ async function walkDir(dirHandle, prefix, files, dirs) {
     for (const it of items) {
       if (it) files.push(it);
     }
+    if (onProgress) onProgress(files.length);
   }
   for (const [name, h] of subDirs) {
-    await walkDir(h, prefix + name + "/", files, dirs);
+    await walkDir(h, prefix + name + "/", files, dirs, onProgress);
   }
 }
 
-export async function rebuildLocalListingCache() {
+async function resolveTargetInMount(mount, target) {
+  if (mount.kind === "file") {
+    if (mount.name !== target) return null;
+    const f = await mount.handle.getFile();
+    return { kind: "file", path: mount.name, size: f.size };
+  }
+  if (mount.kind !== "directory") return null;
+  const prefix = mount.prefix || "";
+  if (prefix) {
+    const cleanPrefix = prefix.replace(/\/$/, "");
+    if (target === cleanPrefix) {
+      return { kind: "directory", handle: mount.handle, prefix };
+    }
+    if (!target.startsWith(prefix)) return null;
+  }
+  const sub = prefix ? target.slice(prefix.length) : target;
+  const parts = sub.split("/").filter(Boolean);
+  if (!parts.length) return { kind: "directory", handle: mount.handle, prefix };
+  try {
+    let dir = mount.handle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(parts[i]);
+    }
+    const last = parts[parts.length - 1];
+    try {
+      const subDir = await dir.getDirectoryHandle(last);
+      return { kind: "directory", handle: subDir, prefix: `${target}/` };
+    } catch {
+      const fh = await dir.getFileHandle(last);
+      const f = await fh.getFile();
+      return { kind: "file", path: target, size: f.size };
+    }
+  } catch {
+    return null;
+  }
+}
+
+// Builds `/local/?list` scoped ONLY to the launched game (+ its update/DLC + cafeLibs/mlc01/sys if present),
+// caching each indexed folder in IndexedDB so subsequent launches are instant even in 10+ game libraries.
+export async function buildScopedLocalListing(targetRelPaths, onProgress) {
   const { granted } = await getMountPermissionSummary();
+  const targets = [...new Set(targetRelPaths.map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean))];
+  // Include optional shared system directories if present (tiny compared to full game libraries)
+  const extraSystemTargets = ["cafeLibs", "mlc01/sys"];
+  for (const sys of extraSystemTargets) {
+    if (!targets.includes(sys)) targets.push(sys);
+  }
+
   const files = [];
   const dirs = [];
   const seen = new Set();
+  let totalCount = 0;
 
-  for (const m of granted) {
-    try {
-      if (m.kind === "file") {
-        const f = await m.handle.getFile();
-        if (!seen.has(m.name)) {
-          seen.add(m.name);
-          files.push({ path: m.name, size: f.size });
-        }
-      } else if (m.kind === "directory") {
-        const localFiles = [];
-        const localDirs = [];
-        await walkDir(m.handle, m.prefix || "", localFiles, localDirs);
-        for (const f of localFiles) {
-          if (!seen.has(f.path)) {
-            seen.add(f.path);
-            files.push(f);
-          }
-        }
-        for (const d of localDirs) dirs.push(d);
+  for (const target of targets) {
+    let matchedMount = null;
+    let resolved = null;
+    for (const m of granted) {
+      const r = await resolveTargetInMount(m, target);
+      if (r) {
+        matchedMount = m;
+        resolved = r;
+        break;
       }
+    }
+    if (!resolved || !matchedMount) continue;
+
+    if (resolved.kind === "file") {
+      if (!seen.has(resolved.path)) {
+        seen.add(resolved.path);
+        files.push({ path: resolved.path, size: resolved.size });
+        totalCount++;
+        if (onProgress) onProgress(totalCount, target);
+      }
+      continue;
+    }
+
+    const cacheKey = `scope:${matchedMount.id}:${target}`;
+    let entry = null;
+    try {
+      entry = await idbGet(STORE_CACHE, cacheKey);
     } catch {}
+
+    if (entry && Array.isArray(entry.files)) {
+      for (const f of entry.files) {
+        if (!seen.has(f.path)) {
+          seen.add(f.path);
+          files.push(f);
+        }
+      }
+      for (const d of entry.dirs || []) dirs.push(d);
+      totalCount += entry.files.length;
+      if (onProgress) onProgress(totalCount, target);
+      continue;
+    }
+
+    const localFiles = [];
+    const localDirs = [];
+    let lastReport = 0;
+    await walkDir(resolved.handle, resolved.prefix, localFiles, localDirs, (n) => {
+      const now = performance.now();
+      if (onProgress && now - lastReport > 80) {
+        lastReport = now;
+        onProgress(totalCount + n, target);
+      }
+    });
+    totalCount += localFiles.length;
+    if (onProgress) onProgress(totalCount, target);
+
+    try {
+      await idbPut(STORE_CACHE, { key: cacheKey, files: localFiles, dirs: localDirs, updatedAt: Date.now() });
+    } catch {}
+
+    for (const f of localFiles) {
+      if (!seen.has(f.path)) {
+        seen.add(f.path);
+        files.push(f);
+      }
+    }
+    for (const d of localDirs) dirs.push(d);
   }
 
   try {

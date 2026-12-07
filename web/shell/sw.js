@@ -103,40 +103,6 @@ function lruSet(key, val) {
   }
 }
 
-async function walkDirectoryForListing(dirHandle, prefix, files, dirs) {
-  const subDirs = [];
-  const fileHandles = [];
-  let hasAny = false;
-  for await (const [name, handle] of dirHandle.entries()) {
-    hasAny = true;
-    if (handle.kind === "directory") subDirs.push([name, handle]);
-    else if (handle.kind === "file") fileHandles.push([name, handle]);
-  }
-  if (!hasAny && prefix) {
-    dirs.push(prefix.replace(/\/$/, ""));
-  }
-  const BATCH = 16;
-  for (let i = 0; i < fileHandles.length; i += BATCH) {
-    const chunk = fileHandles.slice(i, i + BATCH);
-    const sizes = await Promise.all(
-      chunk.map(async ([name, h]) => {
-        try {
-          const f = await h.getFile();
-          return { path: prefix + name, size: f.size };
-        } catch {
-          return null;
-        }
-      })
-    );
-    for (const item of sizes) {
-      if (item) files.push(item);
-    }
-  }
-  for (const [name, h] of subDirs) {
-    await walkDirectoryForListing(h, prefix + name + "/", files, dirs);
-  }
-}
-
 async function getListing() {
   if (listingCache) return listingCache;
   try {
@@ -146,26 +112,7 @@ async function getListing() {
       return listingCache;
     }
   } catch {}
-
-  const mounts = await getMounts();
-  const files = [];
-  const dirs = [];
-  for (const m of mounts) {
-    if (!m.handle) continue;
-    try {
-      if (m.handle.queryPermission && (await m.handle.queryPermission({ mode: "read" })) !== "granted") {
-        continue;
-      }
-      if (m.kind === "file") {
-        const f = await m.handle.getFile();
-        files.push({ path: m.name, size: f.size });
-      } else if (m.kind === "directory") {
-        await walkDirectoryForListing(m.handle, m.prefix || "", files, dirs);
-      }
-    } catch {}
-  }
-  listingCache = { files, dirs };
-  return listingCache;
+  return { files: [], dirs: [] };
 }
 
 async function resolveFile(relPath) {

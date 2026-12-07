@@ -8,7 +8,7 @@ import { openWuaFromFile } from "./wua.js";
 import {
   ensureLocalSwReady, supportsDirectMount, addLocalDirectoryMount, addLocalFileMount,
   clearAllLocalMounts, getMountPermissionSummary, requestPermissionForMounts,
-  ensureMountGrantedById, rebuildLocalListingCache,
+  ensureMountGrantedById, buildScopedLocalListing, clearScopedListingCaches,
 } from "./localfs.js";
 import { t, applyI18n, getLang, setLang, LANGUAGES, CONSOLE_LANGUAGES } from "./i18n.js";
 import { icon, applyIcons } from "./icons.js";
@@ -516,7 +516,7 @@ $("ctxMenu").addEventListener("click", async (e) => {
       break;
     }
     case "refresh":
-      refreshGames();
+      clearScopedListingCaches().then(() => refreshGames());
       break;
     case "style":
       settings.view = b.dataset.style;
@@ -1167,40 +1167,65 @@ function applyLogFlags() {
 
 // ---------- Launch Game ----------
 
+let launching = false;
+
 async function launchGame(g) {
-  if (running) return;
-  if (g.base.e.gameUrl === "/local") {
-    const swOk = await ensureLocalSwReady();
-    if (!swOk) {
-      showDialog(t("import.unsupportedTitle"), `<p>${esc(t("local.swFailed"))}</p>`);
-      return;
-    }
-    const mountIds = [...new Set([g.base, g.update, g.dlc].map((p) => p?.e.mountId).filter(Boolean))];
-    for (const mid of mountIds) {
-      const granted = await ensureMountGrantedById(mid);
-      if (!granted) {
-        showDialog(t("import.unsupportedTitle"), `<p>${esc(t("local.permDenied"))}</p>`);
-        await updateLocalPermBanner();
+  if (running || launching) return;
+  launching = true;
+  try {
+    if (g.base.e.gameUrl === "/local") {
+      setStatus("status.scanning");
+      const swOk = await ensureLocalSwReady();
+      if (!swOk) {
+        // Hard reload (Ctrl+Shift+R) tells Chrome to bypass Service Workers; offer 1-click normal reload
+        showDialog(
+          t("import.unsupportedTitle"),
+          `<p>${esc(t("local.swFailed"))}</p><p style="margin-top:8px"><button class="win-btn primary" onclick="location.reload()">Reload (F5)</button></p>`
+        );
         return;
       }
+      const mountIds = [...new Set([g.base, g.update, g.dlc].map((p) => p?.e.mountId).filter(Boolean))];
+      for (const mid of mountIds) {
+        const granted = await ensureMountGrantedById(mid);
+        if (!granted) {
+          showDialog(t("import.unsupportedTitle"), `<p>${esc(t("local.permDenied"))}</p>`);
+          await updateLocalPermBanner();
+          return;
+        }
+      }
+      const localTargets = [g.base, g.update, g.dlc]
+        .filter((p) => p && p.e.gameUrl === "/local" && p.e.launchPath)
+        .map((p) => p.e.launchPath.replace(/^\/game\//, ""));
+      setProgress(0, 0, t("local.indexing", { n: 0, name: displayName(g) }));
+      try {
+        await buildScopedLocalListing(localTargets, (n, target) => {
+          setProgress(0, 0, t("local.indexing", { n, name: target }));
+        });
+      } finally {
+        setProgress(0, 0, "");
+      }
     }
-    await rebuildLocalListingCache();
+    const td = tdata(g.titleId);
+    td.last = Date.now();
+    saveTitleData();
+    const gp = await loadGameProfile(g.titleId);
+    const extraTitles = [...new Set(
+      [g.update?.e.launchPath, g.dlc?.e.launchPath].filter((p) => p && p !== g.base.e.launchPath)
+    )];
+    await startEmulator(g.base.e.launchPath, g.base.e.gameUrl, {
+      name: displayName(g),
+      icon: g.icon,
+      titleId: g.titleId,
+      gameProfile: gp,
+      subPath: g.base.e.subPath || "",
+      extraTitles,
+    });
+  } catch (err) {
+    log(`launch failed: ${err?.stack || err}`);
+    showDialog(t("import.unsupportedTitle"), `<p>${esc(String(err?.message || err))}</p>`);
+  } finally {
+    launching = false;
   }
-  const td = tdata(g.titleId);
-  td.last = Date.now();
-  saveTitleData();
-  const gp = await loadGameProfile(g.titleId);
-  const extraTitles = [...new Set(
-    [g.update?.e.launchPath, g.dlc?.e.launchPath].filter((p) => p && p !== g.base.e.launchPath)
-  )];
-  await startEmulator(g.base.e.launchPath, g.base.e.gameUrl, {
-    name: displayName(g),
-    icon: g.icon,
-    titleId: g.titleId,
-    gameProfile: gp,
-    subPath: g.base.e.subPath || "",
-    extraTitles,
-  });
 }
 
 async function startEmulator(path, gameUrl, info = {}) {
