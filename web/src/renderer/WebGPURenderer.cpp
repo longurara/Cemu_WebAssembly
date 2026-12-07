@@ -830,14 +830,10 @@ namespace
 			if (ls != std::string::npos && le != std::string::npos)
 				out.erase(ls, le - ls);
 			// the keep-inputs-live term added by KeepFragmentInputsLive reads the parameter directly
-			for (const char* fmtStr : {" + %s)", " + %s +", "(%s +", "(%s)"})
-			{
-				char from[160], to[160];
-				snprintf(from, sizeof(from), fmtStr, n.c_str());
-				snprintf(to, sizeof(to), fmtStr, "vec4<f32>(0f)");
-				for (size_t q = out.find(from, st); q != std::string::npos; q = out.find(from, q + strlen(to)))
-					out.replace(q, strlen(from), to);
-			}
+			std::string bcFrom = "bitcast<vec4<u32>>(" + n + ")";
+			const std::string bcTo = "vec4<u32>(0u)";
+			for (size_t q = out.find(bcFrom, st); q != std::string::npos; q = out.find(bcFrom, q + bcTo.size()))
+				out.replace(q, bcFrom.size(), bcTo);
 		}
 		return out;
 	}
@@ -1109,7 +1105,7 @@ static void KeepFragmentInputsLive(std::string& wgsl)
 	const size_t me = m == std::string::npos ? m : wgsl.find(") -> FragmentOutput", m);
 	if (me == std::string::npos)
 		return;
-	std::string sum;
+	std::string bits;
 	for (size_t p = m; (p = wgsl.find("@location(", p)) != std::string::npos && p < me; p++)
 	{
 		const size_t c = wgsl.find(':', p);
@@ -1121,9 +1117,11 @@ static void KeepFragmentInputsLive(std::string& wgsl)
 		std::string type = wgsl.substr(c + 2, (ne > me ? me : ne) - c - 2);
 		if (type != "vec4<f32>")
 			continue;
-		sum += sum.empty() ? name : " + " + name;
+		if (!bits.empty())
+			bits += " ^ ";
+		bits += "bitcast<vec4<u32>>(" + name + ")";
 	}
-	if (sum.empty())
+	if (bits.empty())
 		return;
 	const size_t r = wgsl.find("return FragmentOutput(", me);
 	if (r == std::string::npos)
@@ -1133,7 +1131,9 @@ static void KeepFragmentInputsLive(std::string& wgsl)
 	if (a1 == std::string::npos)
 		return;
 	const std::string arg = wgsl.substr(a0, a1 - a0);
-	wgsl.replace(a0, a1 - a0, "(" + arg + " + 1e-30f * (" + sum + "))");
+	// XOR raw bit patterns and mask to bit 0 so every varying lane remains data-dependent
+	// without ever propagating NaN/Inf from unused varying lanes (e.g. SM3DW title bloom black box).
+	wgsl.replace(a0, a1 - a0, "(" + arg + " + vec4<f32>((" + bits + ") & vec4<u32>(1u)) * 1e-30f)");
 }
 
 // WebGPU has no geometry shaders. Games mostly use them to expand a point into a quad (particles, sprites):
