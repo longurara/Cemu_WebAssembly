@@ -7939,7 +7939,7 @@ index 12873b0..cff97b7 100644
  
  void LatteAsyncCommands_waitUntilAllProcessed()
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
-index a561a20..cd39772 100644
+index a561a20..896676c 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 @@ -1,7 +1,11 @@
@@ -8185,19 +8185,41 @@ index a561a20..cd39772 100644
  		return newRange;
  	}
  }
-@@ -1569,6 +1729,11 @@ uint32 LatteBufferCache_retrieveDataInCache(MPTR physAddress, uint32 size)
+@@ -1569,6 +1729,33 @@ uint32 LatteBufferCache_retrieveDataInCache(MPTR physAddress, uint32 size)
  	return range->getBufferOffset(physAddress);
  }
  
 +#if defined(__EMSCRIPTEN__)
 +static MPTR s_streamoutBoundMin = 0xFFFFFFFF;
 +static MPTR s_streamoutBoundMax = 0;
++// 64 KiB page bitmap covering full 4 GiB physical address space (8 KiB total, L1-resident).
++// Rejects 99.99% of uniform buffer queries in ~2 ns instead of searching g_gpuBufferCache.
++static uint64 s_streamoutPageBitmap[1024]{};
++
++static inline void LatteBufferCache_MarkStreamoutPages(MPTR physAddress, uint32 size)
++{
++	uint32 p0 = physAddress >> 16;
++	MPTR end = physAddress + size;
++	uint32 p1 = (end < physAddress || end == 0) ? 0xFFFFu : ((end - 1) >> 16);
++	for (uint32 p = p0; p <= p1; p++)
++		s_streamoutPageBitmap[p >> 6] |= 1ull << (p & 63);
++}
++
++static inline bool LatteBufferCache_StreamoutPagesOverlap(MPTR physAddress, MPTR qEnd)
++{
++	uint32 p0 = physAddress >> 16;
++	uint32 p1 = (qEnd - 1) >> 16;
++	for (uint32 p = p0; p <= p1; p++)
++		if ((s_streamoutPageBitmap[p >> 6] >> (p & 63)) & 1ull)
++			return true;
++	return false;
++}
 +#endif
 +
  void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, uint32 streamoutBufferOffset)
  {
  	if (size == 0)
-@@ -1582,7 +1747,54 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
+@@ -1582,7 +1769,64 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
  
  	// write streamout signatures, flag affected pages
  	range->writeStreamout(physAddress, (physAddress + size));
@@ -8207,10 +8229,16 @@ index a561a20..cd39772 100644
 +	if (endAligned < physAddress)
 +		endAligned = 0xFFFFFFFF;
 +	s_streamoutBoundMax = std::max<MPTR>(s_streamoutBoundMax, endAligned);
++	LatteBufferCache_MarkStreamoutPages(physAddress & ~0xFu, endAligned - (physAddress & ~0xFu));
 +#endif
 +}
 +
 +#if defined(__EMSCRIPTEN__)
++bool LatteBufferCache_HasAnyLiveStreamout()
++{
++	return s_streamoutBoundMin < s_streamoutBoundMax;
++}
++
 +bool LatteBufferCache_HasLiveStreamout(MPTR physAddress, uint32 size)
 +{
 +	if (size == 0 || s_streamoutBoundMin >= s_streamoutBoundMax)
@@ -8219,6 +8247,8 @@ index a561a20..cd39772 100644
 +	if (qEnd < physAddress)
 +		qEnd = 0xFFFFFFFF;
 +	if (qEnd <= s_streamoutBoundMin || physAddress >= s_streamoutBoundMax)
++		return false;
++	if (!LatteBufferCache_StreamoutPagesOverlap(physAddress, qEnd))
 +		return false;
 +	g_gpuBufferCache.GetOverlappingRanges(physAddress, qEnd, s_gpuCacheQueryResult);
 +	for (BufferCacheNode* node : s_gpuCacheQueryResult)
@@ -8237,6 +8267,8 @@ index a561a20..cd39772 100644
 +		qEnd = 0xFFFFFFFF;
 +	if (qEnd <= s_streamoutBoundMin || physAddress >= s_streamoutBoundMax)
 +		return;
++	if (!LatteBufferCache_StreamoutPagesOverlap(physAddress, qEnd))
++		return;
 +	g_gpuBufferCache.GetOverlappingRanges(physAddress, qEnd, s_gpuCacheQueryResult);
 +	for (BufferCacheNode* node : s_gpuCacheQueryResult)
 +	{
@@ -8252,22 +8284,23 @@ index a561a20..cd39772 100644
  
  void LatteBufferCache_invalidate(MPTR physAddress, uint32 size)
  {
-@@ -1627,6 +1839,10 @@ void LatteBufferCache_init(size_t bufferSize)
+@@ -1627,6 +1871,11 @@ void LatteBufferCache_init(size_t bufferSize)
  void LatteBufferCache_UnloadAll()
  {
      BufferCacheNode::UnloadAll();
 +#if defined(__EMSCRIPTEN__)
 +    s_streamoutBoundMin = 0xFFFFFFFF;
 +    s_streamoutBoundMax = 0;
++    memset(s_streamoutPageBitmap, 0, sizeof(s_streamoutPageBitmap));
 +#endif
  }
  
  void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32& allocNum)
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.h b/src/Cafe/HW/Latte/Core/LatteBufferCache.h
-index bfcc14a..060997c 100644
+index bfcc14a..540c0cf 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.h
 +++ b/src/Cafe/HW/Latte/Core/LatteBufferCache.h
-@@ -16,3 +16,14 @@ void LatteBufferCache_incrementalCleanup();
+@@ -16,3 +16,15 @@ void LatteBufferCache_incrementalCleanup();
  void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32& allocNum);
  
  void LatteBufferCache_notifySwapTVScanBuffer();
@@ -8279,6 +8312,7 @@ index bfcc14a..060997c 100644
 +	uint32 cacheOffset;
 +	uint32 size;
 +};
++bool LatteBufferCache_HasAnyLiveStreamout();
 +bool LatteBufferCache_HasLiveStreamout(MPTR physAddress, uint32 size);
 +void LatteBufferCache_GetLiveStreamoutSpans(MPTR physAddress, uint32 size, std::vector<LatteStreamoutLiveSpan>& outSpans);
 +#endif
@@ -8326,7 +8360,7 @@ index c08c98b..315d59a 100644
  			if ( lookupRangeSize == 0 )
  				lookupRangeSize = 1;
 diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-index 2bd0810..12c10ad 100644
+index 2bd0810..af0fe42 100644
 --- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 @@ -165,8 +165,26 @@ void LatteCP_signalEnterWait()
@@ -8414,7 +8448,7 @@ index 2bd0810..12c10ad 100644
  	}
  	UNREACHABLE;
  }
-@@ -480,6 +530,10 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+@@ -480,9 +530,17 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait for memory address
  		performanceMonitor.gpuTime_fenceTime.beginMeasuring();
@@ -8424,16 +8458,31 @@ index 2bd0810..12c10ad 100644
 +#endif
  		while (true)
  		{
++#ifdef __EMSCRIPTEN__
++			uint32 fenceMemValue = _swapEndianU32(stdx::atomic_ref<uint32>(*fencePtr).load(std::memory_order_acquire));
++#else
  			uint32 fenceMemValue = _swapEndianU32(*fencePtr);
-@@ -531,10 +585,19 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
++#endif
+ 			fenceMemValue &= fenceMask;
+ 			if (compareOp == GPU7_WAIT_MEM_OP_LESS)
+ 			{
+@@ -531,10 +589,27 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
  				stalls = true;
  			}
  
 +#ifdef __EMSCRIPTEN__
-+			if ((wrmIter++ & 63) == 0)
++			if ((wrmIter & 511) == 0)
 +			{
 +				LatteTiming_HandleTimedVsync();
 +				LatteAsyncCommands_checkAndExecute();
++			}
++			wrmIter++;
++			if (wrmIter >= 64)
++			{
++				for (int p = 0; p < 16; p++)
++					_mm_pause();
++				if ((wrmIter & 2047) == 0)
++					std::this_thread::yield();
 +			}
 +#else
  			// check if any GPU events happened
@@ -8445,7 +8494,7 @@ index 2bd0810..12c10ad 100644
  		performanceMonitor.gpuTime_fenceTime.endMeasuring();
  	}
  	else
-@@ -633,6 +696,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -633,6 +708,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait
  		LatteCP_signalEnterWait();
@@ -8453,7 +8502,7 @@ index 2bd0810..12c10ad 100644
  		size_t loopCount = 0;
  		while (true)
  		{
-@@ -647,6 +711,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -647,6 +723,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  			if (semaphoreData->compare_exchange_strong(oldVal, oldVal - 1))
  				break;
  		}
@@ -8461,7 +8510,7 @@ index 2bd0810..12c10ad 100644
  	}
  	else
  	{
-@@ -963,6 +1028,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -963,6 +1040,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  	MPTR reserved1 = LatteReadCMD(); // reserved
  	// wait for flip
  	uint32 currentFlipCount = LatteGPUState.flipCounter;
@@ -8469,7 +8518,7 @@ index 2bd0810..12c10ad 100644
  	while (true)
  	{
  		_mm_pause();
-@@ -974,6 +1040,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -974,6 +1052,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  		LatteTiming_HandleTimedVsync();
  		std::this_thread::yield();
  	}
@@ -8477,7 +8526,7 @@ index 2bd0810..12c10ad 100644
  	return cmd;
  }
  
-@@ -1196,6 +1263,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
+@@ -1196,6 +1275,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
  				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
  				LatteCMDPtr cmdData = cmd;
  				cmd += nWords;
@@ -8485,7 +8534,7 @@ index 2bd0810..12c10ad 100644
  				switch (itCode)
  				{
  				case IT_SET_CONTEXT_REG:
-@@ -1524,7 +1592,7 @@ void LatteCP_ProcessRingbuffer()
+@@ -1524,7 +1604,7 @@ void LatteCP_ProcessRingbuffer()
  			case IT_INDIRECT_BUFFER_PRIV:
  			{
  				LatteCP_itIndirectBufferDepr(cmd, nWords);
@@ -8495,7 +8544,7 @@ index 2bd0810..12c10ad 100644
  			}
  			case IT_STRMOUT_BUFFER_UPDATE:
 diff --git a/src/Cafe/HW/Latte/Core/LatteIndices.cpp b/src/Cafe/HW/Latte/Core/LatteIndices.cpp
-index aa64a70..84cc505 100644
+index aa64a70..d1de99f 100644
 --- a/src/Cafe/HW/Latte/Core/LatteIndices.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteIndices.cpp
 @@ -8,9 +8,12 @@
@@ -8517,8 +8566,8 @@ index aa64a70..84cc505 100644
  		Renderer::IndexAllocation indexAllocation;
  	};
 +#ifdef __EMSCRIPTEN__
-+	// 64 sets x 4 ways = 256 cached index buffers (BotW reuses hundreds of meshes across shadow/G-buffer passes)
-+	static constexpr size_t NUM_SETS = 64;
++	// 256 sets x 4 ways = 1024 cached index buffers (BotW Great Plateau draws ~5500 draws/frame across shadow/depth/G-buffer passes)
++	static constexpr size_t NUM_SETS = 256;
 +	static constexpr size_t NUM_WAYS = 4;
 +	std::array<CacheEntry, NUM_SETS * NUM_WAYS> entry;
 +	static inline size_t SetBase(const void* ptr)
@@ -8532,7 +8581,7 @@ index aa64a70..84cc505 100644
  	uint64 currentUsageCounter{0};
  }LatteIndexCache{};
  
-@@ -598,6 +613,72 @@ void LatteIndices_fastConvertU32_NEON(const void* indexDataInput, void* indexDat
+@@ -598,6 +613,86 @@ void LatteIndices_fastConvertU32_NEON(const void* indexDataInput, void* indexDat
  
  #endif
  
@@ -8543,8 +8592,22 @@ index aa64a70..84cc505 100644
 +	const uint8* src = (const uint8*)indexDataInput;
 +	uint8* dst = (uint8*)indexDataOutput;
 +	uint32 n8 = count >> 3;
-+	v128_t vMax = wasm_i16x8_splat(0);
-+	for (uint32 i = 0; i < n8; i++)
++	v128_t vMax0 = wasm_i16x8_splat(0);
++	v128_t vMax1 = wasm_i16x8_splat(0);
++	uint32 i = 0;
++	for (; i + 1 < n8; i += 2)
++	{
++		v128_t v0 = wasm_v128_load(src + i * 16);
++		v128_t v1 = wasm_v128_load(src + i * 16 + 16);
++		v0 = wasm_i8x16_shuffle(v0, v0, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++		v1 = wasm_i8x16_shuffle(v1, v1, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++		wasm_v128_store(dst + i * 16, v0);
++		wasm_v128_store(dst + i * 16 + 16, v1);
++		vMax0 = wasm_u16x8_max(vMax0, v0);
++		vMax1 = wasm_u16x8_max(vMax1, v1);
++	}
++	v128_t vMax = wasm_u16x8_max(vMax0, vMax1);
++	if (i < n8)
 +	{
 +		v128_t v = wasm_v128_load(src + i * 16);
 +		v = wasm_i8x16_shuffle(v, v, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
@@ -8605,7 +8668,7 @@ index aa64a70..84cc505 100644
  template<typename T, typename TInput>
  void _LatteIndices_alternativeCalculateIndexMax(const void* indexData, uint32 count, uint32 primitiveRestartIndex, uint32& indexMax)
  {
-@@ -662,11 +743,22 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -662,11 +757,22 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  	// [ ] better cache implementation, allow to cache across frames
  
  	// reuse from cache if data didn't change
@@ -8628,7 +8691,7 @@ index aa64a70..84cc505 100644
  	{
  		indexMax = cacheEntry->indexMax;
  		renderIndexType = cacheEntry->renderIndexType;
-@@ -831,6 +923,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -831,6 +937,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  				LatteIndices_convertBE<uint16>(indexData, indexOutputPtr, count, indexMax);
  #elif defined(__aarch64__)
  			LatteIndices_fastConvertU16_NEON(indexData, indexOutputPtr, count, indexMax);
@@ -8637,7 +8700,7 @@ index aa64a70..84cc505 100644
  #else
  			LatteIndices_convertBE<uint16>(indexData, indexOutputPtr, count, indexMax);
  #endif
-@@ -844,6 +938,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -844,6 +952,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  				LatteIndices_convertBE<uint32>(indexData, indexOutputPtr, count, indexMax);
  #elif defined(__aarch64__)
  			LatteIndices_fastConvertU32_NEON(indexData, indexOutputPtr, count, indexMax);
@@ -8646,7 +8709,7 @@ index aa64a70..84cc505 100644
  #else
  			LatteIndices_convertBE<uint32>(indexData, indexOutputPtr, count, indexMax);
  #endif
-@@ -870,7 +966,11 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -870,7 +980,11 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  	g_renderer->indexData_uploadIndexMemory(indexAllocation);
  	performanceMonitor.cycle[performanceMonitor.cycleIndex].indexDataUploaded += indexOutputSize;
  	// get least recently used cache entry
@@ -8903,7 +8966,7 @@ index 9c8bd67..44cd777 100644
  	g_renderer->HandleScreenshotRequest(textureView, isPadView);
  	if (!g_renderer->ImguiBegin(!isPadView))
 diff --git a/src/Cafe/HW/Latte/Core/LatteShader.cpp b/src/Cafe/HW/Latte/Core/LatteShader.cpp
-index a25e771..b0c08a3 100644
+index a25e771..a996594 100644
 --- a/src/Cafe/HW/Latte/Core/LatteShader.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteShader.cpp
 @@ -15,6 +15,7 @@
@@ -8914,6 +8977,70 @@ index a25e771..b0c08a3 100644
  #include "util/helpers/StateHasher.h"
  #ifdef ENABLE_METAL
  #include "Cafe/HW/Latte/Renderer/Metal/LatteToMtl.h"
+@@ -1060,6 +1061,19 @@ struct ShaderStateDirectHash
+ std::vector<uint64> s_shaderStateCacheKeys;
+ size_t s_shaderStateCacheCleanupIndex = 0;
+ robin_hood::unordered_flat_map<uint64, ShaderStateInfo, ShaderStateDirectHash> s_shaderStateCache;
++struct ShaderStateMru
++{
++	uint64 key = 0;
++	uint64 combinedAuxHash = 0;
++	LatteFetchShader* fetchShader = nullptr;
++	LatteDecompilerShader* vertexShader = nullptr;
++	LatteDecompilerShader* pixelShader = nullptr;
++	LatteDecompilerShader* geometryShader = nullptr;
++	uint32 lastFrame = 0;
++	bool valid = false;
++	bool shaderError = false;
++};
++static ShaderStateMru s_shaderStateMru;
+ // also benchmarked here but didn't perform better or only marginally better and not worth pulling in an extra library:
+ // jg::dense_hash_map<uint64, ShaderStateInfo, FPHDirectHash>
+ // folly::F14FastMap<uint64, ShaderStateInfo, FPHDirectHash>
+@@ -1107,6 +1121,8 @@ void LatteSHRC_RemoveShaderStateCacheEntryByKey(uint64 key)
+ 			std::erase(auxVariant.geometryShader->m_shaderStateCacheKeys, key);
+ 	}
+ 	s_shaderStateCache.erase(it);
++	if (s_shaderStateMru.valid && s_shaderStateMru.key == key)
++		s_shaderStateMru.valid = false;
+ 	--g_shaderStateCacheSetCount;
+ }
+ 
+@@ -1234,6 +1250,20 @@ void LatteSHRC_UpdateActiveShaders()
+ 
+ 	LatteGPUState.activeShaderHasError = false;
+ 
++	if (s_shaderStateMru.valid && s_shaderStateMru.key == h && s_shaderStateMru.lastFrame == LatteGPUState.frameCounter)
++	{
++		uint64 combinedAuxHash = CalcCombinedAuxHash(s_shaderStateMru.fetchShader, s_shaderStateMru.vertexShader, s_shaderStateMru.pixelShader);
++		if (s_shaderStateMru.combinedAuxHash == combinedAuxHash) [[likely]]
++		{
++			_activeFetchShader = s_shaderStateMru.fetchShader;
++			_activeVertexShader = s_shaderStateMru.vertexShader;
++			_activePixelShader = s_shaderStateMru.pixelShader;
++			_activeGeometryShader = s_shaderStateMru.geometryShader;
++			LatteGPUState.activeShaderHasError = s_shaderStateMru.shaderError;
++			return;
++		}
++	}
++
+ 	ShaderStateInfo* shaderStateInfo = nullptr;
+ 
+ 	auto it = s_shaderStateCache.find(h);
+@@ -1249,6 +1279,7 @@ void LatteSHRC_UpdateActiveShaders()
+ 			_activePixelShader = shaderStateInfo->pixelShader;
+ 			_activeGeometryShader = shaderStateInfo->geometryShader;
+ 			LatteGPUState.activeShaderHasError = shaderStateInfo->shaderError;
++			s_shaderStateMru = {h, combinedAuxHash, _activeFetchShader, _activeVertexShader, _activePixelShader, _activeGeometryShader, LatteGPUState.frameCounter, true, shaderStateInfo->shaderError};
+ 			return;
+ 		}
+ 		for (auto& auxVariant : shaderStateInfo->auxVariants)
+@@ -1358,4 +1389,5 @@ void LatteSHRC_UnloadAll()
+ 	cemu_assert_debug(s_shaderStateCache.empty());
+ 	s_shaderStateCacheKeys.clear();
+ 	s_shaderStateCacheCleanupIndex = 0;
++	s_shaderStateMru.valid = false;
+ }
 diff --git a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
 index f817f75..33427f7 100644
 --- a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
@@ -8927,7 +9054,7 @@ index f817f75..33427f7 100644
 +void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 +void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
-index d4a3631..7ccc72d 100644
+index d4a3631..f0f10da 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
 @@ -3,6 +3,9 @@
@@ -8940,7 +9067,48 @@ index d4a3631..7ccc72d 100644
  
  std::unordered_set<LatteTexture*> g_allTextures;
  
-@@ -140,6 +143,24 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -115,12 +118,35 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+ 		bool isCompressedFormat = hostTexture->IsCompressedFormat();
+ 		if( isCompressedFormat == false || memRange < 0x200 )
+ 		{
+-			memRange /= (4*sizeof(uint32));
+-			while( memRange-- )
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++			if (memRange >= 64)
+ 			{
+-				hashVal += *texDataU32;
+-				hashVal = (hashVal<<3)|(hashVal>>29);
+-				texDataU32 += 4;
++				v128_t h0 = wasm_i32x4_splat(0);
++				v128_t h1 = wasm_i32x4_splat(0);
++				const uint8* readPtr = (const uint8*)texDataU32;
++				uint32 count = memRange / 64;
++				while (count--)
++				{
++					v128_t v0 = wasm_v128_xor(wasm_v128_load(readPtr), wasm_v128_load(readPtr + 16));
++					v128_t v1 = wasm_v128_xor(wasm_v128_load(readPtr + 32), wasm_v128_load(readPtr + 48));
++					readPtr += 64;
++					h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
++					h1 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h1, 3), wasm_u32x4_shr(h1, 29)), v1);
++				}
++				v128_t h = wasm_v128_xor(h0, h1);
++				hashVal = (uint32)wasm_i32x4_extract_lane(h, 0) + (uint32)wasm_i32x4_extract_lane(h, 1) +
++				          (uint32)wasm_i32x4_extract_lane(h, 2) + (uint32)wasm_i32x4_extract_lane(h, 3);
++			}
++			else
++#endif
++			{
++				memRange /= (4*sizeof(uint32));
++				while( memRange-- )
++				{
++					hashVal += *texDataU32;
++					hashVal = (hashVal<<3)|(hashVal>>29);
++					texDataU32 += 4;
++				}
+ 			}
+ 		}
+ 		else
+@@ -140,6 +166,24 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  		bool isCompressedFormat = hostTexture->IsCompressedFormat();
  		if( isCompressedFormat == false )
  		{
@@ -8965,7 +9133,7 @@ index d4a3631..7ccc72d 100644
  			memRange /= (12*sizeof(uint32));
  			while( memRange-- )
  			{
-@@ -147,6 +168,7 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -147,6 +191,7 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  				hashVal = (hashVal<<3)|(hashVal>>29);
  				texDataU32 += 12;
  			}
@@ -8973,7 +9141,7 @@ index d4a3631..7ccc72d 100644
  		}
  		else
  		{
-@@ -183,19 +205,41 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -183,19 +228,41 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  				hashVal = h256.m256i_u32[0] + h256.m256i_u32[1] + h256.m256i_u32[2] + h256.m256i_u32[3] + h256.m256i_u32[4] + h256.m256i_u32[5] + h256.m256i_u32[6] + h256.m256i_u32[7];
  #endif
  			}
@@ -9017,7 +9185,7 @@ index d4a3631..7ccc72d 100644
  				}
  				hashVal = (h64 & 0xFFFFFFFF) + (h64 >> 32);
  			}
-@@ -360,7 +404,11 @@ bool LatteTC_CleanupCheckTexture(LatteTexture* texture, uint32 currentTick)
+@@ -360,7 +427,11 @@ bool LatteTC_CleanupCheckTexture(LatteTexture* texture, uint32 currentTick)
  	if( !texture->isUpdatedOnGPU )
  	{
  		// RAM-only textures are safe to be deleted since we can always restore them from RAM
@@ -9030,10 +9198,10 @@ index d4a3631..7ccc72d 100644
  			LatteTexture_Delete(texture);
  			return true;
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp b/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp
-index 7b8a0b7..a782e90 100644
+index 7b8a0b7..e61ffbd 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp
-@@ -108,8 +108,27 @@ Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_
+@@ -108,8 +108,32 @@ Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_
  	return gx2Format;
  }
  
@@ -9047,8 +9215,13 @@ index 7b8a0b7..a782e90 100644
 +	uint8 isDepthSampler;
 +	uint8 hasMultipleMips;
 +};
-+static constexpr uint32 kTexRegFastSlots = 512;
-+static TexRegFastEntry s_texRegFastCache[kTexRegFastSlots] = {};
++struct TexRegFastSet
++{
++	TexRegFastEntry way[2];
++	uint8 lru;
++};
++static constexpr uint32 kTexRegFastSets = 1024;
++static TexRegFastSet s_texRegFastCache[kTexRegFastSets] = {};
 +
  void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, uint32 glBackendBaseTexUnit, _LatteRegisterSetTextureUnit* texRegBase)
  {
@@ -9061,53 +9234,62 @@ index 7b8a0b7..a782e90 100644
  	for (sint32 z = 0; z < shaderContext->textureUnitListCount; z++)
  	{
  		sint32 textureIndex = shaderContext->textureUnitList[z];
-@@ -119,6 +138,45 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
+@@ -119,6 +143,54 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
  		MPTR physAddr = (texRegister.word2.get_BASE_ADDRESS() << 8);
  		if (physAddr == MPTR_NULL)
  			continue; // invalid data
 +
 +		bool isDepthSampler = shaderContext->textureUsesDepthCompare[textureIndex];
 +		const uint32* regW = reinterpret_cast<const uint32*>(&texRegister);
-+		const uint32 fastIdx = ((regW[2] * 2654435761u) ^ (regW[0] * 2246822519u) ^ (regW[4] * 3266489917u) ^ (uint32)isDepthSampler) & (kTexRegFastSlots - 1);
++		const uint32 fastIdx = ((regW[2] * 2654435761u) ^ (regW[0] * 2246822519u) ^ (regW[4] * 3266489917u) ^ (uint32)isDepthSampler) & (kTexRegFastSets - 1);
 +		if (allowFastCache)
 +		{
-+			const TexRegFastEntry& e = s_texRegFastCache[fastIdx];
-+			if (e.ver == g_latteTexFastCacheVer &&
-+				e.view != nullptr &&
-+				e.isDepthSampler == (uint8)isDepthSampler &&
-+				e.words[2] == regW[2] && e.words[0] == regW[0] && e.words[1] == regW[1] &&
-+				e.words[3] == regW[3] && e.words[4] == regW[4] && e.words[5] == regW[5])
++			TexRegFastSet& set = s_texRegFastCache[fastIdx];
++			bool fastHit = false;
++			for (uint32 w = 0; w < 2; w++)
 +			{
-+				LatteTexture* baseTexture = e.view->baseTexture;
-+				if (!baseTexture->forceInvalidate &&
-+					!baseTexture->reloadFromDynamicTextures &&
-+					baseTexture->lastDataUpdateFrameCounter == curFrame &&
-+					baseTexture->swizzle == e.swizzle &&
-+					(!e.hasMultipleMips || baseTexture->physMipAddress == e.physMipAddr))
++				const TexRegFastEntry& e = set.way[w];
++				if (e.ver == g_latteTexFastCacheVer &&
++					e.view != nullptr &&
++					e.isDepthSampler == (uint8)isDepthSampler &&
++					e.words[2] == regW[2] && e.words[0] == regW[0] && e.words[1] == regW[1] &&
++					e.words[3] == regW[3] && e.words[4] == regW[4] && e.words[5] == regW[5])
 +				{
-+					g_renderer->texture_setLatteTexture(e.view, textureIndex + glBackendBaseTexUnit);
-+					LatteTC_MarkTextureStillInUse(baseTexture);
-+					if ((sint32)(LatteGPUState.drawCallCounter - baseTexture->lastUnflushedRTDrawcallIndex) < 2)
++					LatteTexture* baseTexture = e.view->baseTexture;
++					if (!baseTexture->forceInvalidate &&
++						!baseTexture->reloadFromDynamicTextures &&
++						baseTexture->lastDataUpdateFrameCounter == curFrame &&
++						baseTexture->swizzle == e.swizzle &&
++						(!e.hasMultipleMips || baseTexture->physMipAddress == e.physMipAddr))
 +					{
-+						LatteGPUState.requiresTextureBarrier = true;
-+						baseTexture->lastUnflushedRTDrawcallIndex = 0;
++						set.lru = (uint8)(w ^ 1);
++						g_renderer->texture_setLatteTexture(e.view, textureIndex + glBackendBaseTexUnit);
++						LatteTC_MarkTextureStillInUse(baseTexture);
++						if ((sint32)(LatteGPUState.drawCallCounter - baseTexture->lastUnflushedRTDrawcallIndex) < 2)
++						{
++							LatteGPUState.requiresTextureBarrier = true;
++							baseTexture->lastUnflushedRTDrawcallIndex = 0;
++						}
++						float texScaleU = 1.0f, texScaleV = 1.0f;
++						if (baseTexture->overwriteInfo.hasResolutionOverwrite)
++						{
++							texScaleU = (float)baseTexture->overwriteInfo.width / (float)baseTexture->width;
++							texScaleV = (float)baseTexture->overwriteInfo.height / (float)baseTexture->height;
++						}
++						LatteTexture_setEffectiveTextureScale(shaderContext->shaderType, textureIndex, texScaleU, texScaleV);
++						fastHit = true;
 +					}
-+					float texScaleU = 1.0f, texScaleV = 1.0f;
-+					if (baseTexture->overwriteInfo.hasResolutionOverwrite)
-+					{
-+						texScaleU = (float)baseTexture->overwriteInfo.width / (float)baseTexture->width;
-+						texScaleV = (float)baseTexture->overwriteInfo.height / (float)baseTexture->height;
-+					}
-+					LatteTexture_setEffectiveTextureScale(shaderContext->shaderType, textureIndex, texScaleU, texScaleV);
-+					continue;
++					break;
 +				}
 +			}
++			if (fastHit)
++				continue;
 +		}
 +
  		MPTR physMipAddr = (texRegister.word3.get_MIP_ADDRESS() << 8);
  
  		// word0
-@@ -178,7 +236,6 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
+@@ -178,7 +250,6 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
  			physAddr &= ~0x700;
  		}
  
@@ -9115,13 +9297,24 @@ index 7b8a0b7..a782e90 100644
  		// look for already existing texture
  		LatteTextureView* textureView;
  		if (!isDepthSampler)
-@@ -285,6 +342,18 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
+@@ -285,6 +356,30 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
  			texScaleV = (float)baseTexture->overwriteInfo.height / (float)baseTexture->height;
  		}
  		LatteTexture_setEffectiveTextureScale(shaderContext->shaderType, textureIndex, texScaleU, texScaleV);
 +		if (allowFastCache)
 +		{
-+			TexRegFastEntry& dst = s_texRegFastCache[fastIdx];
++			TexRegFastSet& set = s_texRegFastCache[fastIdx];
++			uint32 rw = set.lru & 1u;
++			for (uint32 w = 0; w < 2; w++)
++			{
++				if (set.way[w].ver != g_latteTexFastCacheVer ||
++					(set.way[w].words[2] == regW[2] && set.way[w].words[0] == regW[0] && set.way[w].words[4] == regW[4]))
++				{
++					rw = w;
++					break;
++				}
++			}
++			TexRegFastEntry& dst = set.way[rw];
 +			for (uint32 wi = 0; wi < 6; wi++)
 +				dst.words[wi] = regW[wi];
 +			dst.ver = g_latteTexFastCacheVer;
@@ -9130,6 +9323,7 @@ index 7b8a0b7..a782e90 100644
 +			dst.view = textureView;
 +			dst.isDepthSampler = (uint8)isDepthSampler;
 +			dst.hasMultipleMips = (uint8)((viewFirstMip + viewNumMips) > 1);
++			set.lru = (uint8)(rw ^ 1);
 +		}
  	}
  }
@@ -9330,7 +9524,7 @@ index 743ab67..0dbd987 100644
  	ExitThread(0);
  	#else
 diff --git a/src/Cafe/HW/Latte/Core/LatteTiming.cpp b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
-index 60f4c52..35636a8 100644
+index 60f4c52..1bd4c29 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTiming.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
 @@ -6,10 +6,16 @@
@@ -9424,7 +9618,7 @@ index 60f4c52..35636a8 100644
  	static uint32 s_vsyncIntervalCounter = 0;
  
  	if (!LatteGPUState.gx2InitCalled)
-@@ -152,15 +199,64 @@ void LatteTiming_NotifyHostVSync()
+@@ -152,15 +199,70 @@ void LatteTiming_NotifyHostVSync()
  	LatteTiming_signalVsync();
  }
  
@@ -9473,11 +9667,17 @@ index 60f4c52..35636a8 100644
  void LatteTiming_HandleTimedVsync()
  {
  	// simulate VSync
++#if defined(__EMSCRIPTEN__)
++	static const bool s_prof = getenv("CEMU_WEB_PROF") != nullptr;
++	if (s_prof) [[unlikely]]
++		g_webVsyncPolls.fetch_add(1, std::memory_order_relaxed);
++#else
 +	g_webVsyncPolls++;
++#endif
 +	if (!LatteTiming_IsUsingHostDrivenVSync())
 +	{
 +		LatteTiming_CheckVsyncSignal();
-+		if (s_vsyncGpuWorkPending.exchange(false, std::memory_order_acquire))
++		if (s_vsyncGpuWorkPending.load(std::memory_order_relaxed) && s_vsyncGpuWorkPending.exchange(false, std::memory_order_acquire))
 +		{
 +			LatteQuery_UpdateFinishedQueries();
 +			LatteTextureReadback_UpdateFinishedTransfers(false);
@@ -9922,6 +10122,86 @@ index 80ec212..a2d989c 100644
 +	LatteBufferCache_notifyDCFlush(addr, addrEnd - addr);
 +}
 +#endif
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp b/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp
+index dcca09c..95fa9fc 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp
++++ b/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp
+@@ -32,6 +32,14 @@ namespace coreinit
+ 		bool isSystemMessageQueue = (msgQueue == g_systemMessageQueue);
+ 		if(isSystemMessageQueue)
+ 			UpdateSystemMessageQueue();
++#ifdef __EMSCRIPTEN__
++		if (!isSystemMessageQueue && (flags & OS_MESSAGE_BLOCK) == 0 && (reinterpret_cast<uintptr_t>(&msgQueue->usedCount) & 3) == 0)
++		{
++			stdx::atomic_ref<uint32> usedRef(*reinterpret_cast<uint32*>(&msgQueue->usedCount));
++			if (usedRef.load(std::memory_order_acquire) == 0)
++				return false;
++		}
++#endif
+ 		__OSLockScheduler(msgQueue);
+ 		while (msgQueue->usedCount == (uint32be)0)
+ 		{
+@@ -50,7 +58,13 @@ namespace coreinit
+ 		OSMessage* readMsg = &(msgQueue->msgArray[messageIndex]);
+ 		memcpy(msg, readMsg, sizeof(OSMessage));
+ 		msgQueue->firstIndex = ((uint32)msgQueue->firstIndex + 1) % (uint32)(msgQueue->msgCount);
+-		msgQueue->usedCount = (uint32)msgQueue->usedCount - 1;
++		uint32 newUsed = (uint32)msgQueue->usedCount - 1;
++#ifdef __EMSCRIPTEN__
++		if ((reinterpret_cast<uintptr_t>(&msgQueue->usedCount) & 3) == 0)
++			stdx::atomic_ref<uint32>(*reinterpret_cast<uint32*>(&msgQueue->usedCount)).store(_swapEndianU32(newUsed), std::memory_order_release);
++		else
++#endif
++			msgQueue->usedCount = newUsed;
+ 		// wake up any thread waiting to add a message
+ 		if (!msgQueue->threadQueueSend.isEmpty())
+ 			msgQueue->threadQueueSend.wakeupSingleThreadWaitQueue(true);
+@@ -62,6 +76,14 @@ namespace coreinit
+ 
+ 	bool OSPeekMessage(OSMessageQueue* msgQueue, OSMessage* msg)
+ 	{
++#ifdef __EMSCRIPTEN__
++		if ((reinterpret_cast<uintptr_t>(&msgQueue->usedCount) & 3) == 0)
++		{
++			stdx::atomic_ref<uint32> usedRef(*reinterpret_cast<uint32*>(&msgQueue->usedCount));
++			if (usedRef.load(std::memory_order_acquire) == 0)
++				return false;
++		}
++#endif
+ 		__OSLockScheduler(msgQueue);
+ 		if ((msgQueue->usedCount == (uint32be)0))
+ 		{
+@@ -95,23 +117,28 @@ namespace coreinit
+ 			}
+ 		}
+ 		// add message
++		uint32 newUsed = (uint32)msgQueue->usedCount + 1;
+ 		if ((flags & OS_MESSAGE_HIGH_PRIORITY))
+ 		{
+ 			// decrease firstIndex
+ 			sint32 newFirstIndex = (sint32)((sint32)msgQueue->firstIndex + (sint32)msgQueue->msgCount - 1) % (sint32)msgQueue->msgCount;
+ 			msgQueue->firstIndex = newFirstIndex;
+ 			// insert message at new first index
+-			msgQueue->usedCount = (uint32)msgQueue->usedCount + 1;
+ 			OSMessage* newMsg = &(msgQueue->msgArray[newFirstIndex]);
+ 			memcpy(newMsg, msg, sizeof(OSMessage));
+ 		}
+ 		else
+ 		{
+ 			sint32 messageIndex = (uint32)(msgQueue->firstIndex + msgQueue->usedCount) % (uint32)msgQueue->msgCount;
+-			msgQueue->usedCount = (uint32)msgQueue->usedCount + 1;
+ 			OSMessage* newMsg = &(msgQueue->msgArray[messageIndex]);
+ 			memcpy(newMsg, msg, sizeof(OSMessage));
+ 		}
++#ifdef __EMSCRIPTEN__
++		if ((reinterpret_cast<uintptr_t>(&msgQueue->usedCount) & 3) == 0)
++			stdx::atomic_ref<uint32>(*reinterpret_cast<uint32*>(&msgQueue->usedCount)).store(_swapEndianU32(newUsed), std::memory_order_release);
++		else
++#endif
++			msgQueue->usedCount = newUsed;
+ 		// wake up any thread waiting to read a message
+ 		if (!msgQueue->threadQueueReceive.isEmpty())
+ 			msgQueue->threadQueueReceive.wakeupSingleThreadWaitQueue(true);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 index bb31077..b725e0c 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
@@ -10066,10 +10346,162 @@ index bb31077..b725e0c 100644
  #endif
  		cafeExportRegister("coreinit", __OSLockScheduler, LogType::Placeholder);
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp
-index ca03b0e..0bf9c91 100644
+index ca03b0e..3a1cf32 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp
-@@ -467,22 +467,45 @@ namespace coreinit
+@@ -26,11 +26,41 @@ namespace coreinit
+ 		event->userData = userData;
+ 	}
+ 
++	static inline void _OSEventStoreState(OSEvent* event, OSEvent::EVENT_STATE st)
++	{
++#ifdef __EMSCRIPTEN__
++		if ((reinterpret_cast<uintptr_t>(&event->state) & 3) == 0)
++		{
++			stdx::atomic_ref<uint32>(*reinterpret_cast<uint32*>(&event->state)).store(_swapEndianU32((uint32)st), std::memory_order_release);
++			return;
++		}
++#endif
++		event->state = st;
++	}
++
++	static inline bool _OSEventLoadStateAtomic(const OSEvent* event, OSEvent::EVENT_STATE& outState)
++	{
++#ifdef __EMSCRIPTEN__
++		if ((reinterpret_cast<uintptr_t>(&event->state) & 3) == 0)
++		{
++			uint32 raw = stdx::atomic_ref<uint32>(*reinterpret_cast<uint32*>(const_cast<betype<OSEvent::EVENT_STATE>*>(&event->state))).load(std::memory_order_acquire);
++			outState = (OSEvent::EVENT_STATE)_swapEndianU32(raw);
++			return true;
++		}
++#endif
++		return false;
++	}
++
+ 	void OSResetEvent(OSEvent* event)
+ 	{
++#ifdef __EMSCRIPTEN__
++		OSEvent::EVENT_STATE st;
++		if (_OSEventLoadStateAtomic(event, st) && st == OSEvent::EVENT_STATE::STATE_NOT_SIGNALED)
++			return;
++#endif
+ 		__OSLockScheduler();
+ 		if (event->state == OSEvent::EVENT_STATE::STATE_SIGNALED)
+-			event->state = OSEvent::EVENT_STATE::STATE_NOT_SIGNALED;
++			_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_NOT_SIGNALED);
+ 		__OSUnlockScheduler();
+ 	}
+ 
+@@ -39,7 +69,7 @@ namespace coreinit
+ 		if (event->state == OSEvent::EVENT_STATE::STATE_SIGNALED)
+ 		{
+ 			if (event->mode == OSEvent::EVENT_MODE::MODE_AUTO)
+-				event->state = OSEvent::EVENT_STATE::STATE_NOT_SIGNALED;
++				_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_NOT_SIGNALED);
+ 		}
+ 		else
+ 		{
+@@ -50,6 +80,11 @@ namespace coreinit
+ 
+ 	void OSWaitEvent(OSEvent* event)
+ 	{
++#ifdef __EMSCRIPTEN__
++		OSEvent::EVENT_STATE st;
++		if (_OSEventLoadStateAtomic(event, st) && st == OSEvent::EVENT_STATE::STATE_SIGNALED && event->mode == OSEvent::EVENT_MODE::MODE_MANUAL)
++			return;
++#endif
+ 		__OSLockScheduler();
+ 		OSWaitEventInternal(event);
+ 		__OSUnlockScheduler();
+@@ -75,11 +110,16 @@ namespace coreinit
+ 
+ 	bool OSWaitEventWithTimeout(OSEvent* event, uint64 timeout)
+ 	{
++#ifdef __EMSCRIPTEN__
++		OSEvent::EVENT_STATE st;
++		if (_OSEventLoadStateAtomic(event, st) && st == OSEvent::EVENT_STATE::STATE_SIGNALED && event->mode == OSEvent::EVENT_MODE::MODE_MANUAL)
++			return true;
++#endif
+ 		__OSLockScheduler();
+ 		if (event->state == OSEvent::EVENT_STATE::STATE_SIGNALED)
+ 		{
+ 			if (event->mode == OSEvent::EVENT_MODE::MODE_AUTO)
+-				event->state = OSEvent::EVENT_STATE::STATE_NOT_SIGNALED;
++				_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_NOT_SIGNALED);
+ 		}
+ 		else
+ 		{
+@@ -124,20 +164,25 @@ namespace coreinit
+ 		{
+ 			// in auto mode wake up one thread or if there is none then set signaled
+ 			if (event->threadQueue.isEmpty())
+-				event->state = OSEvent::EVENT_STATE::STATE_SIGNALED;
++				_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_SIGNALED);
+ 			else
+ 				event->threadQueue.wakeupSingleThreadWaitQueue(true);
+ 		}
+ 		else
+ 		{
+ 			// in manual mode wake up all threads and set to signaled
+-			event->state = OSEvent::EVENT_STATE::STATE_SIGNALED;
++			_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_SIGNALED);
+ 			event->threadQueue.wakeupEntireWaitQueue(true);
+ 		}
+ 	}
+ 
+ 	void OSSignalEvent(OSEvent* event)
+ 	{
++#ifdef __EMSCRIPTEN__
++		OSEvent::EVENT_STATE st;
++		if (_OSEventLoadStateAtomic(event, st) && st == OSEvent::EVENT_STATE::STATE_SIGNALED)
++			return;
++#endif
+ 		__OSLockScheduler();
+ 		OSSignalEventInternal(event);
+ 		__OSUnlockScheduler();
+@@ -153,20 +198,25 @@ namespace coreinit
+ 		{
+ 			// in auto mode wake up one thread or if there is none then set signaled
+ 			if (event->threadQueue.isEmpty())
+-				event->state = OSEvent::EVENT_STATE::STATE_SIGNALED;
++				_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_SIGNALED);
+ 			else
+ 				event->threadQueue.wakeupEntireWaitQueue(true);
+ 		}
+ 		else
+ 		{
+ 			// in manual mode wake up all threads and set to signaled
+-			event->state = OSEvent::EVENT_STATE::STATE_SIGNALED;
++			_OSEventStoreState(event, OSEvent::EVENT_STATE::STATE_SIGNALED);
+ 			event->threadQueue.wakeupEntireWaitQueue(true);
+ 		}
+ 	}
+ 
+ 	void OSSignalEventAll(OSEvent* event)
+ 	{
++#ifdef __EMSCRIPTEN__
++		OSEvent::EVENT_STATE st;
++		if (_OSEventLoadStateAtomic(event, st) && st == OSEvent::EVENT_STATE::STATE_SIGNALED)
++			return;
++#endif
+ 		__OSLockScheduler();
+ 		OSSignalEventAllInternal(event);
+ 		__OSUnlockScheduler();
+@@ -444,6 +494,13 @@ namespace coreinit
+ 	sint32 OSGetSemaphoreCount(OSSemaphore* semaphore)
+ 	{
+ 		// seen in Assassin's Creed 4
++#ifdef __EMSCRIPTEN__
++		if ((reinterpret_cast<uintptr_t>(&semaphore->count) & 3) == 0)
++		{
++			uint32 raw = stdx::atomic_ref<uint32>(*reinterpret_cast<uint32*>(&semaphore->count)).load(std::memory_order_acquire);
++			return (sint32)_swapEndianU32(raw);
++		}
++#endif
+ 		__OSLockScheduler();
+ 		sint32 currentCount = semaphore->count;
+ 		__OSUnlockScheduler();
+@@ -467,22 +524,45 @@ namespace coreinit
  		fastMutex->contendedLink.prev = nullptr;
  	}
  
@@ -10118,26 +10550,29 @@ index ca03b0e..0bf9c91 100644
  		_OSFastMutex_AcquireContention(fastMutex);
  		while (true)
  		{
-@@ -503,9 +526,46 @@ namespace coreinit
+@@ -503,9 +583,49 @@ namespace coreinit
  			}
  			else
  			{
 +#ifdef __EMSCRIPTEN__
-+				// Brief adaptive spin when the owner is actively running on another core: avoids two
-+				// ~15us pthread fiber switches + scheduler lock contention for sub-microsecond critical sections.
++				// Adaptive spin when the owner is actively running on another core: avoids two ~20us pthread
++				// fiber switches + global scheduler lock contention for short critical sections.
 +				OSThread_t* owner = fastMutex->owner.GetPtr();
 +				uint32 myCore = PPCInterpreter_getCurrentCoreIndex();
 +				if (owner && owner->state == OSThread_t::THREAD_STATE::STATE_RUNNING && owner->context.upir != myCore)
 +				{
 +					_OSFastMutex_ReleaseContention(fastMutex);
 +					bool maybeFree = false;
-+					for (uint32 spin = 0; spin < 128; spin++)
++					for (uint32 spin = 0; spin < 1024; spin++)
 +					{
-+						if (fastMutex->owner == nullptr)
++						OSThread_t* curOwner = fastMutex->owner.GetPtr();
++						if (curOwner == nullptr)
 +						{
 +							maybeFree = true;
 +							break;
 +						}
++						if ((spin & 127) == 127 && (curOwner->state != OSThread_t::THREAD_STATE::STATE_RUNNING || curOwner->context.upir == myCore))
++							break;
 +					}
 +					_OSFastMutex_AcquireContention(fastMutex);
 +					if (maybeFree)
@@ -10165,7 +10600,7 @@ index ca03b0e..0bf9c91 100644
  				_OSFastMutex_ReleaseContention(fastMutex);
  				PPCCore_switchToSchedulerWithLock();
  				currentThread->waitingForFastMutex = nullptr;
-@@ -525,56 +585,51 @@ namespace coreinit
+@@ -525,56 +645,51 @@ namespace coreinit
  	bool OSFastMutex_TryLock(OSFastMutex* fastMutex)
  	{
  		OSThread_t* currentThread = OSGetCurrentThread();
@@ -10250,7 +10685,7 @@ index ca03b0e..0bf9c91 100644
  		}
  		_OSFastMutex_ReleaseContention(fastMutex);
  	}
-@@ -586,6 +641,74 @@ namespace coreinit
+@@ -586,6 +701,74 @@ namespace coreinit
  		//__OSUnlockScheduler();
  	}
  
@@ -10325,7 +10760,7 @@ index ca03b0e..0bf9c91 100644
  	/************* OSFastCond ************/
  
  	void OSFastCond_Init(OSFastCond* fastCond, void* userData)
-@@ -599,6 +722,7 @@ namespace coreinit
+@@ -599,6 +782,7 @@ namespace coreinit
  	void OSFastCond_Wait(OSFastCond* fastCond, OSFastMutex* fastMutex)
  	{
  		// releases the mutex while waiting for the condition to be signaled
@@ -10333,7 +10768,7 @@ index ca03b0e..0bf9c91 100644
  		__OSLockScheduler();
  		cemu_assert_debug(fastMutex->owner == OSGetCurrentThread());
  		sint32 prevLockCount = fastMutex->lockCount;
-@@ -607,6 +731,7 @@ namespace coreinit
+@@ -607,6 +791,7 @@ namespace coreinit
  		fastMutex->owner = nullptr;
  		if (!fastMutex->threadQueueSmall.isEmpty())
  			fastMutex->threadQueueSmall.wakeupEntireWaitQueue(false);
@@ -10341,7 +10776,7 @@ index ca03b0e..0bf9c91 100644
  		// wait on condition
  		fastCond->threadQueue.queueAndWait(OSGetCurrentThread());
  		// reacquire mutex
-@@ -662,9 +787,15 @@ namespace coreinit
+@@ -662,9 +847,15 @@ namespace coreinit
  
  		// OSFastMutex
  		cafeExportRegister("coreinit", OSFastMutex_Init, LogType::CoreinitThreadSync);
@@ -10357,7 +10792,7 @@ index ca03b0e..0bf9c91 100644
  
  		// OSFastCond
  		cafeExportRegister("coreinit", OSFastCond_Init, LogType::CoreinitThreadSync);
-@@ -673,3 +804,40 @@ namespace coreinit
+@@ -673,3 +864,40 @@ namespace coreinit
  	}
  
  };
@@ -10399,7 +10834,7 @@ index ca03b0e..0bf9c91 100644
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-index 08b93b1..d5f19d2 100644
+index 08b93b1..f4276df 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 @@ -2,6 +2,11 @@
@@ -10468,7 +10903,7 @@ index 08b93b1..d5f19d2 100644
  	};
  
  	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
-@@ -631,8 +664,42 @@ namespace coreinit
+@@ -631,11 +664,83 @@ namespace coreinit
  		OSExitThread(exitCode);
  	}
  
@@ -10503,15 +10938,56 @@ index 08b93b1..d5f19d2 100644
 +			bool mustSwitch = cur->requestFlags != OSThread_t::REQUEST_FLAG_BIT::REQUEST_FLAG_NONE || cur->suspendCounter != 0;
 +			for (OSThread_t* t = g_coreRunQueue.GetPtr()[coreIndex].head.GetPtr(); t && !mustSwitch; t = t->linkRun[coreIndex].next.GetPtr())
 +				mustSwitch = t != cur && t->effectivePriority <= cur->effectivePriority;
-+			__OSUnlockScheduler();
-+			if (!mustSwitch)
++			if (mustSwitch)
++			{
++				PPCCore_switchToSchedulerWithLock();
++				__OSUnlockScheduler();
 +				return;
++			}
++			__OSUnlockScheduler();
++			return;
 +		}
 +#endif
  		PPCCore_switchToScheduler();
  	}
  
-@@ -737,6 +804,11 @@ namespace coreinit
++#ifdef __EMSCRIPTEN__
++	static void OSYieldThread_WebFast(PPCInterpreter_t* hCPU)
++	{
++		if (cemuLog_isLoggingEnabled(LogType::CoreinitThread)) [[unlikely]]
++		{
++			struct SW { static const char* GetLib() { return "coreinit"; } static const char* GetFunc() { return "OSYieldThread"; } };
++			cafeExportCallWrapper<OSYieldThread, SW, LogType::CoreinitThread>(hCPU);
++			return;
++		}
++		static const bool s_noFastYield = getenv("CEMU_WEB_NO_FAST_YIELD") != nullptr;
++		if (g_isMulticoreMode && !s_noFastYield && !::g_webPaused.load(std::memory_order_relaxed)) [[likely]]
++		{
++			const uint32 coreIndex = hCPU->spr.UPIR;
++			if (coreIndex == 1)
++			{
++				static thread_local uint32 s_yCheck = 0;
++				if ((++s_yCheck & 63) == 0)
++					__OSCheckSystemEvents();
++			}
++			OSThread_t* cur = __currentCoreThread[coreIndex];
++			if (cur && cur->requestFlags == OSThread_t::REQUEST_FLAG_BIT::REQUEST_FLAG_NONE &&
++				cur->suspendCounter == 0 &&
++				g_coreRunQueueMinPrio[coreIndex].load(std::memory_order_acquire) > cur->effectivePriority)
++			{
++				hCPU->instructionPointer = hCPU->spr.LR;
++				return;
++			}
++		}
++		OSYieldThread();
++		hCPU->instructionPointer = hCPU->spr.LR;
++	}
++#endif
++
+ 	void _OSSleepTicks_alarmHandler(uint64 currentTick, void* context)
+ 	{
+ 		cemu_assert_debug(__OSHasSchedulerLock());
+@@ -737,6 +842,11 @@ namespace coreinit
  				continue;
  			g_coreRunQueue.GetPtr()[i].addThread(thread, thread->linkRun + i);
  			thread->currentRunQueue[i] = (g_coreRunQueue.GetPtr() + i);
@@ -10523,7 +10999,7 @@ index 08b93b1..d5f19d2 100644
  			g_coreRunQueueThreadCount[i].increment();
  		}
  	}
-@@ -750,6 +822,9 @@ namespace coreinit
+@@ -750,6 +860,9 @@ namespace coreinit
  				continue;
  			g_coreRunQueue.GetPtr()[i].removeThread(thread, thread->linkRun + i);
  			thread->currentRunQueue[i] = nullptr;
@@ -10533,7 +11009,7 @@ index 08b93b1..d5f19d2 100644
  			g_coreRunQueueThreadCount[i].decrement();
  		}
  	}
-@@ -926,9 +1001,18 @@ namespace coreinit
+@@ -926,9 +1039,18 @@ namespace coreinit
  		{
  			// temporarily boosted threads have their priority set to 0 (maximum)
  			thread->effectivePriority = 0;
@@ -10554,7 +11030,7 @@ index 08b93b1..d5f19d2 100644
  	}
  
  	bool OSSetThreadPriority(OSThread_t* thread, sint32 newPriority)
-@@ -1118,6 +1202,9 @@ namespace coreinit
+@@ -1118,6 +1240,9 @@ namespace coreinit
  		else
  			executedCycles -= hCPU->skippedCycles;
  		thread->totalCycles += (uint64)executedCycles;
@@ -10564,7 +11040,7 @@ index 08b93b1..d5f19d2 100644
  		// store context and set current thread to null
  		__OSThreadStoreContext(hCPU, thread);
  		OSSetCurrentThread(OSGetCoreId(), nullptr);
-@@ -1134,6 +1221,11 @@ namespace coreinit
+@@ -1134,6 +1259,11 @@ namespace coreinit
  		hCPU->coreInterruptMask = 1;
  		PPCInterpreter_setCurrentInstance(hCPU);
  		OSSetCurrentThread(OSGetCoreId(), thread);
@@ -10576,7 +11052,7 @@ index 08b93b1..d5f19d2 100644
  		__OSThreadLoadContext(hCPU, thread);
  		thread->context.upir = coreIndex;
  		thread->quantumTicks = ppcThreadQuantum;
-@@ -1148,7 +1240,28 @@ namespace coreinit
+@@ -1148,7 +1278,28 @@ namespace coreinit
  	{
  		uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
  		// run one timeslice
@@ -10605,7 +11081,7 @@ index 08b93b1..d5f19d2 100644
  		hCPU->skippedCycles = 0;
  		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
  		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
-@@ -1199,6 +1312,10 @@ namespace coreinit
+@@ -1199,6 +1350,10 @@ namespace coreinit
  
  	void __OSCheckSystemEvents()
  	{
@@ -10616,7 +11092,44 @@ index 08b93b1..d5f19d2 100644
  		// AX update
  		snd_core::AXOut_update();
  		// alarm update
-@@ -1245,12 +1362,24 @@ namespace coreinit
+@@ -1216,6 +1371,9 @@ namespace coreinit
+ 		bool isMainCore = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
+ 		sint32 coreIndex = t_assignedCoreIndex;
+ 		__OSUnlockScheduler();
++#ifdef __EMSCRIPTEN__
++		uint32 idleSpin = 0;
++#endif
+ 		while (true)
+ 		{
+ 			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
+@@ -1226,12 +1384,26 @@ namespace coreinit
+ 				{
+ 					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
+ 					__OSSwitchToThreadFiber(nextThread, coreIndex);
++#ifdef __EMSCRIPTEN__
++					idleSpin = 0;
++#endif
+ 				}
+ 				__OSUnlockScheduler();
+ 			}
+ 			if (isMainCore)
+ 			{
++#ifdef __EMSCRIPTEN__
++				if ((idleSpin & 15) == 0)
++					__OSCheckSystemEvents();
++				idleSpin++;
++				if (g_isMulticoreMode)
++				{
++					for (int p = 0; p < 8; p++)
++						_mm_pause();
++				}
++#else
+ 				__OSCheckSystemEvents();
++#endif
+ 				if(g_isMulticoreMode == false)
+ 					coreIndex = (coreIndex + 1) % 3;
+ 			}
+@@ -1245,12 +1417,24 @@ namespace coreinit
  		}
  	}
  
@@ -10641,7 +11154,7 @@ index 08b93b1..d5f19d2 100644
  
  		//if (ppcInterpreterCurrentInstance)
  		//	debug_printf("Core %d store thread %08x (t = %d)\n", hostThread->ppcInstance.sprNew.UPIR, memory_getVirtualOffsetFromPointer(hostThread->thread), t_assignedCoreIndex);
-@@ -1280,6 +1409,27 @@ namespace coreinit
+@@ -1280,6 +1464,27 @@ namespace coreinit
  		bool isMainThread = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
  
  		// find next thread to run
@@ -10669,7 +11182,7 @@ index 08b93b1..d5f19d2 100644
  		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
  		if(isMainThread)
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
-@@ -1292,11 +1442,18 @@ namespace coreinit
+@@ -1292,11 +1497,18 @@ namespace coreinit
  		{
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
  		}
@@ -10688,7 +11201,7 @@ index 08b93b1..d5f19d2 100644
  		__OSLoadThread(hostThread->m_thread, &hostThread->ppcInstance, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
  	}
-@@ -1316,6 +1473,10 @@ namespace coreinit
+@@ -1316,6 +1528,10 @@ namespace coreinit
  		PPCInterpreter_t* hCPU = &hostThread->ppcInstance;
  		__OSLoadThread(hostThread->m_thread, hCPU, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
@@ -10699,7 +11212,7 @@ index 08b93b1..d5f19d2 100644
  		__OSUnlockScheduler(); // lock is always held when switching to a fiber, so we need to unlock it here
  		while (true)
  		{
-@@ -1332,6 +1493,40 @@ namespace coreinit
+@@ -1332,6 +1548,40 @@ namespace coreinit
  			hCPU->reservedMemAddr = 0;
  			hCPU->reservedMemValue = 0;
  
@@ -10740,7 +11253,7 @@ index 08b93b1..d5f19d2 100644
  			// reschedule
  			__OSLockScheduler();
  			__OSThreadSwitchToNext();
-@@ -1339,7 +1534,7 @@ namespace coreinit
+@@ -1339,7 +1589,7 @@ namespace coreinit
  		}
  	}
  
@@ -10749,7 +11262,7 @@ index 08b93b1..d5f19d2 100644
  	#include <unistd.h>
  	#include <sys/prctl.h>
  
-@@ -1360,7 +1555,7 @@ namespace coreinit
+@@ -1360,7 +1610,7 @@ namespace coreinit
  
  		ConfigureHostFloatingPointEnvironment();
  
@@ -10758,7 +11271,7 @@ index 08b93b1..d5f19d2 100644
  		if (g_gdbstub)
  		{
  			// need to allow the GDBStub to attach to our thread
-@@ -1426,7 +1621,7 @@ namespace coreinit
+@@ -1426,7 +1676,7 @@ namespace coreinit
  			threadItr.join();
  		sSchedulerThreads.clear();
  		g_schedulerThreadHandles.clear();
@@ -10767,7 +11280,19 @@ index 08b93b1..d5f19d2 100644
  		{
  			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
  			g_schedulerThreadIds.clear();
-@@ -1631,6 +1826,9 @@ namespace coreinit
+@@ -1602,7 +1852,11 @@ namespace coreinit
+ 		cafeExportRegister("coreinit", OSSleepThread, LogType::CoreinitThread);
+ 		cafeExportRegister("coreinit", OSWakeupThread, LogType::CoreinitThread);
+ 
++#ifdef __EMSCRIPTEN__
++		osLib_addFunction("coreinit", "OSYieldThread", OSYieldThread_WebFast);
++#else
+ 		cafeExportRegister("coreinit", OSYieldThread, LogType::CoreinitThread);
++#endif
+ 		cafeExportRegister("coreinit", OSSleepTicks, LogType::CoreinitThread);
+ 
+ 		cafeExportRegister("coreinit", OSSetThreadDeallocator, LogType::CoreinitThread);
+@@ -1631,6 +1885,9 @@ namespace coreinit
  		{
  			g_coreRunQueueThreadCount[i].reset();
  			OSInitThreadQueue(g_coreRunQueue.GetPtr() + i);
@@ -10777,7 +11302,7 @@ index 08b93b1..d5f19d2 100644
  		}
  		for (sint32 i = 0; i < Espresso::CORE_COUNT; i++)
  			__currentCoreThread[i] = nullptr;
-@@ -1638,3 +1836,109 @@ namespace coreinit
+@@ -1638,3 +1895,109 @@ namespace coreinit
  		__OSInitTerminatorThreads();
  	}
  }
@@ -11300,6 +11825,53 @@ index 487eed7..028bd47 100644
  			{
  				outputSamples[i] += inputSamples[i] * vol;
  			}
+diff --git a/src/Cafe/OS/libs/snd_core/ax_out.cpp b/src/Cafe/OS/libs/snd_core/ax_out.cpp
+index c88c5e3..9c21bd3 100644
+--- a/src/Cafe/OS/libs/snd_core/ax_out.cpp
++++ b/src/Cafe/OS/libs/snd_core/ax_out.cpp
+@@ -483,16 +483,6 @@ namespace snd_core
+ 		constexpr static auto kWaitDurationFast = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::microseconds(2900));
+ 		constexpr static auto kWaitDurationMinimum = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::microseconds(1700));
+ 
+-		// if we haven't buffered any blocks, we will wait less time than usual
+-		bool additional_blocks_required = false;
+-		{
+-			const std::shared_lock lock(g_audioMutex, std::try_to_lock);
+-			if (lock)
+-				additional_blocks_required = (g_tvAudio && g_tvAudio->NeedAdditionalBlocks()) || (g_padAudio && g_padAudio->NeedAdditionalBlocks());
+-		}
+-
+-		const auto wait_duration = additional_blocks_required ? kWaitDurationFast : kWaitDuration;
+-
+ 		// s_ax_interval_timer increases by the wait period
+ 		// it can lag behind by multiple periods (up to kTimeout) if there is minor stutter in the CPU thread
+ 		// s_last_check is always set to the timestamp at the time of firing
+@@ -504,12 +494,24 @@ namespace snd_core
+ 		const auto now = now_cached();
+ 		const auto diff = (now - s_ax_interval_timer);
+ 
+-		if (diff < wait_duration)
++		if (diff < kWaitDurationFast)
+ 			return;
+ 
+ 		// handle minimum wait time (1.7MS)
+ 		if ((now - s_last_check) < kWaitDurationMinimum)
+ 			return;
++
++		// if we haven't buffered any blocks, we will wait less time than usual
++		bool additional_blocks_required = false;
++		if (diff < kWaitDuration)
++		{
++			const std::shared_lock lock(g_audioMutex, std::try_to_lock);
++			if (lock)
++				additional_blocks_required = (g_tvAudio && g_tvAudio->NeedAdditionalBlocks()) || (g_padAudio && g_padAudio->NeedAdditionalBlocks());
++			if (!additional_blocks_required)
++				return;
++		}
++		const auto wait_duration = additional_blocks_required ? kWaitDurationFast : kWaitDuration;
+ 		s_last_check = now;
+ 
+ 		// if we're too far behind, skip forward
 diff --git a/src/Common/GLInclude/GLInclude.h b/src/Common/GLInclude/GLInclude.h
 index e6a4e8c..c6c92b3 100644
 --- a/src/Common/GLInclude/GLInclude.h
