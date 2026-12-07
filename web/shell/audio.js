@@ -8,9 +8,13 @@ class CemuAudio extends AudioWorkletProcessor {
     super();
     this.buffer = opts.processorOptions.buffer;
     this.base = opts.processorOptions.base;
+    this.mono = !!opts.processorOptions.mono;
     this.hdr = new Uint32Array(this.buffer, this.base, 10);
     this.dataPtr = 0;
-    this.port.onmessage = (e) => { if (e.data.stats) this.port.postMessage({ underruns: Atomics.load(this.hdr, 9) }); };
+    this.port.onmessage = (e) => {
+      if (e.data.stats) this.port.postMessage({ underruns: Atomics.load(this.hdr, 9) });
+      if (typeof e.data.mono === "boolean") this.mono = e.data.mono;
+    };
   }
   process(inputs, outputs) {
     const out = outputs[0];
@@ -36,10 +40,19 @@ class CemuAudio extends AudioWorkletProcessor {
       return true;
     }
     const pcm = this.pcm, s = 1 / 32768, right = ch > 1 ? 1 : 0;
-    for (let i = 0; i < n; i++) {
-      const idx = ((r + i) % cap) * ch;
-      L[i] = pcm[idx] * s;
-      R[i] = pcm[idx + right] * s;
+    if (this.mono) {
+      for (let i = 0; i < n; i++) {
+        const idx = ((r + i) % cap) * ch;
+        const m = (pcm[idx] + pcm[idx + right]) * 0.5 * s;
+        L[i] = m;
+        R[i] = m;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const idx = ((r + i) % cap) * ch;
+        L[i] = pcm[idx] * s;
+        R[i] = pcm[idx + right] * s;
+      }
     }
     Atomics.store(hdr, 4, (r + n) >>> 0);
     return true;
@@ -53,8 +66,11 @@ export class CemuAudioOutput {
     this.module = module;
     this.ctx = null;
     this.gain = null;
+    this.node = null;
     this.volume = +(localStorage.getItem("cemu.volume") ?? 70);
     this.muted = localStorage.getItem("cemu.muted") === "1";
+    this.mono = localStorage.getItem("cemu.audioMono") === "1";
+    this.delayBlocks = +(localStorage.getItem("cemu.audioDelay") ?? 4);
     this.started = false;
   }
 
@@ -82,11 +98,12 @@ export class CemuAudioOutput {
     const node = new AudioWorkletNode(this.ctx, "cemu-audio", {
       numberOfInputs: 0,
       outputChannelCount: [2],
-      processorOptions: { buffer: this.module.HEAPU8.buffer, base },
+      processorOptions: { buffer: this.module.HEAPU8.buffer, base, mono: this.mono },
     });
     node.connect(this.gain);
     this.node = node;
     this.started = true;
+    this.setDelayBlocks(this.delayBlocks);
   }
 
   setVolume(v) {
@@ -99,6 +116,18 @@ export class CemuAudioOutput {
     this.muted = m;
     localStorage.setItem("cemu.muted", m ? "1" : "0");
     this.applyVolume();
+  }
+
+  setMono(mono) {
+    this.mono = !!mono;
+    localStorage.setItem("cemu.audioMono", this.mono ? "1" : "0");
+    this.node?.port.postMessage({ mono: this.mono });
+  }
+
+  setDelayBlocks(blocks) {
+    this.delayBlocks = Math.max(1, Math.min(12, Math.round(+blocks || 4)));
+    localStorage.setItem("cemu.audioDelay", String(this.delayBlocks));
+    this.module?._cemu_web_set_audio_delay?.(this.delayBlocks);
   }
 
   applyVolume() {

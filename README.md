@@ -8,14 +8,19 @@ An experimental browser port of [Cemu](https://github.com/cemu-project/Cemu) (Wi
 
 ## Features
 
-- **PowerPC → WebAssembly JIT Recompiler:** Dynamic Espresso PPC recompiler emitting WebAssembly modules with block chaining (`BackendWasm.cpp`), alongside an interpreter fallback (`?nojit`).
+- **PowerPC → WebAssembly JIT Recompiler:** Dynamic Espresso PPC recompiler emitting WebAssembly modules with block chaining (`BackendWasm.cpp`, `web/src/wasmjit_share.js`), alongside an interpreter fallback (`?nojit`).
 - **Custom WebGPU Renderer (`web/src/renderer/WebGPURenderer.cpp`):**
   - Runtime Latte GLSL → WGSL translation via [`naga`](https://github.com/gfx-rs/wgpu) compiled to Wasm (`web/naga-shim`).
   - Point-to-quad geometry shader emulation via fused VS+GS vertex shaders.
-  - GPU texture readbacks, streamout (XFB) gather, render-target feedback reuse, snorm render targets, and bit-exact integer render-target outputs (BC1/BC3 GPU texture compression such as Wii U Mii faces/masks).
+  - GPU texture readbacks, live `LatteBufferCache` streamout (XFB) spans for skinned UBOs & VBs, render-target feedback reuse, snorm render targets, and synchronous/bit-exact integer & array/3D render-target bakes (BotW BC1/BC3/BC5 terrain compression, Wii U Mii Faceline/Mask compression, Xenoblade Chronicles X character skinning).
   - Persistent WebGPU worker across Wii U title switches (e.g. launching titles and system applets from Wii U Menu).
-- **Wii U Menu & System Support:** Auto-detects dumped `mlc01/sys` + `cafeLibs` alongside unpacked games, mounts saves in OPFS (`/opfs/cemu`), and supports switching between Wii U Menu and titles (Mii Maker, games, Internet Browser, etc.).
-- **Audio & Input:** Web Audio API output (`web/src/platform/WebAudio.cpp`, `web/shell/audio.js`), configurable Wii U GamePad keyboard/mouse profiles, mouse-look, GamePad touch input, and TV/GamePad view switching.
+- **Game Formats & Wii U System Support:**
+  - Supports unpacked RPX/meta folders and compressed **`.wua` (ZArchive)** files (`web/shell/wua.js`, `web/src/zstd_web.c`) directly in the browser.
+  - Auto-detects dumped `mlc01/sys` + `cafeLibs`, mounts saves in OPFS (`/opfs/cemu`), and supports switching between Wii U Menu and titles (Mii Maker, games, Internet Browser, etc.).
+- **Native Cemu UI Parity:**
+  - General / Graphics / Audio / Account / Overlay / Debug settings tabs, Game Profiles, Graphic Packs manager (`web/shell/gfxpacks.js`), Title Manager, Save & Account OPFS tools (`web/shell/opfs_tools.js`), NFC/Amiibo menu, and Memory Searcher (`web/shell/dialogs.js`).
+  - Display & controller modes including **TV**, **GamePad Only**, **Separate GamePad View**, and **Wii U Pro Controller** (TV-only mode for games that otherwise require GamePad).
+- **Audio & Input:** Web Audio API output (`web/src/platform/WebAudio.cpp`, `web/shell/audio.js`), configurable Wii U GamePad / Pro Controller / Classic Controller / Wiimote profiles, mouse-look, GamePad touch & motion/gyro emulation, and TV/GamePad view switching.
 - **Networking (Node.js WebSocket Bridge + OpenSSL HTTPS):**
   - Zero-dependency Node.js server (`web/serve.mjs`) exposes a multiplexed WebSocket ↔ TCP/UDP/DNS bridge at `/ws-net`.
   - Lock-free SharedArrayBuffer ring-buffer transport (`web/shell/net.js`) connected to a full POSIX socket + DNS layer (`web/src/platform/WebNet.cpp`) and `libcurl` built with OpenSSL 3 (`http`, `https`, `nsysnet`, `nlibcurl`).
@@ -29,7 +34,7 @@ An experimental browser port of [Cemu](https://github.com/cemu-project/Cemu) (Wi
   - `web/src/renderer/WebGPURenderer.cpp` — WebGPU graphics backend.
   - `web/src/platform/` — Web platform layer (`HttpFS.cpp`, `WebNet.cpp`, `WebAudio.cpp`, `FiberWeb.cpp`, `MemMapperWeb.cpp`, `WindowSystemWeb.cpp`, etc.).
   - `web/naga-shim/` — Rust `naga` GLSL-to-WGSL translator compiled to `wasm32-unknown-unknown`.
-  - `web/shell/` — Browser UI (`index.html`, `app.js`, `library.js`, `input.js`, `audio.js`, `net.js`, `i18n.js`).
+  - `web/shell/` — Browser UI (`index.html`, `app.js`, `library.js`, `dialogs.js`, `gfxpacks.js`, `opfs_tools.js`, `wua.js`, `input.js`, `audio.js`, `net.js`, `i18n.js`).
   - `web/serve.mjs` — Zero-dependency Node.js dev server with COOP/COEP headers, HTTP `Range`, `/rom/?list`, and `/ws-net` TCP/UDP/DNS bridge.
   - `web/serve.py` — Legacy Python dev server (offline-only, no WebSocket bridge).
 - `patches/cemu-web.patch` — Patches applied on top of upstream Cemu (commit `a2c58d6`).

@@ -13,11 +13,20 @@
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
 #include "input/InputManager.h"
+#include "input/ControllerFactory.h"
+#include "input/emulated/VPADController.h"
+#include "input/emulated/ProController.h"
+#include "input/emulated/ClassicController.h"
+#include "input/emulated/WiimoteController.h"
+#include "Cafe/OS/libs/nfc/nfc.h"
+#include "Cafe/Account/Account.h"
 #include "audio/IAudioAPI.h"
 #include "audio/IAudioInputAPI.h"
 #include "Common/ExceptionHandler/ExceptionHandler.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include <emscripten.h>
+#include <malloc.h>
+#include <unistd.h>
 #if defined(CEMU_WEB_WASMFS)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -90,29 +99,38 @@ static void WebDeterminePaths(const fs::path& root)
 static std::atomic_bool s_dumpThreadsRequest{false};
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_dump_threads() { s_dumpThreadsRequest = true; }
 
-// Input from the page. The page owns the key/mouse mapping (web/shell/input.js): it sends one virtual
-// key per GamePad button (kWebVirtualKeyBase + VPAD button id), so remapping never touches the profile.
+// Input from the page. The page owns the key/mouse/gamepad mapping (web/shell/input.js): it sends one virtual
+// key per controller button (kWebVirtualKeyBase + playerIdx * kWebVirtualKeyStride + VPAD button id).
 static constexpr uint32 kWebVirtualKeyBase = 0x1000;
+static constexpr uint32 kWebVirtualKeyStride = 0x40;
+static constexpr int kWebMaxPlayers = 4;
 static constexpr int kWebVpadButtonCount = 28; // VPADController kButtonId_Max
-static std::atomic<float> s_webAnalog[kWebVpadButtonCount];
+static std::atomic<float> s_webAnalog[kWebMaxPlayers][kWebVpadButtonCount];
 
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_key(int keyCode, int down)
 {
 	WindowSystem::GetWindowInfo().set_keystate((uint32)keyCode, down != 0);
 }
 
-// analog value 0..1 for a stick direction (mouse movement), combined with the digital key state
+// analog value 0..1 for a stick direction (gamepad / mouse movement), combined with the digital key state
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_analog(int keyCode, float value)
 {
-	uint32 id = (uint32)keyCode - kWebVirtualKeyBase;
-	if (id < kWebVpadButtonCount)
-		s_webAnalog[id] = std::clamp(value, 0.0f, 1.0f);
+	uint32 rel = (uint32)keyCode - kWebVirtualKeyBase;
+	uint32 player = rel / kWebVirtualKeyStride;
+	uint32 id = rel % kWebVirtualKeyStride;
+	if (player < kWebMaxPlayers && id < kWebVpadButtonCount)
+		s_webAnalog[player][id].store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
 float WebInput_GetAnalog(uint64 keyCode)
 {
-	uint64 id = keyCode - kWebVirtualKeyBase;
-	return id < kWebVpadButtonCount ? s_webAnalog[id].load(std::memory_order_relaxed) : 0.0f;
+	if (keyCode < kWebVirtualKeyBase)
+		return 0.0f;
+	uint64 rel = keyCode - kWebVirtualKeyBase;
+	uint64 player = rel / kWebVirtualKeyStride;
+	uint64 id = rel % kWebVirtualKeyStride;
+	return (player < kWebMaxPlayers && id < kWebVpadButtonCount)
+		? s_webAnalog[player][id].load(std::memory_order_relaxed) : 0.0f;
 }
 
 // mouse on the TV image -> GamePad touch screen; x/y in window pixels (1280x720 space)
@@ -126,51 +144,434 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_mouse(int x, int y, int leftDo
 	im.m_main_mouse.left_down = leftDown != 0;
 }
 
+// mouse on the Separate GamePad View canvas -> GamePad touch screen (854x480 space)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_pad_mouse(int x, int y, int leftDown)
+{
+	auto& im = InputManager::instance();
+	std::scoped_lock lock(im.m_pad_mouse.m_mutex);
+	im.m_pad_mouse.position = {x, y};
+	if (leftDown && !im.m_pad_mouse.left_down)
+		im.m_pad_mouse.left_down_toggle = true;
+	im.m_pad_mouse.left_down = leftDown != 0;
+}
+
+// right-click drag on the canvas -> GamePad gyroscope/motion (matches Cemu desktop)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_mouse_right(int x, int y, int rightDown)
+{
+	auto& im = InputManager::instance();
+	std::scoped_lock lock(im.m_main_mouse.m_mutex);
+	im.m_main_mouse.position = {x, y};
+	if (rightDown && !im.m_main_mouse.right_down)
+		im.m_main_mouse.right_down_toggle = true;
+	im.m_main_mouse.right_down = rightDown != 0;
+}
+
+// scroll wheel while right-click dragging -> GamePad gyro Z-axis roll
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_add_mouse_wheel(float delta)
+{
+	auto& im = InputManager::instance();
+	float cur = im.m_mouse_wheel.load(std::memory_order_relaxed);
+	while (!im.m_mouse_wheel.compare_exchange_weak(cur, cur + delta, std::memory_order_relaxed)) {}
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_release_all()
 {
 	WindowSystem::GetWindowInfo().set_keystatesup();
-	for (auto& a : s_webAnalog)
-		a = 0.0f;
+	for (auto& row : s_webAnalog)
+		for (auto& a : row)
+			a.store(0.0f, std::memory_order_relaxed);
 	auto& im = InputManager::instance();
-	std::scoped_lock lock(im.m_main_mouse.m_mutex);
-	im.m_main_mouse.left_down = false;
+	{
+		std::scoped_lock lock(im.m_main_mouse.m_mutex);
+		im.m_main_mouse.left_down = false;
+		im.m_main_mouse.right_down = false;
+	}
+	{
+		std::scoped_lock lock(im.m_pad_mouse.m_mutex);
+		im.m_pad_mouse.left_down = false;
+		im.m_pad_mouse.right_down = false;
+	}
+	im.m_mouse_wheel.store(0.0f, std::memory_order_relaxed);
 }
 
-// GamePad profile: every VPAD button id N is bound to virtual key kWebVirtualKeyBase + N
+// Map emulated controller button ids -> matching VPAD virtual-key offsets (web/shell/input.js sends VPAD ids)
+struct WebControllerMapping { uint32 emulatedId; uint32 vpadKeyOffset; };
+static constexpr WebControllerMapping kProToVpadMap[] = {
+	{ ProController::kButtonId_A,             VPADController::kButtonId_A },
+	{ ProController::kButtonId_B,             VPADController::kButtonId_B },
+	{ ProController::kButtonId_X,             VPADController::kButtonId_X },
+	{ ProController::kButtonId_Y,             VPADController::kButtonId_Y },
+	{ ProController::kButtonId_L,             VPADController::kButtonId_L },
+	{ ProController::kButtonId_R,             VPADController::kButtonId_R },
+	{ ProController::kButtonId_ZL,            VPADController::kButtonId_ZL },
+	{ ProController::kButtonId_ZR,            VPADController::kButtonId_ZR },
+	{ ProController::kButtonId_Plus,          VPADController::kButtonId_Plus },
+	{ ProController::kButtonId_Minus,         VPADController::kButtonId_Minus },
+	{ ProController::kButtonId_Home,          VPADController::kButtonId_Home },
+	{ ProController::kButtonId_Up,            VPADController::kButtonId_Up },
+	{ ProController::kButtonId_Down,          VPADController::kButtonId_Down },
+	{ ProController::kButtonId_Left,          VPADController::kButtonId_Left },
+	{ ProController::kButtonId_Right,         VPADController::kButtonId_Right },
+	{ ProController::kButtonId_StickL,        VPADController::kButtonId_StickL },
+	{ ProController::kButtonId_StickR,        VPADController::kButtonId_StickR },
+	{ ProController::kButtonId_StickL_Up,     VPADController::kButtonId_StickL_Up },
+	{ ProController::kButtonId_StickL_Down,   VPADController::kButtonId_StickL_Down },
+	{ ProController::kButtonId_StickL_Left,   VPADController::kButtonId_StickL_Left },
+	{ ProController::kButtonId_StickL_Right,  VPADController::kButtonId_StickL_Right },
+	{ ProController::kButtonId_StickR_Up,     VPADController::kButtonId_StickR_Up },
+	{ ProController::kButtonId_StickR_Down,   VPADController::kButtonId_StickR_Down },
+	{ ProController::kButtonId_StickR_Left,   VPADController::kButtonId_StickR_Left },
+	{ ProController::kButtonId_StickR_Right,  VPADController::kButtonId_StickR_Right },
+};
+
+static constexpr WebControllerMapping kClassicToVpadMap[] = {
+	{ ClassicController::kButtonId_A,             VPADController::kButtonId_A },
+	{ ClassicController::kButtonId_B,             VPADController::kButtonId_B },
+	{ ClassicController::kButtonId_X,             VPADController::kButtonId_X },
+	{ ClassicController::kButtonId_Y,             VPADController::kButtonId_Y },
+	{ ClassicController::kButtonId_L,             VPADController::kButtonId_L },
+	{ ClassicController::kButtonId_R,             VPADController::kButtonId_R },
+	{ ClassicController::kButtonId_ZL,            VPADController::kButtonId_ZL },
+	{ ClassicController::kButtonId_ZR,            VPADController::kButtonId_ZR },
+	{ ClassicController::kButtonId_Plus,          VPADController::kButtonId_Plus },
+	{ ClassicController::kButtonId_Minus,         VPADController::kButtonId_Minus },
+	{ ClassicController::kButtonId_Home,          VPADController::kButtonId_Home },
+	{ ClassicController::kButtonId_Up,            VPADController::kButtonId_Up },
+	{ ClassicController::kButtonId_Down,          VPADController::kButtonId_Down },
+	{ ClassicController::kButtonId_Left,          VPADController::kButtonId_Left },
+	{ ClassicController::kButtonId_Right,         VPADController::kButtonId_Right },
+	{ ClassicController::kButtonId_StickL_Up,     VPADController::kButtonId_StickL_Up },
+	{ ClassicController::kButtonId_StickL_Down,   VPADController::kButtonId_StickL_Down },
+	{ ClassicController::kButtonId_StickL_Left,   VPADController::kButtonId_StickL_Left },
+	{ ClassicController::kButtonId_StickL_Right,  VPADController::kButtonId_StickL_Right },
+	{ ClassicController::kButtonId_StickR_Up,     VPADController::kButtonId_StickR_Up },
+	{ ClassicController::kButtonId_StickR_Down,   VPADController::kButtonId_StickR_Down },
+	{ ClassicController::kButtonId_StickR_Left,   VPADController::kButtonId_StickR_Left },
+	{ ClassicController::kButtonId_StickR_Right,  VPADController::kButtonId_StickR_Right },
+};
+
+static constexpr WebControllerMapping kWiimoteToVpadMap[] = {
+	{ WiimoteController::kButtonId_A,              VPADController::kButtonId_A },
+	{ WiimoteController::kButtonId_B,              VPADController::kButtonId_B },
+	{ WiimoteController::kButtonId_1,              VPADController::kButtonId_Y },
+	{ WiimoteController::kButtonId_2,              VPADController::kButtonId_X },
+	{ WiimoteController::kButtonId_Nunchuck_Z,     VPADController::kButtonId_ZL },
+	{ WiimoteController::kButtonId_Nunchuck_C,     VPADController::kButtonId_L },
+	{ WiimoteController::kButtonId_Plus,           VPADController::kButtonId_Plus },
+	{ WiimoteController::kButtonId_Minus,          VPADController::kButtonId_Minus },
+	{ WiimoteController::kButtonId_Up,             VPADController::kButtonId_Up },
+	{ WiimoteController::kButtonId_Down,           VPADController::kButtonId_Down },
+	{ WiimoteController::kButtonId_Left,           VPADController::kButtonId_Left },
+	{ WiimoteController::kButtonId_Right,          VPADController::kButtonId_Right },
+	{ WiimoteController::kButtonId_Nunchuck_Up,    VPADController::kButtonId_StickL_Up },
+	{ WiimoteController::kButtonId_Nunchuck_Down,  VPADController::kButtonId_StickL_Down },
+	{ WiimoteController::kButtonId_Nunchuck_Left,  VPADController::kButtonId_StickL_Left },
+	{ WiimoteController::kButtonId_Nunchuck_Right, VPADController::kButtonId_StickL_Right },
+	{ WiimoteController::kButtonId_Home,           VPADController::kButtonId_Home },
+};
+
+// typeCode: 0=Disabled, 1=VPAD (GamePad), 2=Pro, 3=Classic, 4=Wiimote
+static int ParseControllerTypeCode(std::string_view s)
+{
+	if (s == "gamepad" || s == "vpad" || s == "1") return 1;
+	if (s == "pro" || s == "2") return 2;
+	if (s == "classic" || s == "3") return 3;
+	if (s == "wiimote" || s == "4") return 4;
+	return 0;
+}
+
+static const char* ControllerTypeXmlName(int typeCode)
+{
+	switch (typeCode)
+	{
+	case 1: return "Wii U GamePad";
+	case 2: return "Wii U Pro Controller";
+	case 3: return "Wii U Classic Controller";
+	case 4: return "Wiimote";
+	default: return "Disabled";
+	}
+}
+
+// Runtime controller switch (in-memory, safe from browser main thread; no OPFS I/O)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_controller(int playerIdx, int typeCode)
+{
+	if (playerIdx < 0 || playerIdx >= kWebMaxPlayers)
+		return;
+	if (typeCode <= 0)
+	{
+		InputManager::instance().delete_controller((size_t)playerIdx, false);
+		printf("[Cemu] controller %d -> Disabled\n", playerIdx);
+		return;
+	}
+	EmulatedController::Type emulate = EmulatedController::Type::VPAD;
+	if (typeCode == 2) emulate = EmulatedController::Type::Pro;
+	else if (typeCode == 3) emulate = EmulatedController::Type::Classic;
+	else if (typeCode == 4) emulate = EmulatedController::Type::Wiimote;
+
+	auto emulated = ControllerFactory::CreateEmulatedController((size_t)playerIdx, emulate);
+	auto kb = ControllerFactory::CreateController(InputAPI::Keyboard, "keyboard", "Keyboard");
+	emulated->add_controller(kb);
+	const uint32 vkBase = kWebVirtualKeyBase + (uint32)playerIdx * kWebVirtualKeyStride;
+	if (typeCode == 2)
+	{
+		for (const auto& m : kProToVpadMap)
+			emulated->set_mapping(m.emulatedId, kb, vkBase + m.vpadKeyOffset);
+	}
+	else if (typeCode == 3)
+	{
+		for (const auto& m : kClassicToVpadMap)
+			emulated->set_mapping(m.emulatedId, kb, vkBase + m.vpadKeyOffset);
+	}
+	else if (typeCode == 4)
+	{
+		for (const auto& m : kWiimoteToVpadMap)
+			emulated->set_mapping(m.emulatedId, kb, vkBase + m.vpadKeyOffset);
+	}
+	else
+	{
+		for (int id = 1; id < kWebVpadButtonCount; id++)
+			emulated->set_mapping(id, kb, vkBase + id);
+	}
+	InputManager::instance().set_controller(emulated);
+	printf("[Cemu] controller %d -> %s\n", playerIdx, ControllerTypeXmlName(typeCode));
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_controller_type(int isPro)
+{
+	cemu_web_set_controller(0, isPro ? 2 : 1);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int cemu_web_get_rumble(int playerIdx)
+{
+	if (playerIdx < 0 || playerIdx >= kWebMaxPlayers)
+		return 0;
+	auto ctrl = InputManager::instance().get_controller((size_t)playerIdx);
+	return (ctrl && ctrl->is_rumble_active()) ? 1 : 0;
+}
+
+// Native Cemu runtime control exports (CPU timer speed, NFC/amiibo, debug flags, video params, memory)
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_timer_shift(int shift)
+{
+	ActiveSettings::SetTimerShiftFactor((uint8)std::clamp(shift, 0, 6));
+}
+
+static char s_webNfcPathBuf[512];
+extern "C" EMSCRIPTEN_KEEPALIVE char* cemu_web_nfc_path_buf() { return s_webNfcPathBuf; }
+
+extern "C" EMSCRIPTEN_KEEPALIVE int cemu_web_touch_nfc(const char* path)
+{
+	if (!path || !*path)
+		return NFC_TOUCH_TAG_ERROR_NO_ACCESS;
+	uint32 err = NFC_TOUCH_TAG_ERROR_NONE;
+	bool ok = nfc::TouchTagFromFile(_utf8ToPath(path), &err);
+	printf("[Cemu] NFC touch %s -> ok=%d err=%u\n", path, (int)ok, err);
+	return ok ? 0 : (int)(err ? err : NFC_TOUCH_TAG_ERROR_INVALID_FILE_FORMAT);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_log_flags(uint32 lo, uint32 hi)
+{
+	uint64 flags = ((uint64)hi << 32) | (uint64)lo;
+	GetConfig().log_flag = flags;
+	cemuLog_setActiveLoggingFlags(flags);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_upside_down(int on)
+{
+	GetConfig().render_upside_down = (on != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_vsync(int mode)
+{
+	GetConfig().vsync = std::clamp(mode, 0, 2);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_gamma(int overrideOn, float targetGamma, float displayGamma)
+{
+	GetConfig().overrideAppGammaPreference = (overrideOn != 0);
+	GetConfig().overrideGammaValue = std::clamp(targetGamma, 0.1f, 4.0f);
+	GetConfig().userDisplayGamma = std::clamp(displayGamma, 0.0f, 4.0f);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_scale_filter(int upscale, int downscale)
+{
+	GetConfig().upscale_filter = std::clamp(upscale, 0, 3);
+	GetConfig().downscale_filter = std::clamp(downscale, 0, 3);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE uint32 cemu_web_get_mem_mb()
+{
+	struct mallinfo mi = mallinfo();
+	return (uint32)((uint64)mi.uordblks / (1024ull * 1024ull));
+}
+
+// Default controller profiles (controller0..3.xml) driven by CEMU_WEB_CONTROLLERS / CEMU_WEB_CONTROLLER
 static void WebWriteDefaultControllerProfile()
 {
-	fs::path p = ActiveSettings::GetConfigPath("controllerProfiles/controller0.xml");
-	std::error_code ec;
-	static const char* kMarker = "<!-- cemu-web input v2 -->";
-	if (FILE* f = fopen(_pathToUtf8(p).c_str(), "rb"))
+	int types[kWebMaxPlayers] = {1, 0, 0, 0};
+	if (const char* multiEnv = getenv("CEMU_WEB_CONTROLLERS"))
 	{
-		char buf[256] = {};
-		fread(buf, 1, sizeof(buf) - 1, f);
-		fclose(f);
-		if (strstr(buf, kMarker))
-			return;
+		std::string_view sv(multiEnv);
+		int idx = 0;
+		size_t pos = 0;
+		while (idx < kWebMaxPlayers && pos <= sv.size())
+		{
+			size_t comma = sv.find(',', pos);
+			std::string_view tok = (comma == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+			types[idx++] = ParseControllerTypeCode(tok);
+			if (comma == std::string_view::npos)
+				break;
+			pos = comma + 1;
+		}
 	}
-	fs::create_directories(p.parent_path(), ec);
-	std::string xml = std::string(R"(<?xml version="1.0" encoding="UTF-8"?>
-)") + kMarker + R"(
-<emulated_controller>
-<type>Wii U GamePad</type>
-<controller>
-<api>Keyboard</api>
-<uuid>keyboard</uuid>
-<display_name>Keyboard</display_name>
-<mappings>
-)";
-	for (int id = 1; id < kWebVpadButtonCount; id++)
-		xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", id, kWebVirtualKeyBase + id);
-	xml += R"(</mappings>
-</controller>
-</emulated_controller>
-)";
-	if (FILE* f = fopen(_pathToUtf8(p).c_str(), "wb"))
+	else if (const char* ctrlEnv = getenv("CEMU_WEB_CONTROLLER"))
 	{
-		fwrite(xml.data(), 1, xml.size(), f);
-		fclose(f);
+		types[0] = ParseControllerTypeCode(ctrlEnv);
+	}
+
+	std::error_code ec;
+	fs::path dir = ActiveSettings::GetConfigPath("controllerProfiles");
+	fs::create_directories(dir, ec);
+
+	for (int pIdx = 0; pIdx < kWebMaxPlayers; pIdx++)
+	{
+		fs::path p = dir / fmt::format("controller{}.xml", pIdx);
+		int tc = types[pIdx];
+		if (tc <= 0)
+		{
+			fs::remove(p, ec);
+			continue;
+		}
+		std::string marker = fmt::format("<!-- cemu-web input v4 t{} p{} -->", tc, pIdx);
+		if (FILE* f = fopen(_pathToUtf8(p).c_str(), "rb"))
+		{
+			char buf[256] = {};
+			fread(buf, 1, sizeof(buf) - 1, f);
+			fclose(f);
+			if (strstr(buf, marker.c_str()))
+				continue;
+		}
+		const uint32 vkBase = kWebVirtualKeyBase + (uint32)pIdx * kWebVirtualKeyStride;
+		std::string xml = fmt::format(
+			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}\n<emulated_controller>\n<type>{}</type>\n"
+			"<controller>\n<api>Keyboard</api>\n<uuid>keyboard</uuid>\n<display_name>Keyboard</display_name>\n<mappings>\n",
+			marker, ControllerTypeXmlName(tc));
+		if (tc == 2)
+		{
+			for (const auto& m : kProToVpadMap)
+				xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", m.emulatedId, vkBase + m.vpadKeyOffset);
+		}
+		else if (tc == 3)
+		{
+			for (const auto& m : kClassicToVpadMap)
+				xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", m.emulatedId, vkBase + m.vpadKeyOffset);
+		}
+		else if (tc == 4)
+		{
+			for (const auto& m : kWiimoteToVpadMap)
+				xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", m.emulatedId, vkBase + m.vpadKeyOffset);
+		}
+		else
+		{
+			for (int id = 1; id < kWebVpadButtonCount; id++)
+				xml += fmt::format("<entry><mapping>{}</mapping><button>{}</button></entry>", id, vkBase + id);
+		}
+		xml += "</mappings>\n</controller>\n</emulated_controller>\n";
+		if (FILE* f = fopen(_pathToUtf8(p).c_str(), "wb"))
+		{
+			fwrite(xml.data(), 1, xml.size(), f);
+			fclose(f);
+		}
+		printf("[Cemu] controller %d profile -> %s\n", pIdx, ControllerTypeXmlName(tc));
+	}
+}
+
+static void WebApplyEnvConfig()
+{
+	auto& cfg = GetConfig();
+	if (const char* v = getenv("CEMU_WEB_CONSOLE_LANG"))
+	{
+		int l = std::clamp(atoi(v), 0, 11);
+		cfg.console_language = (CafeConsoleLanguage)l;
+	}
+	if (const char* v = getenv("CEMU_WEB_CPU_MODE"))
+	{
+		int m = std::clamp(atoi(v), 0, 4);
+		cfg.cpu_mode = (CPUMode)m;
+	}
+	if (const char* v = getenv("CEMU_WEB_ACCOUNT_ID"))
+	{
+		uint32 pid = (uint32)strtoul(v, nullptr, 16);
+		if (pid >= 0x80000001u)
+			cfg.account.m_persistent_id = pid;
+	}
+	if (const char* v = getenv("CEMU_WEB_NET_SERVICE"))
+	{
+		int ns = std::clamp(atoi(v), 0, 3);
+		cfg.SetAccountSelectedService(cfg.account.m_persistent_id.GetValue(), (NetworkService)ns);
+	}
+	if (const char* v = getenv("CEMU_WEB_AUDIO_DELAY"))
+		cfg.audio_delay = std::clamp(atoi(v), 1, (int)IAudioAPI::kBlockCount - 1);
+	if (const char* v = getenv("CEMU_WEB_VSYNC"))
+		cfg.vsync = std::clamp(atoi(v), 0, 2);
+	if (const char* v = getenv("CEMU_WEB_UPSIDE_DOWN"))
+		cfg.render_upside_down = (atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_DRAWDONE_SYNC"))
+		cfg.gx2drawdone_sync = (atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_ASYNC_COMPILE"))
+		cfg.async_compile = (atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_GAMMA"))
+	{
+		int ov = 0; float tg = 2.2f, dg = 2.2f;
+		if (sscanf(v, "%d,%f,%f", &ov, &tg, &dg) == 3)
+		{
+			cfg.overrideAppGammaPreference = (ov != 0);
+			cfg.overrideGammaValue = std::clamp(tg, 0.1f, 4.0f);
+			cfg.userDisplayGamma = std::clamp(dg, 0.0f, 4.0f);
+		}
+	}
+	if (const char* v = getenv("CEMU_WEB_SCALE_FILTER"))
+	{
+		int up = 1, dn = 0;
+		if (sscanf(v, "%d,%d", &up, &dn) == 2)
+		{
+			cfg.upscale_filter = std::clamp(up, 0, 3);
+			cfg.downscale_filter = std::clamp(dn, 0, 3);
+		}
+	}
+	if (const char* v = getenv("CEMU_WEB_TIMER_SHIFT"))
+		ActiveSettings::SetTimerShiftFactor((uint8)std::clamp(atoi(v), 0, 6));
+	if (const char* v = getenv("CEMU_WEB_PAD_OPEN"))
+		WindowSystem::GetWindowInfo().pad_open = (atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_GFX_PACKS"))
+	{
+		// Format: newline-separated "<relRulesPath>\t<cat>=<preset>\t..."
+		cfg.graphic_pack_entries.clear();
+		std::string_view sv(v);
+		size_t pos = 0;
+		while (pos < sv.size())
+		{
+			size_t nl = sv.find('\n', pos);
+			std::string_view line = (nl == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, nl - pos);
+			pos = (nl == std::string_view::npos) ? sv.size() : nl + 1;
+			if (line.empty()) continue;
+			size_t tab = line.find('\t');
+			std::string_view pathPart = (tab == std::string_view::npos) ? line : line.substr(0, tab);
+			auto& presets = cfg.graphic_pack_entries[_utf8ToPath(pathPart)];
+			if (tab != std::string_view::npos)
+			{
+				size_t p2 = tab + 1;
+				while (p2 < line.size())
+				{
+					size_t nextTab = line.find('\t', p2);
+					std::string_view kv = (nextTab == std::string_view::npos) ? line.substr(p2) : line.substr(p2, nextTab - p2);
+					p2 = (nextTab == std::string_view::npos) ? line.size() : nextTab + 1;
+					size_t eq = kv.find('=');
+					if (eq != std::string_view::npos)
+						presets[std::string(kv.substr(0, eq))] = std::string(kv.substr(eq + 1));
+				}
+			}
+		}
+		printf("[Cemu] web graphic packs configured (%zu entries)\n", cfg.graphic_pack_entries.size());
 	}
 }
 
@@ -187,7 +588,9 @@ static void CemuWebInit(const fs::path& userRoot)
 		cemuLog_setActiveLoggingFlags(strtoull(lf, nullptr, 0));
 	if (!s_webMlcPath.empty() && GetConfig().mlc_path.GetValue().empty())
 		GetConfig().mlc_path = s_webMlcPath;
+	WebApplyEnvConfig();
 	ActiveSettings::Init();
+	Account::RefreshAccounts();
 	// headless defaults
 	GetConfig().graphic_api = GraphicAPI::kVulkan; // replaced by the web renderer at runtime
 	IAudioAPI::InitializeStatic();
@@ -225,20 +628,26 @@ static bool CemuWebLaunch(const fs::path& launchPathArg)
 	std::string launchStr = _pathToUtf8(launchPath);
 	std::string mlcStr = _pathToUtf8(mlcPath);
 	bool isMlcTitle = !mlcStr.empty() && launchStr.rfind(mlcStr + "/", 0) == 0;
+	bool isWua = launchPath.has_extension() && boost::iequals(_pathToUtf8(launchPath.extension()), ".wua");
+	const char* subPathEnv = getenv("CEMU_WEB_LAUNCH_SUBPATH");
+	const char* extraTitlesEnv = getenv("CEMU_WEB_EXTRA_TITLES");
 
-	TitleInfo launchTitle{launchPath};
-	if (launchTitle.IsValid())
+	std::unique_ptr<TitleInfo> launchTitle = (isWua && subPathEnv && *subPathEnv)
+		? std::make_unique<TitleInfo>(launchPath, std::string_view(subPathEnv))
+		: std::make_unique<TitleInfo>(launchPath);
+	if (launchTitle->IsValid())
 	{
-		// For non-MLC titles, make sibling folders (update / DLC) visible to the title list.
-		// For MLC titles, SetMLCPath() already scans usr/title and sys/title cleanly via ScanMLCPath.
-		if (!isMlcTitle)
+		// For WUA archives or when paired update/DLC paths are explicitly supplied by the Web Shell,
+		// avoid recursively crawling /game (which may hold dozens of titles + mlc01 over HttpFS).
+		bool hasExtra = extraTitlesEnv && *extraTitlesEnv;
+		bool skipParentScan = isMlcTitle || isWua || hasExtra;
+		if (!skipParentScan)
 			CafeTitleList::AddScanPath(launchPath.parent_path());
 		CafeTitleList::Refresh();
-		if (isMlcTitle)
+		if (skipParentScan)
 		{
-			// CafeTitleList::Refresh() clears sTLIsScanMandatory, so WaitForMandatoryScan()
-			// returns immediately. Wait for the async MLC scan to complete before launching
-			// Wii U Menu so MCP_TitleList / MCP_TitleListByAppType sees Mii Maker & system titles.
+			// Wait for the lightweight MLC-only scan to finish before calling AddTitleFromPath
+			// so RefreshWorkerThread's pending-list cleanup cannot race with our titles.
 			while (CafeTitleList::IsScanning())
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
@@ -247,24 +656,63 @@ static bool CemuWebLaunch(const fs::path& launchPathArg)
 			CafeTitleList::WaitForMandatoryScan();
 		}
 		CafeTitleList::AddTitleFromPath(launchPath);
-		// When launching a system title (e.g. Wii U Menu), register unpacked titles under /game
-		// after the scan finishes so they appear in the Wii U Menu without walking mlc01 dumps.
-		std::error_code ec;
-		if (isMlcTitle && fs::is_directory("/game", ec))
+		if (hasExtra)
 		{
-			for (auto& entry : fs::directory_iterator("/game", ec))
+			std::string_view sv(extraTitlesEnv);
+			size_t pos = 0;
+			while (pos < sv.size())
 			{
-				if (!entry.is_directory(ec))
+				size_t nl = sv.find('\n', pos);
+				std::string_view line = (nl == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, nl - pos);
+				if (!line.empty())
+					CafeTitleList::AddTitleFromPath(_utf8ToPath(line));
+				if (nl == std::string_view::npos)
+					break;
+				pos = nl + 1;
+			}
+		}
+		else if (isWua)
+		{
+			// Manual ?autostart=...wua without CEMU_WEB_EXTRA_TITLES: also register sibling .wua files.
+			std::error_code ec;
+			for (auto& entry : fs::directory_iterator(launchPath.parent_path(), ec))
+			{
+				if (!entry.is_regular_file(ec))
 					continue;
-				if (fs::is_directory(entry.path() / "meta", ec) &&
-					fs::is_directory(entry.path() / "code", ec) &&
-					fs::is_directory(entry.path() / "content", ec))
+				if (entry.path() != launchPath && boost::iequals(_pathToUtf8(entry.path().extension()), ".wua"))
 					CafeTitleList::AddTitleFromPath(entry.path());
 			}
+		}
+		// When launching a system title (e.g. Wii U Menu), register unpacked titles & .wua archives
+		// under /game and /opfs/games after the scan finishes so they appear in the Wii U Menu.
+		std::error_code ec;
+		if (isMlcTitle)
+		{
+			auto registerDir = [&](const fs::path& root) {
+				if (!fs::is_directory(root, ec))
+					return;
+				for (auto& entry : fs::directory_iterator(root, ec))
+				{
+					if (entry.is_regular_file(ec) && boost::iequals(_pathToUtf8(entry.path().extension()), ".wua"))
+					{
+						CafeTitleList::AddTitleFromPath(entry.path());
+					}
+					else if (entry.is_directory(ec))
+					{
+						if (fs::is_directory(entry.path() / "meta", ec) &&
+							fs::is_directory(entry.path() / "code", ec) &&
+							fs::is_directory(entry.path() / "content", ec))
+							CafeTitleList::AddTitleFromPath(entry.path());
+					}
+				}
+			};
+			registerDir("/game");
+			registerDir("/opfs/games");
+			registerDir("/opfs/games/wua");
 			printf("[Cemu] TitleList ready (%zu titles)\n", CafeTitleList::GetAllTitleIds().size());
 		}
 		TitleId baseTitleId;
-		if (!CafeTitleList::FindBaseTitleId(launchTitle.GetAppTitleId(), baseTitleId))
+		if (!CafeTitleList::FindBaseTitleId(launchTitle->GetAppTitleId(), baseTitleId))
 		{
 			fprintf(stderr, "[Cemu] base title not found\n");
 			return false;

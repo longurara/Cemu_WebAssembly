@@ -6,15 +6,33 @@
 /build-*/
 /run/
 /.claude/
+/screenshots/
 web/naga-shim/target/
 *.wasm
 web/proto/gpu_proto.js
 web/shell/gpu_proto.js
 web/tests/memwrap.js
 *.log
-# never commit game data
+
+# secrets / credentials / local config
+.env
+.env.*
+*.pem
+*.key
+
+# never commit game data, saves, or Wii U keys/dumps
 *.rpx
 *.wud
 *.wux
 *.wua
+*.wuhb
 *.iso
+*.tik
+*.tmd
+*.cert
+*.app
+*.h3
+keys.txt
+otp.bin
+seeprom.bin
+mlc01/

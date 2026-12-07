@@ -33,38 +33,62 @@ namespace
 
 	constexpr size_t MAX_TLS_BLOB = 256;
 
-	// binary semaphore on top of the wasm futex (libc++'s std::binary_semaphore falls back to
-	// polling with sleep backoff on Emscripten, which made every fiber switch cost ~16ms)
+	// 3-state binary semaphore on top of wasm futex (libc++'s std::binary_semaphore falls back to
+	// polling with sleep backoff on Emscripten, which made every fiber switch cost ~16ms):
+	//   0 = locked, no waiter sleeping in futex
+	//   1 = unlocked (signaled)
+	//   2 = locked, waiter sleeping in futex (requires futex_wake)
 	struct FutexSemaphore
 	{
 		std::atomic<uint32> state{0};
+
 		void release()
 		{
-			state.store(1, std::memory_order_release);
-			emscripten_futex_wake(&state, 1);
+			uint32 prev = state.exchange(1, std::memory_order_acq_rel);
+			if (prev == 2)
+				emscripten_futex_wake(&state, 1);
 		}
 		void acquire()
 		{
-			// fiber switches are often short ping-pongs between two threads: spin briefly before sleeping,
-			// waking a thread from the futex costs tens of microseconds in browsers
-			const double t0 = emscripten_get_now();
-			for (uint32 i = 0; i < 1u << 20; i++)
+			// fast check without JS FFI call to emscripten_get_now()
+			for (uint32 i = 0; i < 64; i++)
 			{
-				if (state.load(std::memory_order_relaxed) != 0)
+				if (state.load(std::memory_order_relaxed) == 1)
 				{
 					uint32 expected = 1;
 					if (state.compare_exchange_strong(expected, 0, std::memory_order_acquire))
 						return;
 				}
-				if ((i & 255) == 255 && emscripten_get_now() - t0 > 0.02)
+			}
+			// fiber switches are often short ping-pongs between two threads: spin briefly (20us)
+			// before sleeping, without burning P-cores or starving WebGPU / Chrome GPU process
+			const double t0 = emscripten_get_now();
+			for (uint32 i = 0; i < (1u << 20); i++)
+			{
+				if (state.load(std::memory_order_relaxed) == 1)
+				{
+					uint32 expected = 1;
+					if (state.compare_exchange_strong(expected, 0, std::memory_order_acquire))
+						return;
+				}
+				if ((i & 511) == 511 && emscripten_get_now() - t0 > 0.02)
 					break;
 			}
 			while (true)
 			{
-				uint32 expected = 1;
-				if (state.compare_exchange_strong(expected, 0, std::memory_order_acquire))
-					return;
-				emscripten_futex_wait(&state, 0, INFINITY);
+				uint32 cur = state.load(std::memory_order_relaxed);
+				if (cur == 1)
+				{
+					if (state.compare_exchange_strong(cur, 0, std::memory_order_acquire))
+						return;
+					continue;
+				}
+				if (cur == 0)
+				{
+					if (!state.compare_exchange_strong(cur, 2, std::memory_order_acq_rel))
+						continue;
+				}
+				emscripten_futex_wait(&state, 2, INFINITY);
 			}
 		}
 	};
@@ -117,6 +141,10 @@ FiberLocalRegistrar::FiberLocalRegistrar(void* (*getAddr)(), size_t size)
 	GetFiberLocals().push_back({getAddr, size});
 }
 
+std::atomic<uint32> g_webFibersLive{0};
+std::atomic<uint32> g_webFibersPeak{0};
+std::atomic<uint32> g_webFibersCreated{0};
+
 struct FiberThreadStart
 {
 	Fiber* fiber;
@@ -129,11 +157,16 @@ static void* FiberThreadMain(void* arg)
 	sCurrentFiber = fiber;
 	impl->wake.acquire(); // wait until somebody switches to us
 	if (impl->exitRequested)
+	{
+		g_webFibersLive.fetch_sub(1, std::memory_order_relaxed);
+		delete impl;
 		return nullptr;
+	}
 	RestoreFiberLocals(impl->tlsBlob);
 	impl->entry(impl->userParam);
 	// a fiber entry function must never return (same contract as Win32 fibers)
 	fprintf(stderr, "[Fiber] fiber entry returned\n");
+	g_webFibersLive.fetch_sub(1, std::memory_order_relaxed);
 	return nullptr;
 }
 
@@ -158,13 +191,13 @@ Fiber::~Fiber()
 	FiberImpl* impl = (FiberImpl*)m_implData;
 	if (impl->threadStarted && impl->thread != pthread_self() && impl->entry)
 	{
-		// the backing thread is parked inside wake.acquire(); let it exit
+		// the backing thread is parked inside wake.acquire(); save pthread handle before waking it to delete impl
+		pthread_t th = impl->thread;
 		impl->exitRequested = true;
 		impl->wake.release();
-		pthread_detach(impl->thread);
+		pthread_detach(th);
 	}
-	// note: impl is intentionally leaked if the thread may still touch it
-	if (!impl->threadStarted)
+	else if (!impl->threadStarted)
 		delete impl;
 }
 
@@ -194,22 +227,30 @@ void Fiber::Switch(Fiber& targetFiber)
 		target->threadStarted = true;
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
-		pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+		// Guest JIT code runs on V8's native JS/Wasm call stack; 256 KiB C++ shadow stack is plenty for HLE calls
+		pthread_attr_setstacksize(&attr, 256 * 1024);
 		if (pthread_create(&target->thread, &attr, FiberThreadMain, &targetFiber) != 0)
 		{
 			fprintf(stderr, "[Fiber] pthread_create failed\n");
 			abort();
 		}
 		pthread_attr_destroy(&attr);
+		g_webFibersCreated.fetch_add(1, std::memory_order_relaxed);
+		uint32 live = g_webFibersLive.fetch_add(1, std::memory_order_relaxed) + 1;
+		uint32 peak = g_webFibersPeak.load(std::memory_order_relaxed);
+		while (live > peak && !g_webFibersPeak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
 	}
-	std::atomic_thread_fence(std::memory_order_seq_cst);
 	const bool prof = FiberWakeProf();
 	if (prof)
 		target->releaseTime = emscripten_get_now();
 	target->wake.release();
 	leaving->wake.acquire();
 	if (leaving->exitRequested)
+	{
+		g_webFibersLive.fetch_sub(1, std::memory_order_relaxed);
+		delete leaving;
 		pthread_exit(nullptr);
+	}
 	if (prof)
 	{
 		double lat = emscripten_get_now() - leaving->releaseTime;
@@ -220,7 +261,6 @@ void Fiber::Switch(Fiber& targetFiber)
 				g_webFiberSlowWakes.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
-	std::atomic_thread_fence(std::memory_order_seq_cst);
 	RestoreFiberLocals(leaving->tlsBlob);
 }
 

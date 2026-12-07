@@ -10,31 +10,51 @@
 <body>
 <header class="menubar">
   <div class="app-logo" aria-hidden="true"></div>
+  <!-- File -->
   <div class="menu">
     <button class="menu-title" data-i18n="menu.file"></button>
     <div class="menu-items">
-      <button data-action="import"><i data-icon="folder"></i><span data-i18n="file.load"></span><kbd>Ctrl+O</kbd></button>
-      <button data-action="import"><i data-icon="package"></i><span data-i18n="file.install"></span></button>
+      <button data-action="importWua"><i data-icon="package"></i><span data-i18n="file.loadWua"></span><kbd>Ctrl+O</kbd></button>
+      <button data-action="import"><i data-icon="folder"></i><span data-i18n="file.load"></span><kbd>Ctrl+Shift+O</kbd></button>
+      <button data-action="import"><i data-icon="download"></i><span data-i18n="file.install"></span></button>
       <div class="submenu-host">
         <button class="has-sub"><i data-icon="history"></i><span data-i18n="file.recent"></span><span class="arrow" data-icon="chevron"></span></button>
         <div class="menu-items submenu" id="recentMenu"></div>
       </div>
       <hr>
       <button data-action="refresh"><i data-icon="refresh"></i><span data-i18n="file.refresh"></span><kbd>F5</kbd></button>
+      <button data-action="titleMgr"><i data-icon="database"></i><span data-i18n="file.titleMgr"></span></button>
+      <button data-action="clearCache"><i data-icon="trash"></i><span data-i18n="file.clearCache"></span></button>
+      <button data-action="clearSpotPass"><i data-icon="trash"></i><span data-i18n="file.clearSpotPass"></span></button>
       <hr>
       <button data-action="stop" class="needs-run"><i data-icon="stop"></i><span data-i18n="file.stop"></span></button>
     </div>
   </div>
+  <!-- Options (exact native Cemu order) -->
   <div class="menu">
     <button class="menu-title" data-i18n="menu.options"></button>
     <div class="menu-items">
       <button data-action="fullscreen" class="needs-run"><i data-icon="fullscreen"></i><span data-i18n="opt.fullscreen"></span><kbd>Alt+Enter</kbd></button>
+      <button data-action="gfxPacks"><i data-icon="layers"></i><span data-i18n="opt.gfxPacks"></span></button>
+      <button data-action="padView"><i data-icon="dualScreen"></i><span data-i18n="opt.padView"></span><span class="check" id="padViewCheck"></span></button>
+      <button data-action="onlyGamepad"><i data-icon="gamepad"></i><span data-i18n="opt.onlyGamepad"></span><kbd>Shift+Tab</kbd><span class="check" id="onlyGamepadCheck"></span></button>
       <hr>
       <button data-action="settings" data-tab="general"><i data-icon="settings"></i><span data-i18n="opt.general"></span></button>
       <button data-action="settings" data-tab="graphics"><i data-icon="monitor"></i><span data-i18n="opt.graphics"></span></button>
       <button data-action="settings" data-tab="audio"><i data-icon="volume"></i><span data-i18n="opt.audio"></span></button>
       <button data-action="settings" data-tab="overlay"><i data-icon="chart"></i><span data-i18n="opt.overlay"></span></button>
+      <button data-action="settings" data-tab="account"><i data-icon="user"></i><span data-i18n="opt.account"></span></button>
       <button data-action="input"><i data-icon="gamepad"></i><span data-i18n="opt.input"></span></button>
+      <button data-action="hotkeys"><i data-icon="keyboard"></i><span data-i18n="opt.hotkeys"></span></button>
+      <hr>
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="user"></i><span data-i18n="opt.activeAccount"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="accountMenu"></div>
+      </div>
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="globe"></i><span data-i18n="opt.consoleLang"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="consoleLangMenu"></div>
+      </div>
       <hr>
       <button data-action="theme"><i data-icon="theme"></i><span data-i18n="opt.darkTheme"></span><span class="check" id="themeCheck"></span></button>
       <div class="submenu-host">
@@ -43,29 +63,68 @@
       </div>
     </div>
   </div>
+  <!-- Tools -->
   <div class="menu">
     <button class="menu-title" data-i18n="menu.tools"></button>
     <div class="menu-items">
+      <button data-action="titleMgr"><i data-icon="database"></i><span data-i18n="tools.titleMgr"></span></button>
+      <button data-action="screenshot" class="needs-run"><i data-icon="camera"></i><span data-i18n="tools.screenshot"></span><kbd>F12</kbd></button>
+      <hr>
       <button data-action="view" data-view="list"><i data-icon="list"></i><span data-i18n="tools.list"></span><span class="check" id="viewListCheck"></span></button>
       <button data-action="view" data-view="icons"><i data-icon="grid"></i><span data-i18n="tools.icons"></span><span class="check" id="viewIconsCheck"></span></button>
+      <button data-action="view" data-view="small"><i data-icon="gridSmall"></i><span data-i18n="tools.smallIcons"></span><span class="check" id="viewSmallCheck"></span></button>
       <hr>
       <button data-action="log"><i data-icon="log"></i><span data-i18n="tools.log"></span><kbd>F8</kbd></button>
     </div>
   </div>
+  <!-- CPU (exact native Cemu menu) -->
+  <div class="menu">
+    <button class="menu-title" data-i18n="menu.cpu"></button>
+    <div class="menu-items">
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="speed"></i><span data-i18n="cpu.timerSpeed"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="timerSpeedMenu"></div>
+      </div>
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="cpu"></i><span data-i18n="cpu.mode"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="cpuModeMenu"></div>
+      </div>
+    </div>
+  </div>
+  <!-- NFC (exact native Cemu menu) -->
+  <div class="menu">
+    <button class="menu-title" data-i18n="menu.nfc"></button>
+    <div class="menu-items" id="nfcMenuItems">
+      <button data-action="scanNfc" class="needs-run"><i data-icon="nfc"></i><span data-i18n="nfc.scan"></span></button>
+      <hr>
+      <div id="nfcRecentList"></div>
+    </div>
+  </div>
+  <!-- Debug -->
   <div class="menu">
     <button class="menu-title" data-i18n="menu.debug"></button>
     <div class="menu-items">
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="log"></i><span data-i18n="debug.logging"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="debugLogMenu"></div>
+      </div>
+      <hr>
+      <button data-action="upsideDown"><i data-icon="flip"></i><span data-i18n="debug.upsideDown"></span><span class="check" id="upsideDownCheck"></span></button>
       <button data-action="jit"><i data-icon="zap"></i><span data-i18n="debug.jit"></span><span class="check" id="jitCheck"></span></button>
       <button data-action="stats"><i data-icon="chart"></i><span data-i18n="debug.overlay"></span><span class="check" id="statsCheck"></span></button>
       <hr>
+      <button data-action="log"><i data-icon="log"></i><span data-i18n="debug.openLog"></span><kbd>F8</kbd></button>
       <button data-action="copylog"><i data-icon="copy"></i><span data-i18n="debug.copyLog"></span></button>
+      <button data-action="dumpThreads" class="needs-run"><i data-icon="cpu"></i><span data-i18n="debug.dumpThreads"></span></button>
       <button data-action="settings" data-tab="debug"><i data-icon="wrench"></i><span data-i18n="debug.options"></span></button>
     </div>
   </div>
+  <!-- Help -->
   <div class="menu">
     <button class="menu-title" data-i18n="menu.help"></button>
     <div class="menu-items">
-      <button data-action="input"><i data-icon="keyboard"></i><span data-i18n="help.controls"></span></button>
+      <button data-action="input"><i data-icon="gamepad"></i><span data-i18n="help.controls"></span></button>
+      <button data-action="hotkeys"><i data-icon="keyboard"></i><span data-i18n="help.hotkeys"></span></button>
       <hr>
       <button data-action="about"><i data-icon="info"></i><span data-i18n="help.about"></span></button>
     </div>
@@ -101,7 +160,16 @@
     <div class="empty-art" data-icon="gamepad"></div>
     <div class="empty-title" data-i18n="empty.title"></div>
     <div class="muted" data-i18n="empty.body" data-i18n-html></div>
-    <button class="win-btn primary" data-action="import"><i data-icon="folder"></i><span data-i18n="empty.button"></span></button>
+    <div class="empty-actions">
+      <button class="win-btn primary" data-action="importWua"><i data-icon="package"></i><span data-i18n="empty.buttonWua"></span></button>
+      <button class="win-btn" data-action="import"><i data-icon="folder"></i><span data-i18n="empty.button"></span></button>
+    </div>
+  </div>
+  <div class="drop-overlay" id="libDropOverlay" hidden>
+    <div class="drop-card">
+      <i data-icon="package"></i>
+      <span data-i18n="import.dropHint"></span>
+    </div>
   </div>
   <div class="filterbar">
     <span class="muted" data-icon="search"></span>
@@ -112,6 +180,17 @@
 <main id="gameView" hidden>
   <div class="stage" id="stage">
     <canvas id="canvas" width="1280" height="720"></canvas>
+    <div class="pad-dock" id="padDock" hidden>
+      <div class="pad-dock-bar" id="padDockBar">
+        <i data-icon="gamepad"></i>
+        <span data-i18n="pad.title"></span>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="padLayoutBtn" data-i18n-title="pad.side"><i data-icon="dualScreen"></i></button>
+        <button class="icon-btn" id="padShotBtn" data-i18n-title="pad.shot"><i data-icon="camera"></i></button>
+        <button class="icon-btn" data-action="padView" data-i18n-title="dlg.close"><i data-icon="close"></i></button>
+      </div>
+      <canvas id="padCanvas" width="854" height="480"></canvas>
+    </div>
     <div class="perf-overlay" id="perfOverlay" hidden></div>
     <div class="notify-overlay" id="notifyOverlay"></div>
     <div class="lock-hint" id="lockHint" hidden></div>
@@ -131,6 +210,8 @@
 <footer class="statusbar">
   <span id="status"></span>
   <span class="spacer"></span>
+  <button id="padViewBtn" class="sb-field sb-btn" data-action="padView" hidden><i data-icon="dualScreen"></i><span data-i18n="sb.padBtn"></span></button>
+  <button id="screenBtn" class="sb-field sb-btn" data-action="onlyGamepad" hidden></button>
   <span id="fpsLabel" class="sb-field" hidden></span>
   <span id="cpuLabel" class="sb-field" hidden></span>
   <span id="mouseLabel" class="sb-field" hidden><i data-icon="mouse"></i></span>
@@ -141,17 +222,30 @@
   </span>
 </footer>
 
+<!-- Game list right-click context menu (exact native Cemu items) -->
 <div class="ctx-menu menu-items" id="ctxMenu" hidden>
   <button data-ctx="start"><i data-icon="play"></i><b data-i18n="ctx.start"></b></button>
   <hr>
   <button data-ctx="favorite"><i data-icon="star"></i><span data-i18n="ctx.favorite"></span><span class="check" id="ctxFav"></span></button>
   <button data-ctx="rename"><i data-icon="edit"></i><span data-i18n="ctx.rename"></span></button>
   <hr>
+  <button data-ctx="wiki"><i data-icon="link"></i><span data-i18n="ctx.wiki"></span></button>
+  <button data-ctx="saveMgr"><i data-icon="database"></i><span data-i18n="ctx.saveMgr"></span></button>
+  <button data-ctx="clearCache"><i data-icon="trash"></i><span data-i18n="ctx.clearCache"></span></button>
+  <hr>
+  <button data-ctx="gfxPacks"><i data-icon="layers"></i><span data-i18n="ctx.gfxPacks"></span></button>
+  <button data-ctx="gameProfile"><i data-icon="sliders"></i><span data-i18n="ctx.gameProfile"></span></button>
+  <hr>
+  <button data-ctx="copyName"><i data-icon="copy"></i><span data-i18n="ctx.copyName"></span></button>
   <button data-ctx="copyid"><i data-icon="copy"></i><span data-i18n="ctx.copyId"></span></button>
   <button data-ctx="resetTime"><i data-icon="hourglass"></i><span data-i18n="ctx.resetTime"></span></button>
   <button data-ctx="remove" id="ctxRemove"><i data-icon="trash"></i><span data-i18n="ctx.remove"></span></button>
   <hr>
   <button data-ctx="refresh"><i data-icon="refresh"></i><span data-i18n="ctx.refresh"></span></button>
+  <hr>
+  <button data-ctx="style" data-style="list"><i data-icon="list"></i><span data-i18n="ctx.styleList"></span><span class="check" id="ctxStyleList"></span></button>
+  <button data-ctx="style" data-style="icons"><i data-icon="grid"></i><span data-i18n="ctx.styleIcons"></span><span class="check" id="ctxStyleIcons"></span></button>
+  <button data-ctx="style" data-style="small"><i data-icon="gridSmall"></i><span data-i18n="ctx.styleSmall"></span><span class="check" id="ctxStyleSmall"></span></button>
 </div>
 
 <dialog id="dialog">
@@ -160,6 +254,7 @@
   <div class="dialog-actions"><button class="win-btn primary" data-close data-i18n="dlg.ok"></button></div>
 </dialog>
 
+<!-- General settings dialog (exact 6 native Cemu tabs: General, Graphics, Audio, Overlay, Account, Debug) -->
 <dialog id="settingsDlg" class="settings">
   <div class="dlg-title"><i data-icon="settings"></i><span id="settingsTitle"></span><button class="dlg-x" data-close data-icon="close"></button></div>
   <div class="tabs" id="settingsTabs">
@@ -167,15 +262,24 @@
     <button data-tab="graphics" data-i18n="tab.graphics"></button>
     <button data-tab="audio" data-i18n="tab.audio"></button>
     <button data-tab="overlay" data-i18n="tab.overlay"></button>
+    <button data-tab="account" data-i18n="tab.account"></button>
     <button data-tab="debug" data-i18n="tab.debug"></button>
   </div>
   <div class="tab-pages">
+    <!-- Tab 1: General -->
     <section data-page="general">
       <fieldset>
         <legend data-i18n="set.interface"></legend>
         <label class="row"><span data-i18n="set.language"></span> <select data-set="lang" id="langSelect"></select></label>
         <label class="row"><span data-i18n="set.theme"></span> <select data-set="theme"><option value="dark" data-i18n="set.theme.dark"></option><option value="light" data-i18n="set.theme.light"></option><option value="system" data-i18n="set.theme.system"></option></select></label>
-        <label class="row"><span data-i18n="set.view"></span> <select data-set="view"><option value="list" data-i18n="tools.list"></option><option value="icons" data-i18n="tools.icons"></option></select></label>
+        <label class="row"><span data-i18n="set.view"></span> <select data-set="view"><option value="list" data-i18n="tools.list"></option><option value="icons" data-i18n="tools.icons"></option><option value="small" data-i18n="tools.smallIcons"></option></select></label>
+        <label class="chk"><input type="checkbox" data-set="fullscreenMenubar"> <span data-i18n="set.fullscreenMenubar"></span></label>
+        <label class="chk"><input type="checkbox" data-set="saveScreenshot"> <span data-i18n="set.saveScreenshot"></span></label>
+        <label class="chk"><input type="checkbox" data-set="keepAwake"> <span data-i18n="set.keepAwake"></span></label>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.console"></legend>
+        <label class="row"><span data-i18n="set.consoleLang"></span> <select data-set="consoleLang" id="consoleLangSelect"></select></label>
       </fieldset>
       <fieldset>
         <legend data-i18n="set.sources"></legend>
@@ -185,60 +289,167 @@
       <fieldset>
         <legend data-i18n="set.storage"></legend>
         <div class="muted" id="storageInfo">…</div>
+        <div class="btn-row" style="margin-top:4px">
+          <button class="win-btn sm" data-action="titleMgr"><i data-icon="database"></i><span data-i18n="tools.titleMgr"></span></button>
+          <button class="win-btn sm" data-action="clearCache"><i data-icon="trash"></i><span data-i18n="file.clearCache"></span></button>
+        </div>
       </fieldset>
     </section>
+
+    <!-- Tab 2: Graphics -->
     <section data-page="graphics">
       <fieldset>
         <legend data-i18n="set.common"></legend>
         <label class="row"><span data-i18n="set.api"></span> <select data-set="renderer"><option value="webgpu">WebGPU</option><option value="null" data-i18n="set.api.none"></option></select></label>
+        <label class="row"><span data-i18n="set.vsync"></span> <select data-set="vsync"><option value="0" data-i18n="set.vsync.off"></option><option value="1" data-i18n="set.vsync.on"></option></select></label>
+        <label class="chk"><input type="checkbox" data-set="asyncCompile"> <span data-i18n="set.asyncCompile"></span></label>
+        <label class="chk"><input type="checkbox" data-set="drawdoneSync"> <span data-i18n="set.drawdoneSync"></span></label>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.gamma"></legend>
+        <label class="chk"><input type="checkbox" data-set="overrideGamma"> <span data-i18n="set.overrideGamma"></span></label>
+        <label class="row"><span data-i18n="set.targetGamma"></span> <input type="number" step="0.1" min="0.1" max="4.0" data-set="targetGamma"></label>
+        <label class="row"><span data-i18n="set.displayGamma"></span> <span class="inline-row"><input type="number" step="0.1" min="0.1" max="4.0" data-set="displayGamma" style="width:90px"><label class="chk"><input type="checkbox" data-set="displaySrgb"> sRGB</label></span></label>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.scaling"></legend>
+        <label class="row"><span data-i18n="set.upscale"></span> <select data-set="upscaleFilter"><option value="0" data-i18n="set.filter.bilinear"></option><option value="1" data-i18n="set.filter.bicubic"></option><option value="2" data-i18n="set.filter.hermite"></option><option value="3" data-i18n="set.filter.nearest"></option></select></label>
+        <label class="row"><span data-i18n="set.downscale"></span> <select data-set="downscaleFilter"><option value="0" data-i18n="set.filter.bilinear"></option><option value="1" data-i18n="set.filter.bicubic"></option><option value="2" data-i18n="set.filter.hermite"></option><option value="3" data-i18n="set.filter.nearest"></option></select></label>
         <label class="row"><span data-i18n="set.aspect"></span> <select data-set="scaling"><option value="contain" data-i18n="set.aspect.keep"></option><option value="fill" data-i18n="set.aspect.stretch"></option></select></label>
-        <label class="row"><span data-i18n="set.filter"></span> <select data-set="filter"><option value="smooth" data-i18n="set.filter.linear"></option><option value="pixelated" data-i18n="set.filter.nearest"></option></select></label>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.display"></legend>
+        <label class="chk"><input type="checkbox" data-set="padView"> <span data-i18n="set.padView"></span></label>
+        <label class="row"><span data-i18n="set.padLayout"></span> <select data-set="padLayout"><option value="pip" data-i18n="set.padLayout.pip"></option><option value="side" data-i18n="set.padLayout.side"></option></select></label>
+        <label class="chk"><input type="checkbox" data-set="onlyGamepad"> <span data-i18n="set.onlyGamepad"></span></label>
+        <p class="muted note" data-i18n="set.onlyGamepadNote"></p>
       </fieldset>
       <p class="muted note" data-i18n="set.nextRunNote"></p>
     </section>
+
+    <!-- Tab 3: Audio -->
     <section data-page="audio">
       <fieldset>
         <legend data-i18n="set.common"></legend>
         <label class="row"><span data-i18n="set.audioApi"></span> <select disabled><option>WebAudio (AudioWorklet)</option></select></label>
-        <label class="row"><span data-i18n="set.latency"></span> <span class="muted" data-i18n="set.latencyValue"></span></label>
+        <label class="row"><span data-i18n="set.latency"></span> <span class="slider"><input type="range" min="1" max="12" data-set="audioDelay"><output id="audioDelayOut"></output></span></label>
       </fieldset>
       <fieldset>
         <legend data-i18n="set.tv"></legend>
-        <label class="row"><span data-i18n="set.channels"></span> <select disabled><option>Stereo</option></select></label>
+        <label class="row"><span data-i18n="set.channels"></span> <select data-set="audioChannels"><option value="stereo" data-i18n="set.ch.stereo"></option><option value="mono" data-i18n="set.ch.mono"></option></select></label>
         <label class="row"><span data-i18n="set.volume"></span> <span class="slider"><input type="range" min="0" max="100" data-set="volume"><output id="volOut"></output></span></label>
         <label class="chk"><input type="checkbox" data-set="muted"> <span data-i18n="set.mute"></span></label>
       </fieldset>
       <fieldset>
         <legend data-i18n="set.gamepad"></legend>
-        <label class="row"><span data-i18n="set.device"></span> <select disabled><option data-i18n="set.gamepadNone"></option></select></label>
+        <p class="muted note" data-i18n="set.gamepadNone"></p>
       </fieldset>
     </section>
+
+    <!-- Tab 4: Overlay -->
     <section data-page="overlay">
       <fieldset>
         <legend data-i18n="set.overlay"></legend>
-        <label class="row"><span data-i18n="set.position"></span> <select data-set="overlayPos"><option value="off" data-i18n="set.pos.off"></option><option value="tl" data-i18n="set.pos.tl"></option><option value="tr" data-i18n="set.pos.tr"></option><option value="bl" data-i18n="set.pos.bl"></option><option value="br" data-i18n="set.pos.br"></option></select></label>
+        <label class="row"><span data-i18n="set.position"></span>
+          <select data-set="overlayPos">
+            <option value="off" data-i18n="set.pos.off"></option>
+            <option value="tl" data-i18n="set.pos.tl"></option>
+            <option value="tc" data-i18n="set.pos.tc"></option>
+            <option value="tr" data-i18n="set.pos.tr"></option>
+            <option value="bl" data-i18n="set.pos.bl"></option>
+            <option value="bc" data-i18n="set.pos.bc"></option>
+            <option value="br" data-i18n="set.pos.br"></option>
+          </select>
+        </label>
+        <label class="row"><span data-i18n="set.textColor"></span> <span class="inline-row"><input type="color" data-set="overlayColor"> <span data-i18n="set.scale"></span> <select data-set="overlayScale"><option value="75">75%</option><option value="100">100%</option><option value="125">125%</option><option value="150">150%</option><option value="175">175%</option><option value="200">200%</option></select></span></label>
         <label class="chk"><input type="checkbox" data-set="ovFps"> FPS</label>
         <label class="chk"><input type="checkbox" data-set="ovDraws"> <span data-i18n="set.ovDraws"></span></label>
         <label class="chk"><input type="checkbox" data-set="ovCpu"> <span data-i18n="set.ovCpu"></span></label>
+        <label class="chk"><input type="checkbox" data-set="ovRam"> <span data-i18n="set.ovRam"></span></label>
         <label class="chk"><input type="checkbox" data-set="ovJit"> <span data-i18n="set.ovJit"></span></label>
         <label class="chk"><input type="checkbox" data-set="ovAudio"> <span data-i18n="set.ovAudio"></span></label>
       </fieldset>
       <fieldset>
         <legend data-i18n="set.notifications"></legend>
+        <label class="row"><span data-i18n="set.position"></span>
+          <select data-set="notifyPos">
+            <option value="off" data-i18n="set.pos.off"></option>
+            <option value="tl" data-i18n="set.pos.tl"></option>
+            <option value="tc" data-i18n="set.pos.tc"></option>
+            <option value="tr" data-i18n="set.pos.tr"></option>
+            <option value="bl" data-i18n="set.pos.bl"></option>
+            <option value="bc" data-i18n="set.pos.bc"></option>
+            <option value="br" data-i18n="set.pos.br"></option>
+          </select>
+        </label>
         <label class="chk"><input type="checkbox" data-set="notify"> <span data-i18n="set.notify"></span></label>
+        <label class="chk"><input type="checkbox" data-set="notifyProfile"> <span data-i18n="set.notifyProfile"></span></label>
+        <label class="chk"><input type="checkbox" data-set="notifyShader"> <span data-i18n="set.notifyShader"></span></label>
       </fieldset>
     </section>
+
+    <!-- Tab 5: Account (exact native Cemu tab!) -->
+    <section data-page="account">
+      <fieldset>
+        <legend data-i18n="set.acc.box"></legend>
+        <div class="inline-row">
+          <span data-i18n="set.acc.active"></span>
+          <select id="accSelect" style="flex:1"></select>
+          <button class="win-btn sm" id="accCreate" data-i18n="set.acc.create"></button>
+          <button class="win-btn sm" id="accDelete" data-i18n="set.acc.delete"></button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.acc.netBox"></legend>
+        <div class="radio-row" id="netServiceRadios">
+          <label><input type="radio" name="netService" value="0"> <span data-i18n="set.acc.netOffline"></span></label>
+          <label><input type="radio" name="netService" value="1"> <span data-i18n="set.acc.netNintendo"></span></label>
+          <label><input type="radio" name="netService" value="2"> <span data-i18n="set.acc.netPretendo"></span></label>
+          <label><input type="radio" name="netService" value="3"> <span data-i18n="set.acc.netCustom"></span></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.acc.infoBox"></legend>
+        <label class="row"><span data-i18n="set.acc.pid"></span> <input type="text" id="accPid" readonly></label>
+        <label class="row"><span data-i18n="set.acc.miiName"></span> <input type="text" id="accMiiName" maxlength="10"></label>
+        <label class="row"><span data-i18n="set.acc.birthday"></span>
+          <span class="inline-row">
+            <input type="number" id="accYear" min="1900" max="2026" style="width:74px">
+            <input type="number" id="accMonth" min="1" max="12" style="width:54px">
+            <input type="number" id="accDay" min="1" max="31" style="width:54px">
+          </span>
+        </label>
+        <label class="row"><span data-i18n="set.acc.gender"></span>
+          <select id="accGender"><option value="0" data-i18n="set.acc.female"></option><option value="1" data-i18n="set.acc.male"></option></select>
+        </label>
+        <label class="row"><span data-i18n="set.acc.email"></span> <input type="email" id="accEmail"></label>
+        <div class="btn-row"><button class="win-btn sm primary" id="accSave" data-i18n="dlg.save"></button></div>
+      </fieldset>
+      <p class="muted note" data-i18n="set.acc.note"></p>
+    </section>
+
+    <!-- Tab 6: Debug -->
     <section data-page="debug">
       <fieldset>
         <legend data-i18n="set.cpu"></legend>
+        <label class="row"><span data-i18n="cpu.mode"></span>
+          <select data-set="cpuMode">
+            <option value="4" data-i18n="cpu.mode.auto"></option>
+            <option value="3" data-i18n="cpu.mode.multi"></option>
+            <option value="1" data-i18n="cpu.mode.single"></option>
+            <option value="0" data-i18n="cpu.mode.interp"></option>
+          </select>
+        </label>
         <label class="chk"><input type="checkbox" data-set="jit"> <span data-i18n="set.jit"></span></label>
         <p class="muted note" data-i18n="set.jitNote"></p>
       </fieldset>
       <fieldset>
         <legend data-i18n="set.log"></legend>
-        <div class="btn-row">
-          <button class="win-btn" data-action="log"><i data-icon="log"></i><span data-i18n="set.openLog"></span></button>
-          <button class="win-btn" data-action="copylog"><i data-icon="copy"></i><span data-i18n="debug.copyLog"></span></button>
+        <label class="chk"><input type="checkbox" data-set="upsideDown"> <span data-i18n="debug.upsideDown"></span></label>
+        <div class="btn-row" style="margin-top:4px">
+          <button class="win-btn sm" data-action="log"><i data-icon="log"></i><span data-i18n="set.openLog"></span></button>
+          <button class="win-btn sm" data-action="copylog"><i data-icon="copy"></i><span data-i18n="debug.copyLog"></span></button>
+          <button class="win-btn sm needs-run" data-action="dumpThreads"><i data-icon="cpu"></i><span data-i18n="debug.dumpThreads"></span></button>
         </div>
       </fieldset>
     </section>
@@ -246,6 +457,7 @@
   <div class="dialog-actions"><button class="win-btn primary" data-close data-i18n="dlg.close"></button></div>
 </dialog>
 
+<!-- Input settings dialog (Controllers 1..4 + Keyboard/Mouse + HTML5 Gamepad API) -->
 <dialog id="inputDlg" class="input-dlg">
   <div class="dlg-title"><i data-icon="gamepad"></i><span data-i18n="in.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
   <div class="input-top">
@@ -255,23 +467,69 @@
     <button class="win-btn" id="profileSaveAs"><i data-icon="save"></i><span data-i18n="in.saveAs"></span></button>
     <button class="win-btn" id="profileDelete"><i data-icon="trash"></i><span data-i18n="in.delete"></span></button>
   </div>
-  <div class="tabs"><button class="active">Controller 1</button></div>
+  <div class="tabs" id="controllerTabs">
+    <button data-slot="0" class="active">Controller 1</button>
+    <button data-slot="1">Controller 2</button>
+    <button data-slot="2">Controller 3</button>
+    <button data-slot="3">Controller 4</button>
+  </div>
   <div class="input-body">
     <div class="input-head">
-      <span data-i18n="in.emulated"></span><select disabled><option>Wii U GamePad</option></select>
-      <span data-i18n="in.api"></span><select disabled><option data-i18n="in.apiKbm"></option></select>
+      <span data-i18n="in.emulated"></span>
+      <select id="inControllerType">
+        <option value="none" data-i18n="in.type.none"></option>
+        <option value="gamepad" data-i18n="in.type.gamepad"></option>
+        <option value="pro" data-i18n="in.type.pro"></option>
+        <option value="classic" data-i18n="in.type.classic"></option>
+        <option value="wiimote" data-i18n="in.type.wiimote"></option>
+      </select>
+      <span data-i18n="in.api"></span>
+      <select id="inApi">
+        <option value="both" data-i18n="in.apiBoth"></option>
+        <option value="kbm" data-i18n="in.apiKbm"></option>
+        <option value="gamepad" data-i18n="in.apiGp"></option>
+      </select>
+      <span data-i18n="in.gpDevice"></span>
+      <select id="inGpIndex"></select>
+      <span class="gp-status" id="inGpStatus" style="grid-column: span 2;"></span>
     </div>
-    <div class="map-grid" id="mapGrid"></div>
-    <fieldset class="mouse-box">
-      <legend><i data-icon="mouse"></i> <span data-i18n="in.mouse"></span></legend>
-      <label class="chk"><input type="checkbox" id="inMouseLook"> <span data-i18n="in.mouseLook"></span></label>
-      <p class="muted note" data-i18n="in.mouseLookNote"></p>
-      <label class="row"><span data-i18n="in.sensitivity"></span> <span class="slider"><input type="range" min="5" max="200" id="inSens"><output id="inSensOut"></output></span></label>
-      <label class="chk"><input type="checkbox" id="inInvertY"> <span data-i18n="in.invertY"></span></label>
-      <label class="chk"><input type="checkbox" id="inTouch"> <span data-i18n="in.touch"></span></label>
-      <p class="muted note" data-i18n="in.touchNote"></p>
-    </fieldset>
-    <p class="muted note" data-i18n="in.hint"></p>
+    <p class="muted note" data-i18n="in.controllerNote" style="margin: -2px 0 8px;"></p>
+
+    <div id="inDisabledMsg" class="muted" data-i18n="in.disabledMsg" hidden style="padding:20px 0; text-align:center;"></div>
+    <div id="inActiveWrap">
+      <div class="bind-mode-bar">
+        <button class="pill active" id="bindModeKbm" data-i18n="in.bindModeKbm"></button>
+        <button class="pill" id="bindModeGp" data-i18n="in.bindModeGp"></button>
+        <span class="spacer"></span>
+        <span class="muted" style="font-size:11.5px" data-i18n="in.hint"></span>
+      </div>
+      <div class="map-grid" id="mapGrid"></div>
+
+      <fieldset class="mouse-box" id="inGamepadBox">
+        <legend><i data-icon="gamepad"></i> <span data-i18n="in.gpBox"></span></legend>
+        <label class="row"><span data-i18n="in.deadzone"></span> <span class="slider"><input type="range" min="0" max="50" id="inDeadzone"><output id="inDeadzoneOut"></output></span></label>
+        <label class="row"><span data-i18n="in.range"></span> <span class="slider"><input type="range" min="50" max="150" id="inRange"><output id="inRangeOut"></output></span></label>
+        <label class="chk"><input type="checkbox" id="inSwapAB"> <span data-i18n="in.swapAB"></span></label>
+        <label class="chk"><input type="checkbox" id="inRumble"> <span data-i18n="in.rumble"></span></label>
+        <div class="stick-preview">
+          <div class="stick-pad"><div class="stick-knob" id="stickLKnob"></div></div>
+          <div class="stick-pad"><div class="stick-knob" id="stickRKnob"></div></div>
+          <span class="muted" id="gpLiveBtns" style="font-size:11.5px"></span>
+        </div>
+      </fieldset>
+
+      <fieldset class="mouse-box" id="inMouseBox">
+        <legend><i data-icon="mouse"></i> <span data-i18n="in.mouse"></span></legend>
+        <label class="chk"><input type="checkbox" id="inMouseLook"> <span data-i18n="in.mouseLook"></span></label>
+        <p class="muted note" data-i18n="in.mouseLookNote"></p>
+        <label class="row"><span data-i18n="in.sensitivity"></span> <span class="slider"><input type="range" min="5" max="200" id="inSens"><output id="inSensOut"></output></span></label>
+        <label class="chk"><input type="checkbox" id="inInvertY"> <span data-i18n="in.invertY"></span></label>
+        <label class="chk"><input type="checkbox" id="inTouch"> <span data-i18n="in.touch"></span></label>
+        <p class="muted note" data-i18n="in.touchNote"></p>
+        <label class="chk"><input type="checkbox" id="inGyro"> <span data-i18n="in.gyro"></span></label>
+        <p class="muted note" data-i18n="in.gyroNote"></p>
+      </fieldset>
+    </div>
   </div>
   <div class="dialog-actions">
     <button class="win-btn" id="inDefaults"><i data-icon="undo"></i><span data-i18n="in.defaults"></span></button>
@@ -279,6 +537,145 @@
     <button class="win-btn primary" data-close data-i18n="dlg.close"></button>
   </div>
 </dialog>
+
+<!-- Graphic Packs dialog (native Cemu GraphicPacksWindow2) -->
+<dialog id="gfxPacksDlg" class="gfx-dlg">
+  <div class="dlg-title"><i data-icon="layers"></i><span data-i18n="gp.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="gfx-toolbar">
+    <input type="search" id="gfxFilter" data-i18n-ph="gp.filter" autocomplete="off">
+    <label class="chk"><input type="checkbox" id="gfxInstalledOnly" checked> <span data-i18n="gp.installedOnly"></span></label>
+    <button class="win-btn sm primary" id="gfxDownload"><i data-icon="download"></i><span data-i18n="gp.download"></span></button>
+    <button class="win-btn sm" id="gfxImportZip"><i data-icon="upload"></i><span data-i18n="gp.importZip"></span></button>
+    <button class="win-btn sm" id="gfxImportFolder"><i data-icon="folder"></i><span data-i18n="gp.importFolder"></span></button>
+    <button class="win-btn sm" id="gfxClear"><i data-icon="trash"></i><span data-i18n="gp.clear"></span></button>
+  </div>
+  <div class="gfx-split">
+    <div class="gfx-tree" id="gfxTree"></div>
+    <div class="gfx-detail" id="gfxDetail"></div>
+  </div>
+  <div class="dialog-actions">
+    <span class="muted" id="gfxStatus" style="font-size:11.5px; margin-right:auto;" data-i18n="gp.note"></span>
+    <button class="win-btn primary" data-close data-i18n="dlg.close"></button>
+  </div>
+</dialog>
+
+<!-- Edit Game Profile dialog (exact 3 native Cemu tabs: General, Graphic, Controller) -->
+<dialog id="gameProfileDlg" class="settings">
+  <div class="dlg-title"><i data-icon="sliders"></i><span id="gpDlgTitle"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="tabs" id="gpTabs">
+    <button data-gptab="general" class="active" data-i18n="prof.tabGeneral"></button>
+    <button data-gptab="graphic" data-i18n="prof.tabGraphic"></button>
+    <button data-gptab="controller" data-i18n="prof.tabController"></button>
+  </div>
+  <div class="tab-pages" style="min-height:220px">
+    <section data-gppage="general" class="active">
+      <fieldset>
+        <legend data-i18n="prof.tabGeneral"></legend>
+        <label class="chk"><input type="checkbox" id="gpLoadLibs"> <span data-i18n="prof.loadLibs"></span></label>
+        <label class="chk"><input type="checkbox" id="gpStartPad"> <span data-i18n="prof.startPad"></span></label>
+      </fieldset>
+      <fieldset>
+        <legend>CPU</legend>
+        <label class="row"><span data-i18n="prof.cpuMode"></span>
+          <select id="gpCpuMode">
+            <option value="Auto" data-i18n="cpu.mode.auto"></option>
+            <option value="Multi-core recompiler" data-i18n="cpu.mode.multi"></option>
+            <option value="Single-core recompiler" data-i18n="cpu.mode.single"></option>
+            <option value="Single-core interpreter" data-i18n="cpu.mode.interp"></option>
+          </select>
+        </label>
+        <label class="row"><span data-i18n="prof.quantum"></span>
+          <select id="gpQuantum"><option>20000</option><option>45000</option><option>60000</option><option>80000</option><option>100000</option></select>
+        </label>
+      </fieldset>
+    </section>
+    <section data-gppage="graphic">
+      <fieldset>
+        <legend data-i18n="prof.tabGraphic"></legend>
+        <label class="row"><span data-i18n="prof.shaderMul"></span>
+          <select id="gpShaderMul"><option value="true">true</option><option value="false">false</option></select>
+        </label>
+      </fieldset>
+    </section>
+    <section data-gppage="controller">
+      <fieldset>
+        <legend data-i18n="prof.tabController"></legend>
+        <label class="row"><span data-i18n="prof.ctrlType"></span>
+          <select id="gpCtrlType">
+            <option value="" data-i18n="prof.useGlobal"></option>
+            <option value="gamepad" data-i18n="in.type.gamepad"></option>
+            <option value="pro" data-i18n="in.type.pro"></option>
+            <option value="classic" data-i18n="in.type.classic"></option>
+            <option value="wiimote" data-i18n="in.type.wiimote"></option>
+          </select>
+        </label>
+        <label class="row"><span data-i18n="prof.ctrlProfile"></span>
+          <select id="gpCtrlProfile"></select>
+        </label>
+      </fieldset>
+    </section>
+  </div>
+  <div class="dialog-actions">
+    <button class="win-btn" data-close data-i18n="dlg.cancel"></button>
+    <button class="win-btn primary" id="gpSaveBtn" data-i18n="dlg.save"></button>
+  </div>
+</dialog>
+
+<!-- Hotkey Settings dialog (native Cemu HotkeySettings) -->
+<dialog id="hotkeyDlg" class="settings">
+  <div class="dlg-title"><i data-icon="keyboard"></i><span data-i18n="hk.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="dlg-body">
+    <table class="hk-table">
+      <thead><tr><th data-i18n="hk.action"></th><th data-i18n="hk.key" style="width:170px"></th></tr></thead>
+      <tbody id="hkBody"></tbody>
+    </table>
+    <p class="muted note" style="margin-top:8px" data-i18n="hk.hint"></p>
+  </div>
+  <div class="dialog-actions">
+    <button class="win-btn" id="hkDefaults"><i data-icon="undo"></i><span data-i18n="in.defaults"></span></button>
+    <span class="spacer"></span>
+    <button class="win-btn primary" data-close data-i18n="dlg.close"></button>
+  </div>
+</dialog>
+
+<!-- Title & Save Manager dialog (native Cemu TitleManager) -->
+<dialog id="titleMgrDlg" class="wide-dlg">
+  <div class="dlg-title"><i data-icon="database"></i><span data-i18n="tm.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="tabs" id="tmTabs">
+    <button data-tmtab="titles" class="active" data-i18n="tm.tabTitles"></button>
+    <button data-tmtab="saves" data-i18n="tm.tabSaves"></button>
+  </div>
+  <div class="tab-pages" style="padding:0">
+    <section data-tmpage="titles" class="active">
+      <div class="tm-scroll">
+        <table class="tm-table">
+          <thead><tr><th data-i18n="col.game"></th><th data-i18n="tm.type"></th><th data-i18n="col.version"></th><th data-i18n="col.titleId"></th><th></th></tr></thead>
+          <tbody id="tmTitlesBody"></tbody>
+        </table>
+      </div>
+    </section>
+    <section data-tmpage="saves">
+      <div class="tm-scroll">
+        <table class="tm-table">
+          <thead><tr><th data-i18n="col.game"></th><th data-i18n="col.titleId"></th><th data-i18n="tm.type"></th><th></th></tr></thead>
+          <tbody id="tmSavesBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+  <div class="dialog-actions">
+    <button class="win-btn" id="tmClearAllCache"><i data-icon="trash"></i><span data-i18n="tm.clearAllCache"></span></button>
+    <span class="spacer"></span>
+    <button class="win-btn primary" data-close data-i18n="dlg.close"></button>
+  </div>
+</dialog>
+
+<!-- Hidden file pickers for WUA/ZIP/NFC/Folder imports -->
+<input type="file" id="wuaFileInput" accept=".wua" multiple hidden>
+<input type="file" id="nfcFileInput" accept=".bin,.nfc" hidden>
+<input type="file" id="gfxZipInput" accept=".zip" hidden>
+<input type="file" id="gfxFolderInput" webkitdirectory multiple hidden>
+<input type="file" id="saveZipInput" accept=".zip" hidden>
 
 <script src="/build/cemu_web.js"></script>
 <script type="module" src="app.js"></script>

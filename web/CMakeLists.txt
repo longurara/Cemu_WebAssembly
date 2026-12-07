@@ -128,19 +128,21 @@ target_include_directories(cemu_core PUBLIC
   ${DEPS}/rapidjson/include
   ${DEPS}/glm
   ${DEPS}/zstd/lib)
+target_compile_options(cemu_core PRIVATE -flto=thin)
 target_precompile_headers(cemu_core PRIVATE ${CEMU_SRC}/Common/precompiled.h)
 target_link_libraries(cemu_core PUBLIC fmt::fmt pugixml::pugixml zarchive libzstd_static ih264d imgui openssl_ssl openssl_crypto CURL::libcurl_static)
 
-set(CEMU_LINK_FLAGS ${WEB_COMMON_FLAGS}
+set(CEMU_LINK_FLAGS ${WEB_COMMON_FLAGS} -flto=thin
   --use-port=boost_headers --use-port=zlib --use-port=libpng
-  -sINITIAL_MEMORY=4294901760 -sALLOW_MEMORY_GROWTH=0
-  -sPTHREAD_POOL_SIZE=48 -sPROXY_TO_PTHREAD=1 -sSTACK_SIZE=4MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB
-  -sEXIT_RUNTIME=0 -sASSERTIONS=1 -sSTACK_OVERFLOW_CHECK=1 -sALLOW_TABLE_GROWTH=1
+  -sINITIAL_MEMORY=2483027968 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294901760
+  -sPTHREAD_POOL_SIZE=16 -sPROXY_TO_PTHREAD=1 -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=512KB
+  -sEXIT_RUNTIME=0 -sASSERTIONS=0 -sSTACK_OVERFLOW_CHECK=0 -sALLOW_TABLE_GROWTH=1
   )
 
 # node build for headless testing: direct host filesystem access
 add_executable(cemu_node ${WEB_SRC}/main_web.cpp)
 target_link_libraries(cemu_node PRIVATE cemu_core)
+target_compile_options(cemu_node PRIVATE -flto=thin)
 target_precompile_headers(cemu_node REUSE_FROM cemu_core)
 target_link_options(cemu_node PRIVATE ${CEMU_LINK_FLAGS} -sNODERAWFS=1 -sENVIRONMENT=node --profiling-funcs)
 set_target_properties(cemu_node PROPERTIES SUFFIX ".js")
@@ -154,14 +156,42 @@ add_library(cemu_webnet OBJECT ${WEB_SRC}/platform/WebNet.cpp)
 # WebGPU renderer (emdawnwebgpu port, JSPI for async device setup / frame yield)
 add_library(cemu_webgpu STATIC ${WEB_SRC}/renderer/WebGPURenderer.cpp)
 target_link_libraries(cemu_webgpu PRIVATE cemu_core)
-target_compile_options(cemu_webgpu PRIVATE -include Common/precompiled.h --use-port=emdawnwebgpu)
+target_compile_options(cemu_webgpu PRIVATE -flto=thin -include Common/precompiled.h --use-port=emdawnwebgpu --use-port=zlib)
 add_executable(cemu_web ${WEB_SRC}/main_web.cpp $<TARGET_OBJECTS:cemu_webnet>)
 target_link_libraries(cemu_web PRIVATE cemu_core cemu_httpfs cemu_webgpu)
 target_compile_definitions(cemu_web PRIVATE CEMU_WEB_WASMFS=1 CEMU_WEB_WEBGPU=1)
-target_compile_options(cemu_web PRIVATE -include Common/precompiled.h)
+target_compile_options(cemu_web PRIVATE -flto=thin -include Common/precompiled.h)
 target_link_options(cemu_web PRIVATE ${CEMU_LINK_FLAGS}
   -sWASMFS=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=callMain,ENV,HEAPU8,HEAP32
   "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8,$UTF8ToString,$GL"
   -sMODULARIZE=1 -sEXPORT_NAME=CemuModule -sENVIRONMENT=web,worker -sINVOKE_RUN=0
-  --use-port=emdawnwebgpu -sJSPI=1 -sOFFSCREENCANVAS_SUPPORT=1 "-sOFFSCREENCANVASES_TO_PTHREAD=''" --profiling-funcs)
+  --use-port=emdawnwebgpu -sJSPI=1 -sOFFSCREENCANVAS_SUPPORT=1 "-sOFFSCREENCANVASES_TO_PTHREAD=''" --post-js ${WEB_SRC}/wasmjit_share.js --profiling-funcs)
 set_target_properties(cemu_web PROPERTIES SUFFIX ".js")
+
+# Standalone minimal zstd block decompressor (~45 KB, no pthreads) for Web Shell .wua inspection
+set(ZSTD_WEB_SRCS
+  ${WEB_SRC}/zstd_web.c
+  ${DEPS}/zstd/lib/common/debug.c
+  ${DEPS}/zstd/lib/common/entropy_common.c
+  ${DEPS}/zstd/lib/common/error_private.c
+  ${DEPS}/zstd/lib/common/fse_decompress.c
+  ${DEPS}/zstd/lib/common/xxhash.c
+  ${DEPS}/zstd/lib/common/zstd_common.c
+  ${DEPS}/zstd/lib/decompress/huf_decompress.c
+  ${DEPS}/zstd/lib/decompress/zstd_ddict.c
+  ${DEPS}/zstd/lib/decompress/zstd_decompress.c
+  ${DEPS}/zstd/lib/decompress/zstd_decompress_block.c)
+add_custom_command(
+  OUTPUT ${CMAKE_BINARY_DIR}/zstd_web.wasm
+  COMMAND ${CMAKE_C_COMPILER} -Os
+    -I${DEPS}/zstd/lib -I${DEPS}/zstd/lib/common
+    -DZSTD_DISABLE_ASM=1 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_STATIC_LINKING_ONLY=1
+    -sSTANDALONE_WASM=1 --no-entry
+    -sINITIAL_MEMORY=1048576 -sALLOW_MEMORY_GROWTH=0
+    -Wl,--export=zstd_in_buf -Wl,--export=zstd_out_buf -Wl,--export=zstd_decompress_block
+    ${ZSTD_WEB_SRCS} -o ${CMAKE_BINARY_DIR}/zstd_web.wasm
+  DEPENDS ${ZSTD_WEB_SRCS}
+  COMMENT "Building standalone zstd_web.wasm for .wua metadata inspection"
+  VERBATIM)
+add_custom_target(zstd_web ALL DEPENDS ${CMAKE_BINARY_DIR}/zstd_web.wasm)
+add_dependencies(cemu_web zstd_web)

@@ -34,6 +34,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_volume(int volume)
 	s_ring.volume = (uint32)std::clamp(volume, 0, 100);
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_audio_delay(int blocks)
+{
+	uint32 b = (uint32)std::clamp(blocks, 1, (int)IAudioAPI::kBlockCount - 1);
+	uint32 spb = s_ring.capacityFrames ? (s_ring.capacityFrames / IAudioAPI::kBlockCount) : 576;
+	s_ring.targetFrames.store(spb * b, std::memory_order_relaxed);
+}
+
 class WebAudioAPI : public IAudioAPI
 {
 public:

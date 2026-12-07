@@ -47,6 +47,10 @@ void WindowSystem::GetPadWindowPhysSize(int& w, int& h) { w = s_windowInfo.phys_
 double WindowSystem::GetWindowDPIScale() { return s_windowInfo.dpi_scale; }
 double WindowSystem::GetPadDPIScale() { return s_windowInfo.pad_dpi_scale; }
 bool WindowSystem::IsPadWindowOpen() { return s_windowInfo.pad_open; }
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_pad_open(int open)
+{
+	s_windowInfo.pad_open = (open != 0);
+}
 bool WindowSystem::IsKeyDown(uint32 key) { return s_windowInfo.get_keystate(key); }
 bool WindowSystem::IsKeyDown(PlatformKeyCodes key) { return false; }
 std::string WindowSystem::GetKeyCodeName(uint32 key) { return fmt::format("key_{}", key); }
