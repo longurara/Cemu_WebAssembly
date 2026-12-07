@@ -17,6 +17,9 @@
 #include <cstring>
 #include <cstdio>
 
+extern void __OSWebReleaseSchedulerLockForSwitch();
+extern void __OSWebAcquireSchedulerLockAfterSwitch();
+
 namespace
 {
 	struct FiberLocalEntry
@@ -32,6 +35,31 @@ namespace
 	}
 
 	constexpr size_t MAX_TLS_BLOB = 256;
+	constexpr size_t MAX_CACHED_FIBER_LOCALS = 16;
+
+	struct CachedFiberLocals
+	{
+		size_t count{0};
+		void* addrs[MAX_CACHED_FIBER_LOCALS]{};
+		size_t sizes[MAX_CACHED_FIBER_LOCALS]{};
+	};
+	thread_local CachedFiberLocals t_cachedLocals{};
+
+	static inline const CachedFiberLocals& GetCachedFiberLocals()
+	{
+		auto& list = GetFiberLocals();
+		if (t_cachedLocals.count != list.size()) [[unlikely]]
+		{
+			size_t n = std::min(list.size(), MAX_CACHED_FIBER_LOCALS);
+			for (size_t i = 0; i < n; i++)
+			{
+				t_cachedLocals.addrs[i] = list[i].getAddr();
+				t_cachedLocals.sizes[i] = list[i].size;
+			}
+			t_cachedLocals.count = list.size();
+		}
+		return t_cachedLocals;
+	}
 
 	// 3-state binary semaphore on top of wasm futex (libc++'s std::binary_semaphore falls back to
 	// polling with sleep backoff on Emscripten, which made every fiber switch cost ~16ms):
@@ -97,6 +125,17 @@ namespace
 
 	void SaveFiberLocals(uint8* blob)
 	{
+		const CachedFiberLocals& c = GetCachedFiberLocals();
+		if (c.count <= MAX_CACHED_FIBER_LOCALS) [[likely]]
+		{
+			size_t off = 0;
+			for (size_t i = 0; i < c.count; i++)
+			{
+				memcpy(blob + off, c.addrs[i], c.sizes[i]);
+				off += c.sizes[i];
+			}
+			return;
+		}
 		size_t off = 0;
 		for (auto& e : GetFiberLocals())
 		{
@@ -107,6 +146,17 @@ namespace
 
 	void RestoreFiberLocals(const uint8* blob)
 	{
+		const CachedFiberLocals& c = GetCachedFiberLocals();
+		if (c.count <= MAX_CACHED_FIBER_LOCALS) [[likely]]
+		{
+			size_t off = 0;
+			for (size_t i = 0; i < c.count; i++)
+			{
+				memcpy(c.addrs[i], blob + off, c.sizes[i]);
+				off += c.sizes[i];
+			}
+			return;
+		}
 		size_t off = 0;
 		for (auto& e : GetFiberLocals())
 		{
@@ -151,6 +201,7 @@ static void* FiberThreadMain(void* arg)
 		return nullptr;
 	}
 	RestoreFiberLocals(impl->tlsBlob);
+	__OSWebAcquireSchedulerLockAfterSwitch();
 	impl->entry(impl->userParam);
 	// a fiber entry function must never return (same contract as Win32 fibers)
 	fprintf(stderr, "[Fiber] fiber entry returned\n");
@@ -210,9 +261,16 @@ void Fiber::Switch(Fiber& targetFiber)
 	if (&targetFiber == leavingFiber)
 		return;
 	SaveFiberLocals(target->tlsBlob);
-	if (!target->threadStarted)
-	{
+	const bool needCreate = !target->threadStarted;
+	if (needCreate)
 		target->threadStarted = true;
+	// Release the raw global scheduler mutex across pthread creation and cross-worker futex handoff.
+	// target is already marked STATE_RUNNING (removed from all run queues) or is per-core idle, and leaving
+	// has already saved its PPC context; releasing here prevents the 12-25us futex wake and 1-5ms pthread_create
+	// from stalling the other two PPC cores and the Latte GPU thread.
+	__OSWebReleaseSchedulerLockForSwitch();
+	if (needCreate)
+	{
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
 		// Guest JIT code runs on V8's native JS/Wasm call stack; 256 KiB C++ shadow stack is plenty for HLE calls
@@ -250,6 +308,7 @@ void Fiber::Switch(Fiber& targetFiber)
 		}
 	}
 	RestoreFiberLocals(leaving->tlsBlob);
+	__OSWebAcquireSchedulerLockAfterSwitch();
 }
 
 void* Fiber::GetFiberPrivateData()

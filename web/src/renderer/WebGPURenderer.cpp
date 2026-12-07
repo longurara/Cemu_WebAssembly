@@ -139,78 +139,189 @@ extern "C" EMSCRIPTEN_KEEPALIVE uint32 cemu_web_screenshot_w() { return s_screen
 extern "C" EMSCRIPTEN_KEEPALIVE uint32 cemu_web_screenshot_h() { return s_screenshotH; }
 extern "C" EMSCRIPTEN_KEEPALIVE const uint8* cemu_web_screenshot_ptr() { return s_screenshotRgba.data(); }
 
+// One-time JS helper & descriptor pool initialization on the GPU worker (zero per-call checks or allocations)
+EM_JS(void, wgr_init_js_helpers, (), {
+	if (self._wgrRunPassCmds) return;
+	self._wgrCurPass = null;
+	self._wgrBlendColor = {r: 0, g: 0, b: 0, a: 0};
+	self._wgrRunPassCmds = function(p, cmdPtr, wc) {
+		var o = WebGPU.Internals.jsObjects;
+		var u32 = HEAPU32;
+		var i32 = HEAP32;
+		var f32 = HEAPF32;
+		var i = cmdPtr >>> 2;
+		var end = i + wc;
+		var lastBufPtr = 0;
+		var lastBuf = null;
+		var bc = self._wgrBlendColor;
+		while (i < end) {
+			var op = u32[i++];
+			switch (op) {
+			case 1:
+				p.setPipeline(o[u32[i++]]);
+				break;
+			case 2: {
+				var g = u32[i++];
+				var bg = o[u32[i++]];
+				var n = u32[i++];
+				if (n === 0)
+					p.setBindGroup(g, bg);
+				else {
+					p.setBindGroup(g, bg, u32, i, n);
+					i += n;
+				}
+				break;
+			}
+			case 3: {
+				var slot = u32[i++];
+				var bp = u32[i++];
+				if (bp !== lastBufPtr) { lastBufPtr = bp; lastBuf = o[bp]; }
+				p.setVertexBuffer(slot, lastBuf, u32[i++], u32[i++]);
+				break;
+			}
+			case 4: {
+				var ibp = u32[i++];
+				var fmt = u32[i++] ? 'uint32' : 'uint16';
+				p.setIndexBuffer(o[ibp], fmt, u32[i++]);
+				break;
+			}
+			case 5:
+				p.setViewport(f32[i], f32[i + 1], f32[i + 2], f32[i + 3], f32[i + 4], f32[i + 5]);
+				i += 6;
+				break;
+			case 6:
+				p.setScissorRect(u32[i], u32[i + 1], u32[i + 2], u32[i + 3]);
+				i += 4;
+				break;
+			case 7:
+				p.setStencilReference(u32[i++]);
+				break;
+			case 8:
+				bc.r = f32[i]; bc.g = f32[i + 1]; bc.b = f32[i + 2]; bc.a = f32[i + 3];
+				i += 4;
+				p.setBlendConstant(bc);
+				break;
+			case 9:
+				p.drawIndexed(u32[i], u32[i + 1], u32[i + 2], i32[i + 3], u32[i + 4]);
+				i += 5;
+				break;
+			case 10:
+				p.draw(u32[i], u32[i + 1], u32[i + 2], u32[i + 3]);
+				i += 4;
+				break;
+			case 11:
+				p.beginOcclusionQuery(u32[i++]);
+				break;
+			case 12:
+				p.endOcclusionQuery();
+				break;
+			}
+		}
+	};
+	var caObjs = new Array(8);
+	for (var k = 0; k < 8; k++)
+		caObjs[k] = { view: null, depthSlice: undefined, loadOp: 'load', storeOp: 'store' };
+	var caArrays = new Array(9);
+	for (var k = 0; k <= 8; k++)
+		caArrays[k] = new Array(k);
+	self._wgrPassPool = {
+		caObjs: caObjs,
+		caArrays: caArrays,
+		dsa: { view: null, depthLoadOp: 'load', depthStoreOp: 'store', depthClearValue: 1.0 },
+		dsaS: { view: null, depthLoadOp: 'load', depthStoreOp: 'store', depthClearValue: 1.0, stencilLoadOp: 'load', stencilStoreOp: 'store' },
+		desc: { colorAttachments: caArrays[0], depthStencilAttachment: undefined, occlusionQuerySet: undefined }
+	};
+	self._wgrCopyPool = {
+		src: { texture: null, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+		dst: { texture: null, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+		ext: { width: 0, height: 0, depthOrArrayLayers: 1 }
+	};
+});
+
 // Batched render pass encoder command flush: replaces ~500k/s Wasm->JS WebGPU calls + BigInt marshaling with ~5k/s tight JS loops
 EM_JS(void, wgr_flush_pass_cmds, (WGPURenderPassEncoder passPtr, const uint32* ptr, uint32 wordCount, int endPass), {
-	var objs = WebGPU.Internals.jsObjects;
-	var pass = objs[passPtr >>> 0];
+	var pass = passPtr ? WebGPU.Internals.jsObjects[passPtr >>> 0] : self._wgrCurPass;
 	if (!pass) return;
-	var u32 = HEAPU32;
-	var i32 = HEAP32;
-	var f32 = HEAPF32;
-	var i = ptr >>> 2;
-	var end = i + (wordCount >>> 0);
-	var lastBufPtr = 0;
-	var lastBuf = null;
-	var bc = self._wgrBlendColor || (self._wgrBlendColor = {r: 0, g: 0, b: 0, a: 0});
-	while (i < end) {
-		var op = u32[i++];
-		switch (op) {
-		case 1: // setPipeline(pipe)
-			pass.setPipeline(objs[u32[i++]]);
-			break;
-		case 2: { // setBindGroup(group, bg, dynCount, dyn...)
-			var g = u32[i++];
-			var bg = objs[u32[i++]];
-			var n = u32[i++];
-			if (n === 0)
-				pass.setBindGroup(g, bg);
-			else {
-				pass.setBindGroup(g, bg, u32, i, n);
-				i += n;
-			}
-			break;
-		}
-		case 3: { // setVertexBuffer(slot, buf, off32, sz32)
-			var slot = u32[i++];
-			var bp = u32[i++];
-			if (bp !== lastBufPtr) { lastBufPtr = bp; lastBuf = objs[bp]; }
-			pass.setVertexBuffer(slot, lastBuf, u32[i++], u32[i++]);
-			break;
-		}
-		case 4: { // setIndexBuffer(buf, isU32, off32)
-			var ibp = u32[i++];
-			var fmt = u32[i++] ? 'uint32' : 'uint16';
-			pass.setIndexBuffer(objs[ibp], fmt, u32[i++]);
-			break;
-		}
-		case 5: // setViewport(x, y, w, h, mn, mx)
-			pass.setViewport(f32[i], f32[i + 1], f32[i + 2], f32[i + 3], f32[i + 4], f32[i + 5]);
-			i += 6;
-			break;
-		case 6: // setScissorRect(x, y, w, h)
-			pass.setScissorRect(u32[i], u32[i + 1], u32[i + 2], u32[i + 3]);
-			i += 4;
-			break;
-		case 7: // setStencilReference(ref)
-			pass.setStencilReference(u32[i++]);
-			break;
-		case 8: // setBlendConstant(r, g, b, a)
-			bc.r = f32[i]; bc.g = f32[i + 1]; bc.b = f32[i + 2]; bc.a = f32[i + 3];
-			i += 4;
-			pass.setBlendConstant(bc);
-			break;
-		case 9: // drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance)
-			pass.drawIndexed(u32[i], u32[i + 1], u32[i + 2], i32[i + 3], u32[i + 4]);
-			i += 5;
-			break;
-		case 10: // draw(vertexCount, instanceCount, firstVertex, firstInstance)
-			pass.draw(u32[i], u32[i + 1], u32[i + 2], u32[i + 3]);
-			i += 4;
-			break;
+	var wc = wordCount >>> 0;
+	if (wc > 0)
+		self._wgrRunPassCmds(pass, ptr >>> 0, wc);
+	if (endPass) {
+		pass.end();
+		if (!passPtr) self._wgrCurPass = null;
+	}
+});
+
+// Zero-GC fused FBO pass switch: optionally flushes & ends previous fast pass, then begins next pass using pre-allocated JS descriptors.
+// Eliminates ~15 JS allocations, ~25 growMemViews(), and _emwgpuCreateRenderPassEncoder malloc/free per pass (~3900/s in BotW).
+EM_JS(void, wgr_begin_fbo_pass, (WGPUCommandEncoder encPtr, const uint32* cmdPtr, uint32 cmdWords, int endPrev, uint32 colorCount, const uint32* viewPtrs, const uint32* slices, WGPUTextureView depthViewPtr, int hasStencil, WGPUQuerySet occQsPtr), {
+	var objs = WebGPU.Internals.jsObjects;
+	if (endPrev) {
+		var prev = self._wgrCurPass;
+		if (prev) {
+			var wc = cmdWords >>> 0;
+			if (wc > 0)
+				self._wgrRunPassCmds(prev, cmdPtr >>> 0, wc);
+			prev.end();
+			self._wgrCurPass = null;
 		}
 	}
-	if (endPass)
-		pass.end();
+	var pool = self._wgrPassPool;
+	var u32 = HEAPU32;
+	var cc = colorCount >>> 0;
+	var arr = pool.caArrays[cc];
+	var caObjs = pool.caObjs;
+	var vBase = viewPtrs >>> 2;
+	var sBase = slices >>> 2;
+	for (var i = 0; i < cc; i++) {
+		var vp = u32[vBase + i];
+		if (vp === 0) {
+			arr[i] = undefined;
+		} else {
+			var ca = caObjs[i];
+			ca.view = objs[vp];
+			var sl = u32[sBase + i];
+			ca.depthSlice = (sl === 0xFFFFFFFF) ? undefined : sl;
+			arr[i] = ca;
+		}
+	}
+	var desc = pool.desc;
+	desc.colorAttachments = arr;
+	var dvp = depthViewPtr >>> 0;
+	if (dvp === 0) {
+		desc.depthStencilAttachment = undefined;
+	} else if (hasStencil) {
+		pool.dsaS.view = objs[dvp];
+		desc.depthStencilAttachment = pool.dsaS;
+	} else {
+		pool.dsa.view = objs[dvp];
+		desc.depthStencilAttachment = pool.dsa;
+	}
+	desc.occlusionQuerySet = occQsPtr ? objs[occQsPtr >>> 0] : undefined;
+	self._wgrCurPass = objs[encPtr >>> 0].beginRenderPass(desc);
+});
+
+// Zero-GC fused pass end + copyTextureToTexture (eliminates 5 JS allocations + extra JS crossing on ~1200 copies/s)
+EM_JS(void, wgr_copy_tex_to_tex, (WGPUCommandEncoder encPtr, const uint32* cmdPtr, uint32 cmdWords, int endPrev, WGPUTexture srcTex, uint32 srcMip, uint32 sx, uint32 sy, uint32 sz, WGPUTexture dstTex, uint32 dstMip, uint32 dx, uint32 dy, uint32 dz, uint32 w, uint32 h, uint32 d), {
+	var objs = WebGPU.Internals.jsObjects;
+	if (endPrev) {
+		var prev = self._wgrCurPass;
+		if (prev) {
+			var wc = cmdWords >>> 0;
+			if (wc > 0)
+				self._wgrRunPassCmds(prev, cmdPtr >>> 0, wc);
+			prev.end();
+			self._wgrCurPass = null;
+		}
+	}
+	var cp = self._wgrCopyPool;
+	cp.src.texture = objs[srcTex >>> 0];
+	cp.src.mipLevel = srcMip >>> 0;
+	cp.src.origin.x = sx >>> 0; cp.src.origin.y = sy >>> 0; cp.src.origin.z = sz >>> 0;
+	cp.dst.texture = objs[dstTex >>> 0];
+	cp.dst.mipLevel = dstMip >>> 0;
+	cp.dst.origin.x = dx >>> 0; cp.dst.origin.y = dy >>> 0; cp.dst.origin.z = dz >>> 0;
+	cp.ext.width = w >>> 0; cp.ext.height = h >>> 0; cp.ext.depthOrArrayLayers = d >>> 0;
+	objs[encPtr >>> 0].copyTextureToTexture(cp.src, cp.dst, cp.ext);
 });
 
 // GLSL -> WGSL with naga (loaded lazily per worker). Returns malloc'ed string, *isError set on failure
@@ -243,7 +354,7 @@ namespace
 	WGPUStringView SV(const std::string& s) { return WGPUStringView{s.data(), s.size()}; }
 
 	constexpr uint32 SAMPLER_BINDING_OFFSET = 100;
-	constexpr uint32 UNIFORM_RING_SIZE = 8 * 1024 * 1024;
+	constexpr uint32 UNIFORM_RING_SIZE = 16 * 1024 * 1024;
 	constexpr uint32 STAGING_RING_SIZE = 8 * 1024 * 1024;
 	constexpr uint32 INDEX_RING_SIZE = 16 * 1024 * 1024;
 	constexpr uint32 UBO_BINDING_SIZE = 65536;
@@ -912,6 +1023,25 @@ class WebGPUTextureView : public LatteTextureView
 			wgpuTextureViewRelease(m_rtView);
 	}
 	WGPUTextureView GetSampleView(WGPUTextureViewDimension viewDim, uint32 swizzleWord, WGPUTexture altTex = nullptr, uint64* outUid = nullptr);
+	inline WGPUTextureView GetSampleViewFast(WGPUTextureViewDimension viewDim, uint32 swizzleWord, bool hasSwizzle, uint64* outUid)
+	{
+		uint64 key = ((uint64)viewDim << 32) | (hasSwizzle ? (swizzleWord & 0x0FFF0000u) : 0u);
+		if (key == m_lastViewKey[0] && m_lastView[0])
+		{
+			m_lastViewLru = 1;
+			if (outUid)
+				*outUid = m_lastViewUid[0];
+			return m_lastView[0];
+		}
+		if (key == m_lastViewKey[1] && m_lastView[1])
+		{
+			m_lastViewLru = 0;
+			if (outUid)
+				*outUid = m_lastViewUid[1];
+			return m_lastView[1];
+		}
+		return GetSampleView(viewDim, swizzleWord, nullptr, outUid);
+	}
 	WGPUTextureView GetRenderTargetView();
 	uint32 GetRenderTargetDepthSlice() const { return m_rtDepthSlice; }
 
@@ -1219,6 +1349,8 @@ class WebGPUShader : public RendererShader
 		: RendererShader(type, baseHash, auxHash, isGameShader, isGfxPack) {}
 	~WebGPUShader() override
 	{
+		if (cachedUniformOnlyBG)
+			wgpuBindGroupRelease(cachedUniformOnlyBG);
 		if (module)
 			wgpuShaderModuleRelease(module);
 		for (auto& v : variants)
@@ -1298,6 +1430,7 @@ class WebGPUShader : public RendererShader
 		uint32 uboMaxSize;    // from shader->list_quickBufferList (0 = unclamped)
 		sint8 relUnit;        // relative texture unit (-1 if invalid)
 		sint8 pairedTexBi;    // index into bindings for sampler's paired texture (-1 if none)
+		sint8 samplerIndex;   // precomputed Latte sampler register index (0..63, or -1 if none/out-of-range)
 		bool isDyn;
 		bool pairedNonFilter; // paired texture sampleType != Float
 	};
@@ -1319,11 +1452,13 @@ class WebGPUShader : public RendererShader
 	std::vector<FloatTexBinding> floatTexes; // compact list of float texture bindings for O(k) GetDepthAsFloatMask
 	std::vector<DynUniformSlot> dynUniforms; // dynamic uniform slots for fast incremental draw-pass updates
 	bool hasFloatTex = false;
+	bool hasTexOrSampler = false;
 	bool allUniformsDyn = true;
 	uint32 remappedUboMask = 0;
 	WGPUBindGroupLayout cachedBGL0 = nullptr; // fast path for depthMask == 0
 	uint32 cachedBGLDepthMask = ~0u;
 	WGPUBindGroupLayout cachedBGLDepth = nullptr; // fast path for non-zero depthMask
+	WGPUBindGroup cachedUniformOnlyBG = nullptr; // permanent bind group for texture-less all-dynamic-uniform shaders
 };
 
 struct WebGPUOccBatch
@@ -1481,6 +1616,8 @@ class WebGPURenderer final : public Renderer
 	WGPUCommandEncoder m_encoder = nullptr;
 	uint64 m_submitSerial = 1; // incremented on each submit of m_encoder
 	WGPURenderPassEncoder m_pass = nullptr;
+	bool m_fastPass = false; // true when active FBO render pass lives directly in JS self._wgrCurPass (zero WGPU handle alloc)
+	inline bool HasPass() const { return m_fastPass || m_pass != nullptr; }
 	uint64 m_passSerial = 0;
 	uint64 m_statLastPassSerial = 0, m_statProxyPasses = 0, m_statFboPasses = 0;
 	double m_tReadbackWait = 0; // ms per report interval spent blocked in WebGPUReadback::ForceFinish
@@ -1521,10 +1658,27 @@ class WebGPURenderer final : public Renderer
 
 	inline void FlushPassCmds(bool endPass = false)
 	{
+		if (m_fastPass)
+		{
+			if (m_passCmdCount > 0 || endPass)
+			{
+				double t0 = WgrNow();
+				wgr_flush_pass_cmds(nullptr, m_passCmdBuf, m_passCmdCount, endPass ? 1 : 0);
+				m_tPassFlush += WgrNow() - t0;
+				m_passCmdCount = 0;
+				if (endPass)
+					m_fastPass = false;
+			}
+			return;
+		}
 		if (m_passCmdCount > 0)
 		{
 			if (m_pass)
+			{
+				double t0 = WgrNow();
 				wgr_flush_pass_cmds(m_pass, m_passCmdBuf, m_passCmdCount, endPass ? 1 : 0);
+				m_tPassFlush += WgrNow() - t0;
+			}
 			m_passCmdCount = 0;
 		}
 		else if (endPass && m_pass)
@@ -1897,6 +2051,8 @@ class WebGPURenderer final : public Renderer
 		CreateDummyTextures();
 		WGPUBindGroupLayoutDescriptor eb = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 		m_emptyBGL = wgpuDeviceCreateBindGroupLayout(m_device, &eb);
+		wgr_init_js_helpers();
+		LatteIndices_invalidateAll();
 		m_dispDtMs = wgr_measure_disp_dt();
 		printf("[WebGPU] display refresh ~%.2f Hz (%.2f ms)\n", 1000.0 / std::max(1.0, m_dispDtMs), m_dispDtMs);
 	}
@@ -1905,6 +2061,7 @@ class WebGPURenderer final : public Renderer
 	{
 		CloseWgslCache();
 		Submit();
+		LatteIndices_invalidateAll();
 		Renderer::Shutdown();
 	}
 
@@ -2129,36 +2286,29 @@ fn sampleTex(uv: vec2f) -> vec3f {
 	std::unordered_map<uint32, uint32> m_endPassSites; // web profiling: which call sites close render passes
 	void EndPassAt(uint32 site)
 	{
-		if (m_pass)
+		if (HasPass())
 		{
 			if (m_occOpenInPass)
 			{
-				FlushPassCmds(false);
-				wgpuRenderPassEncoderEndOcclusionQuery(m_pass);
+				EnsurePassCmdSpace(1);
+				m_passCmdBuf[m_passCmdCount++] = 12u;
 				m_occOpenInPass = false;
-				wgpuRenderPassEncoderEnd(m_pass);
 			}
-			else
-			{
-				FlushPassCmds(true);
-			}
+			FlushPassCmds(true);
 			if (s_wgrProf) [[unlikely]]
 				m_endPassSites[site]++;
-			wgpuRenderPassEncoderRelease(m_pass);
-			m_pass = nullptr;
+			if (m_pass)
+			{
+				wgpuRenderPassEncoderRelease(m_pass);
+				m_pass = nullptr;
+			}
+			m_fastPass = false;
 			m_passFBO = nullptr;
 			m_passOccBatch = nullptr;
 			// write proxy attachments back into the real color buffers
 			for (auto& cb : m_passCopyBacks)
 			{
-				WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-				a.texture = cb.proxy;
-				WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-				b.texture = cb.dst;
-				b.mipLevel = cb.mip;
-				b.origin = {0, 0, cb.slice};
-				WGPUExtent3D ext = {cb.w, cb.h, 1};
-				wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+				wgr_copy_tex_to_tex(Encoder(), nullptr, 0, 0, cb.proxy, 0, 0, 0, 0, cb.dst, cb.mip, 0, 0, cb.slice, cb.w, cb.h, 1);
 			}
 			m_passCopyBacks.clear();
 		}
@@ -2290,19 +2440,13 @@ fn sampleTex(uv: vec2f) -> vec3f {
 				s_liveFeedbackBytes += EstimateTexBytes(t->hostWidth, t->hostHeight, t->hostDepthOrLayers, mips, t->fi.blockSize, t->fi.bytesPerBlock);
 		}
 		EndPass();
+		WGPUCommandEncoder enc = Encoder();
 		for (uint32 m = 0; m < mips; m++)
 		{
-			WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-			a.texture = t->tex;
-			a.mipLevel = m;
-			WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-			b.texture = c;
-			b.mipLevel = m;
 			uint32 d = t->hostDepthOrLayers;
 			if (t->hostDim == WGPUTextureDimension_3D)
 				d = std::max<uint32>(1, d >> m);
-			WGPUExtent3D ext = {std::max<uint32>(1, t->hostWidth >> m), std::max<uint32>(1, t->hostHeight >> m), d};
-			wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+			wgr_copy_tex_to_tex(enc, nullptr, 0, 0, t->tex, m, 0, 0, 0, c, m, 0, 0, 0, std::max<uint32>(1, t->hostWidth >> m), std::max<uint32>(1, t->hostHeight >> m), d);
 		}
 		m_feedbackCopiesMade++;
 		if (s_wgrProf) [[unlikely]]
@@ -2526,10 +2670,31 @@ fn sampleTex(uv: vec2f) -> vec3f {
 	std::vector<uint8> m_uniformMirror;
 	uint32 m_uniformDirtyBegin = 0xFFFFFFFF, m_uniformDirtyEnd = 0;
 	uint32 m_uniformGen = 1; // bumped whenever the ring wraps (old offsets become invalid)
-	struct UniformDedup { uint64 key = 0; uint32 off = 0, size = 0, gen = 0; };
+	struct UniformDedup { uint64 key = 0; uint64 fp = 0; uint32 off = 0, size = 0, gen = 0; };
 	struct UniformDedupSet { UniformDedup way[2]; uint8 lru = 0; };
 	static constexpr uint32 UNIFORM_DEDUP_SETS = 4096;
 	UniformDedupSet m_uniformDedup[UNIFORM_DEDUP_SETS];
+	static inline uint64 FastUniformFp(const uint8* p, uint32 n)
+	{
+		uint64 a = 0, b = 0, c = 0;
+		if (n >= 16)
+		{
+			memcpy(&a, p, 8);
+			memcpy(&b, p + ((n >> 1) & ~7u), 8);
+			memcpy(&c, p + n - 8, 8);
+		}
+		else if (n >= 8)
+		{
+			memcpy(&a, p, 8);
+		}
+		else if (n >= 4)
+		{
+			uint32 v;
+			memcpy(&v, p, 4);
+			a = v;
+		}
+		return a ^ (b * 0x9E3779B97F4A7C15ull) ^ (c * 0xBF58476D1CE4E5B9ull);
+	}
 	uint32 m_uniformReused = 0, m_uniformUploaded = 0;
 	uint64 m_uniformCmpBytes = 0, m_uniformCopyBytes = 0, m_uniformFlushBytes = 0;
 	double m_tUni = 0, m_tIdx = 0;
@@ -2605,6 +2770,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			m_uniformMirror.resize(UNIFORM_RING_SIZE + UBO_BINDING_SIZE, 0);
 		uint32 setIdx = (uint32)((dedupKey ^ (dedupKey >> 12) ^ (dedupKey >> 24)) & (UNIFORM_DEDUP_SETS - 1));
 		UniformDedupSet& set = m_uniformDedup[setIdx];
+		const uint64 fp = allowReuse ? FastUniformFp((const uint8*)data, size) : 0ull;
 		int replaceWay = -1;
 		if (allowReuse)
 		{
@@ -2614,7 +2780,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 				if (e.gen == m_uniformGen && e.key == dedupKey)
 				{
 					replaceWay = w;
-					if (e.size >= size)
+					if (e.size >= size && e.fp == fp)
 					{
 						m_uniformCmpBytes += size;
 						if (FastMemEq(m_uniformMirror.data() + e.off, (const uint8*)data, size))
@@ -2647,7 +2813,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 				else
 					replaceWay = set.lru;
 			}
-			set.way[replaceWay] = {dedupKey, off, size, m_uniformGen};
+			set.way[replaceWay] = {dedupKey, fp, off, size, m_uniformGen};
 			set.lru = (uint8)(replaceWay ^ 1);
 		}
 		m_uniformUploaded++;
@@ -3315,7 +3481,10 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			s_lastVs = vs;
 			g_webCPIdleMs = g_webCPSemWaitMs = g_webCPFlipWaitMs = g_webCPWaitRegMemMs = 0;
 			printf("[WebGPU] draw breakdown ms/s: sync %.0f getPipeline %.0f bindGroups %.0f vertex+draw %.0f | bg cache hits %u misses %u | uniforms reused %u uploaded %u | state calls skipped %u\n", m_tSync, m_tGetPipe, m_tBind, m_tVtx, m_bgHits, m_bgMisses, m_uniformReused, m_uniformUploaded, m_stateSkipped);
-			printf("[WebGPU] detail: indices %.0f ms, uniforms %.0f ms (cmp %.1f MB copy %.1f MB flush %.1f MB)\n", m_tIdx, m_tUni, m_uniformCmpBytes / 1e6, m_uniformCopyBytes / 1e6, m_uniformFlushBytes / 1e6);
+			printf("[WebGPU] detail: indices %.0f ms, uniforms %.0f ms (cmp %.1f MB copy %.1f MB flush %.1f MB) | beginSeq(sh %.0f fbo %.0f tex %.0f apply %.0f) | vtx(beginPass %.0f flush %.0f repack %.0f/%u)\n",
+				m_tIdx, m_tUni, m_uniformCmpBytes / 1e6, m_uniformCopyBytes / 1e6, m_uniformFlushBytes / 1e6,
+				m_tBeginSh, m_tBeginFbo, m_tBeginTex, m_tBeginApply,
+				m_tVtxBeginPass, m_tPassFlush, m_tVtxRepack, m_vtxRepackCount);
 			{
 				extern std::atomic<uint32> g_webFibersLive, g_webFibersPeak, g_webFibersCreated;
 				struct mallinfo mi = mallinfo();
@@ -3327,6 +3496,9 @@ fn sampleTex(uv: vec2f) -> vec3f {
 					m_pipelines.size(), m_bglCache.size(), m_bgCacheCount, m_rbBufPool.size(), (unsigned long long)s_rbCreated);
 			}
 			m_tIdx = m_tUni = 0;
+			m_tBeginSh = m_tBeginFbo = m_tBeginTex = m_tBeginApply = 0;
+			m_tVtxBeginPass = m_tVtxRepack = m_tPassFlush = 0;
+			m_vtxRepackCount = 0;
 			m_uniformCmpBytes = m_uniformCopyBytes = m_uniformFlushBytes = 0;
 			m_bgHits = m_bgMisses = m_uniformReused = m_uniformUploaded = m_stateSkipped = 0;
 			m_tBegin = m_tDraw = m_tPipeline = m_tShader = m_tYield = 0;
@@ -3478,10 +3650,18 @@ fn sampleTex(uv: vec2f) -> vec3f {
 
 	void BeginPassForFBO(WebGPUFBO* fbo)
 	{
-		if (m_pass && m_passFBO == fbo)
+		if (m_fastPass && m_passFBO == fbo)
 			return;
 		uint8 aliasMask = (fbo == m_boundFBO) ? m_boundFboAliasMask : AliasedColorMask(fbo);
-		EndPass();
+		// Fuse closing the previous fast pass into wgr_begin_fbo_pass unless an XFB pass or proxy copybacks must run first
+		if (m_pass || !m_passCopyBacks.empty())
+			EndPass();
+		else if (m_fastPass && m_occOpenInPass)
+		{
+			EnsurePassCmdSpace(1);
+			m_passCmdBuf[m_passCmdCount++] = 12u;
+			m_occOpenInPass = false;
+		}
 		// pass size: the depth buffer if present (depth can not be proxied), else the first color buffer
 		uint32 mip, slice, w, h;
 		bool haveRef = false;
@@ -3490,11 +3670,12 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			GetAttachmentInfo(fbo->depthBuffer.texture, mip, slice, m_passW, m_passH);
 			haveRef = true;
 		}
-		WGPURenderPassColorAttachment ca[8];
+		uint32 viewPtrs[8]{};
+		uint32 slices[8] = {WGPU_DEPTH_SLICE_UNDEFINED, WGPU_DEPTH_SLICE_UNDEFINED, WGPU_DEPTH_SLICE_UNDEFINED, WGPU_DEPTH_SLICE_UNDEFINED,
+		                    WGPU_DEPTH_SLICE_UNDEFINED, WGPU_DEPTH_SLICE_UNDEFINED, WGPU_DEPTH_SLICE_UNDEFINED, WGPU_DEPTH_SLICE_UNDEFINED};
 		uint32 colorCount = 0;
 		for (uint32 i = 0; i < 8; i++)
 		{
-			ca[i] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
 			if (fbo->colorBuffer[i].texture && !((aliasMask >> i) & 1))
 			{
 				GetAttachmentInfo(fbo->colorBuffer[i].texture, mip, slice, w, h);
@@ -3504,59 +3685,50 @@ fn sampleTex(uv: vec2f) -> vec3f {
 					m_passH = h;
 					haveRef = true;
 				}
-				ca[i].view = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetView();
-				((WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture)->writeGen++;
-				if (((WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture)->hostDim == WGPUTextureDimension_3D)
-					ca[i].depthSlice = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetDepthSlice();
+				auto* bt = (WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture;
+				WGPUTextureView tv = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetView();
+				bt->writeGen++;
+				if (bt->hostDim == WGPUTextureDimension_3D)
+					slices[i] = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetDepthSlice();
 				if (w != m_passW || h != m_passH)
 				{
-					auto* bt = (WebGPUTexture*)fbo->colorBuffer[i].texture->baseTexture;
+					if (m_fastPass)
+						EndPass(); // close previous pass before encoding proxy copy
 					ProxyTex& proxy = GetProxy(bt->fi.format, m_passW, m_passH, i);
 					PassCopyBack cb{proxy.tex, bt->tex, mip, slice, std::min(w, m_passW), std::min(h, m_passH)};
-					WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-					a.texture = bt->tex;
-					a.mipLevel = mip;
-					a.origin = {0, 0, slice};
-					WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-					b.texture = proxy.tex;
-					WGPUExtent3D ext = {cb.w, cb.h, 1};
-					wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+					wgr_copy_tex_to_tex(Encoder(), nullptr, 0, 0, bt->tex, mip, 0, 0, slice, proxy.tex, 0, 0, 0, 0, cb.w, cb.h, 1);
 					m_passCopyBacks.push_back(cb);
 					m_statProxyPasses++;
-					ca[i].view = proxy.view;
-					ca[i].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+					tv = proxy.view;
+					slices[i] = WGPU_DEPTH_SLICE_UNDEFINED;
 				}
-				ca[i].loadOp = WGPULoadOp_Load;
-				ca[i].storeOp = WGPUStoreOp_Store;
+				viewPtrs[i] = (uint32)(uintptr_t)tv;
 				colorCount = i + 1;
 			}
 		}
-		WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-		da.depthClearValue = 1.0f; // INIT leaves NaN which the JS bindings reject even with LoadOp_Load
-		WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-		rpd.colorAttachmentCount = colorCount;
-		rpd.colorAttachments = ca;
+		WGPUTextureView depthView = nullptr;
+		int hasStencil = 0;
 		if (fbo->depthBuffer.texture)
 		{
 			auto* dt = (WebGPUTexture*)fbo->depthBuffer.texture->baseTexture;
-			da.view = ((WebGPUTextureView*)fbo->depthBuffer.texture)->GetRenderTargetView();
-			da.depthLoadOp = WGPULoadOp_Load;
-			da.depthStoreOp = WGPUStoreOp_Store;
-			if (dt->fi.hasStencil)
-			{
-				da.stencilLoadOp = WGPULoadOp_Load;
-				da.stencilStoreOp = WGPUStoreOp_Store;
-			}
-			rpd.depthStencilAttachment = &da;
+			depthView = ((WebGPUTextureView*)fbo->depthBuffer.texture)->GetRenderTargetView();
+			hasStencil = dt->fi.hasStencil ? 1 : 0;
 		}
 		WebGPUOccBatch* occBatch = nullptr;
+		WGPUQuerySet occQs = nullptr;
 		if (m_activeOccQuery)
 		{
 			occBatch = AcquireCurOccBatch();
 			if (occBatch)
-				rpd.occlusionQuerySet = occBatch->querySet;
+				occQs = occBatch->querySet;
 		}
-		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
+		const int endPrev = m_fastPass ? 1 : 0;
+		if (endPrev && s_wgrProf) [[unlikely]]
+			m_endPassSites[__LINE__]++;
+		wgr_begin_fbo_pass(Encoder(), m_passCmdBuf, m_passCmdCount, endPrev, colorCount, viewPtrs, slices, depthView, hasStencil, occQs);
+		if (endPrev)
+			m_passCmdCount = 0;
+		m_fastPass = true;
 		m_passSerial++;
 		m_statFboPasses++;
 		m_passFBO = fbo;
@@ -3772,15 +3944,6 @@ fn sampleTex(uv: vec2f) -> vec3f {
 				(uint32)effectiveCopyWidth != mipW(d, dstMip) || (uint32)effectiveCopyHeight != mipH(d, dstMip))
 				return;
 		}
-		EndPass();
-		WGPUTexelCopyTextureInfo a = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-		a.texture = s->tex;
-		a.mipLevel = srcMip;
-		a.origin = {(uint32)effectiveSrcX, (uint32)effectiveSrcY, (uint32)srcSlice};
-		WGPUTexelCopyTextureInfo b = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-		b.texture = d->tex;
-		b.mipLevel = dstMip;
-		b.origin = {(uint32)effectiveDstX, (uint32)effectiveDstY, (uint32)dstSlice};
 		uint32 copyW = (uint32)effectiveCopyWidth;
 		uint32 copyH = (uint32)effectiveCopyHeight;
 		if (s->fi.blockSize > 1)
@@ -3793,8 +3956,28 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			if (copyW == 0 || copyH == 0)
 				return;
 		}
-		WGPUExtent3D ext = {copyW, copyH, (uint32)std::max(1, srcDepth)};
-		wgpuCommandEncoderCopyTextureToTexture(Encoder(), &a, &b, &ext);
+		uint32 copyD = (uint32)std::max(1, srcDepth);
+		if (m_fastPass && m_passCopyBacks.empty())
+		{
+			if (m_occOpenInPass)
+			{
+				EnsurePassCmdSpace(1);
+				m_passCmdBuf[m_passCmdCount++] = 12u;
+				m_occOpenInPass = false;
+			}
+			if (s_wgrProf) [[unlikely]]
+				m_endPassSites[__LINE__]++;
+			wgr_copy_tex_to_tex(Encoder(), m_passCmdBuf, m_passCmdCount, 1, s->tex, srcMip, (uint32)effectiveSrcX, (uint32)effectiveSrcY, (uint32)srcSlice, d->tex, dstMip, (uint32)effectiveDstX, (uint32)effectiveDstY, (uint32)dstSlice, copyW, copyH, copyD);
+			m_passCmdCount = 0;
+			m_fastPass = false;
+			m_passFBO = nullptr;
+			m_passOccBatch = nullptr;
+		}
+		else
+		{
+			EndPass();
+			wgr_copy_tex_to_tex(Encoder(), nullptr, 0, 0, s->tex, srcMip, (uint32)effectiveSrcX, (uint32)effectiveSrcY, (uint32)srcSlice, d->tex, dstMip, (uint32)effectiveDstX, (uint32)effectiveDstY, (uint32)dstSlice, copyW, copyH, copyD);
+		}
 	}
 
 	// mip size in texels, rounded up to whole blocks (the "physical" size WebGPU validates copies against)
@@ -4124,6 +4307,9 @@ fn sampleTex(uv: vec2f) -> vec3f {
 	// profiling (ms per second, printed from SwapBuffers)
 	double m_tShader = 0, m_tPipeline = 0, m_tDraw = 0, m_tBegin = 0, m_tYield = 0, m_tLastReport = 0;
 	double m_tSync = 0, m_tGetPipe = 0, m_tBind = 0, m_tVtx = 0;
+	double m_tBeginSh = 0, m_tBeginFbo = 0, m_tBeginTex = 0, m_tBeginApply = 0;
+	double m_tVtxBeginPass = 0, m_tVtxRepack = 0, m_tPassFlush = 0;
+	uint32 m_vtxRepackCount = 0;
 	uint32 m_newPipelines = 0, m_newShaders = 0, m_reportDraws = 0;
 	static constexpr int MAX_INFLIGHT_FRAMES = 2;
 	WGPUFuture m_frameDoneFuts[MAX_INFLIGHT_FRAMES]{};
@@ -4897,7 +5083,10 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		m_seqPipeValid = false;
 		m_seqBgValid[0] = m_seqBgValid[1] = false;
 		bool streamoutEnable = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0;
+		double tb0 = WgrNow();
 		LatteSHRC_UpdateActiveShaders();
+		double tb1 = WgrNow();
+		m_tBeginSh += tb1 - tb0;
 		if (LatteGPUState.activeShaderHasError)
 		{
 			m_drawSequenceSkip = true;
@@ -4907,18 +5096,25 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		while (true)
 		{
 			LatteGPUState.repeatTextureInitialization = false;
+			double tf0 = WgrNow();
 			if (!LatteMRT::UpdateCurrentFBO())
 			{
+				m_tBeginFbo += WgrNow() - tf0;
 				m_drawSequenceSkip = true;
 				return;
 			}
+			double tf1 = WgrNow();
+			m_tBeginFbo += tf1 - tf0;
 			LatteTexture_updateTextures();
+			m_tBeginTex += WgrNow() - tf1;
 			if (!LatteGPUState.repeatTextureInitialization)
 				break;
 		}
+		double ta0 = WgrNow();
 		LatteMRT::ApplyCurrentState();
 		LatteRenderTarget_updateViewport();
 		LatteRenderTarget_updateScissorBox();
+		m_tBeginApply += WgrNow() - ta0;
 		bool rasterizerEnable = LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL() == false;
 		if (!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
 			rasterizerEnable = true;
@@ -4952,7 +5148,8 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		uint32 rangeSize = shader->uniform.uniformRangeSize;
 		uint32 alignedSize = AlignUp(std::max<uint32>(rangeSize, 16), 16);
 		m_uniformScratch.resize(alignedSize);
-		memset(m_uniformScratch.data(), 0, alignedSize);
+		if (!(shader->uniform.loc_uniformRegister == 0 && shader->uniform.count_uniformRegister * 16u >= alignedSize))
+			memset(m_uniformScratch.data(), 0, alignedSize);
 		float* uniformBuf = (float*)m_uniformScratch.data();
 		auto GET = [&](size_t index) { return uniformBuf + (index / 4); };
 		for (auto& entry : shader->uniform.list_ufTexRescale)
@@ -5282,10 +5479,16 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		sh->cachedBGL0 = nullptr;
 		sh->cachedBGLDepthMask = ~0u;
 		sh->cachedBGLDepth = nullptr;
+		if (sh->cachedUniformOnlyBG)
+		{
+			wgpuBindGroupRelease(sh->cachedUniformOnlyBG);
+			sh->cachedUniformOnlyBG = nullptr;
+		}
 		sh->prepared.clear();
 		sh->floatTexes.clear();
 		sh->dynUniforms.clear();
 		sh->hasFloatTex = false;
+		sh->hasTexOrSampler = false;
 		sh->allUniformsDyn = true;
 		sh->remappedUboMask = 0;
 		for (const auto& bg : shader->list_remappedUniformEntries_bufferGroups)
@@ -5313,6 +5516,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			pb.uboMaxSize = 0;
 			pb.relUnit = -1;
 			pb.pairedTexBi = -1;
+			pb.samplerIndex = -1;
 			if (b.kind == BindKind::Uniform || b.kind == BindKind::Storage)
 			{
 				if (sh->gsBindingBase && b.binding >= sh->gsBindingBase)
@@ -5336,6 +5540,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			}
 			else
 			{
+				sh->hasTexOrSampler = true;
 				bool isSampler = b.kind != BindKind::Texture;
 				uint32 texBinding = isSampler ? b.binding - SAMPLER_BINDING_OFFSET : b.binding;
 				sint32 rel = texBase >= 0 ? (sint32)texBinding - texBase : -1;
@@ -5351,6 +5556,14 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 				}
 				else
 				{
+					uint32 relU = pb.relUnit >= 0 ? (uint32)pb.relUnit : 0u;
+					uint32 stageSmpIdx = shader->textureUnitSamplerAssignment[relU];
+					if (stageSmpIdx != LATTE_DECOMPILER_SAMPLER_NONE)
+					{
+						uint32 fullIdx = stageSmpIdx + LatteDecompiler_getTextureSamplerBaseIndex(shader->shaderType);
+						if (fullIdx < 64)
+							pb.samplerIndex = (sint8)fullIdx;
+					}
 					for (size_t ti = 0; ti < sh->bindings.size(); ti++)
 					{
 						auto& t = sh->bindings[ti];
@@ -5460,6 +5673,30 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		}
 	}
 
+	WGPUBindGroup GetUniformOnlyBindGroup(WebGPUShader* sh, uint32 group, WGPUShaderStage visibility)
+	{
+		if (sh->cachedUniformOnlyBG)
+			return sh->cachedUniformOnlyBG;
+		WGPUBindGroupLayout bgl = GetBGL(sh, group, visibility, 0);
+		m_bgEntriesScratch.clear();
+		m_bgEntriesScratch.reserve(sh->prepared.size());
+		for (const auto& pb : sh->prepared)
+		{
+			WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+			e.binding = pb.binding;
+			e.buffer = m_uniformRing;
+			e.offset = 0;
+			e.size = UBO_BINDING_SIZE;
+			m_bgEntriesScratch.push_back(e);
+		}
+		WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		d.layout = bgl;
+		d.entryCount = m_bgEntriesScratch.size();
+		d.entries = m_bgEntriesScratch.data();
+		sh->cachedUniformOnlyBG = wgpuDeviceCreateBindGroup(m_device, &d);
+		return sh->cachedUniformOnlyBG;
+	}
+
 	std::vector<WGPUBindGroupEntry> m_bgEntriesScratch;
 	// Returns a borrowed WGPUBindGroup owned by m_bgCacheSlots (caller must NOT release it; CheckBindGroupCache runs once per draw before VS+PS)
 	WGPUBindGroup CreateStageBindGroup(LatteDecompilerShader* shader, WebGPUShader* sh, uint32 group, WGPUShaderStage visibility, uint32 depthMask, DynOffsets& dyn, bool* outHasFeedback = nullptr)
@@ -5470,33 +5707,100 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		if (!sh)
 			return nullptr;
 		PrepareShaderBindings(shader, sh, group);
-		struct ResolvedBind
-		{
-			uint32 binding;
-			uint32 off;
-			WGPUBuffer buf;
-			WGPUTextureView tv;
-			WGPUSampler smp;
-		};
-		ResolvedBind resolved[64];
-		uint32 nResolved = 0;
+		uint32 nonDynOff[16];
+		uint32 nonDynCount = 0;
 		uint32 texUnitBase = shader->shaderType == LatteConst::ShaderType::Vertex ? LATTE_CEMU_VS_TEX_UNIT_BASE : (shader->shaderType == LatteConst::ShaderType::Pixel ? LATTE_CEMU_PS_TEX_UNIT_BASE : LATTE_CEMU_GS_TEX_UNIT_BASE);
 		uint32 texRegBase = shader->shaderType == LatteConst::ShaderType::Vertex ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : (shader->shaderType == LatteConst::ShaderType::Pixel ? Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS : Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS);
 		WGPUBindGroupLayout bgl = GetBGL(sh, group, visibility, depthMask);
 		uint64 key = 0xcbf29ce484222325ull ^ (uint64)(uintptr_t)bgl;
 		auto mixk = [&](uint64 v) { key = (key ^ v) * 0x100000001b3ull; key ^= key >> 29; };
 		const bool anyDebug = s_anyDebugActive.load(std::memory_order_relaxed);
+		const bool hasSwz = m_hasSwizzle;
+		auto resolveTexView = [&](const WebGPUShader::PreparedBinding& pb, uint64& tvUidOut) -> WGPUTextureView {
+			WGPUTextureView tv = nullptr;
+			tvUidOut = 0;
+			const bool depthAsFloat = pb.bi < 32 && (depthMask & (1u << pb.bi));
+			LatteTextureView* view = pb.relUnit >= 0 ? m_boundTextures[pb.relUnit + texUnitBase] : nullptr;
+			if (view)
+			{
+				auto* bt = (WebGPUTexture*)view->baseTexture;
+				bool compatible = (pb.sampleType == WGPUTextureSampleType_Depth) == (bt->fi.kind == FormatInfo::Kind::Depth);
+				if (pb.sampleType == WGPUTextureSampleType_Sint)
+					compatible = bt->fi.kind == FormatInfo::Kind::Sint;
+				else if (pb.sampleType == WGPUTextureSampleType_Uint)
+					compatible = bt->fi.kind == FormatInfo::Kind::Uint;
+				else if (pb.sampleType == WGPUTextureSampleType_Float)
+					compatible = bt->fi.kind == FormatInfo::Kind::Float || (depthAsFloat && bt->fi.kind == FormatInfo::Kind::Depth);
+				bool isBoundDepth = depthAsFloat && m_boundFBO && m_boundFBO->depthBuffer.texture && m_boundFBO->depthBuffer.texture->baseTexture == view->baseTexture;
+				if (compatible && isBoundDepth)
+				{
+					if (outHasFeedback)
+						*outHasFeedback = true;
+					if (pb.viewDim == WGPUTextureViewDimension_2D)
+						tv = GetDepthReadCopy(view, &tvUidOut);
+				}
+				else if (compatible)
+				{
+					uint32 word4 = LatteGPUState.contextRegister[texRegBase + pb.relUnit * 7 + 4];
+					if (pb.viewDim == WGPUTextureViewDimension_1D && bt->hostDim == WGPUTextureDimension_2D)
+						tv = Get1DCopyView((WebGPUTextureView*)view, word4, &tvUidOut);
+					else if (!bt->fi.isDepth && IsBoundColorAttachment(bt) && SampledRangeOverlapsAttachment((WebGPUTextureView*)view, pb.viewDim))
+					{
+						if (outHasFeedback)
+							*outHasFeedback = true;
+						if (s_wgrProf) [[unlikely]]
+							m_feedbackByShader[{shader->baseHash, (uint32)shader->shaderType * 100 + (uint32)pb.relUnit}]++;
+						tv = ((WebGPUTextureView*)view)->GetSampleView(pb.viewDim, word4, GetFeedbackCopy(bt), &tvUidOut);
+					}
+					else if (!anyDebug) [[likely]]
+						tv = ((WebGPUTextureView*)view)->GetSampleViewFast(pb.viewDim, word4, hasSwz, &tvUidOut);
+					else
+						tv = ((WebGPUTextureView*)view)->GetSampleView(pb.viewDim, word4, nullptr, &tvUidOut);
+				}
+			}
+			if (tv && view && !depthAsFloat && pb.sampleType == WGPUTextureSampleType_Float && ((WebGPUTexture*)view->baseTexture)->isDepthOrUnfilterable) [[unlikely]]
+			{
+				auto* bt = (WebGPUTexture*)view->baseTexture;
+				if (m_loggedDummy.insert(0xBAD0000000000000ull ^ (shader->baseHash << 8) ^ pb.binding).second)
+					LogErr(fmt::format("unfilterable mismatch: shader {:016x} type {} binding {} bi {} mask {:x} tex {:08x} fmt {}", shader->baseHash, (int)shader->shaderType, pb.binding, pb.bi, depthMask, (uint32)bt->physAddress, (int)bt->fi.format));
+			}
+			if (anyDebug) [[unlikely]]
+			{
+				if (int df = s_debugFlags.load())
+				{
+					bool cube = pb.viewDim == WGPUTextureViewDimension_Cube || pb.viewDim == WGPUTextureViewDimension_CubeArray;
+					if (cube && view && (df & 8) && ((WebGPUTexture*)view->baseTexture)->fi.blockSize == 1)
+						tv = nullptr;
+					if (cube && view && (df & 16) && ((WebGPUTexture*)view->baseTexture)->fi.blockSize != 1)
+						tv = nullptr;
+					if (((df & 1) && cube) || ((df & 2) && pb.viewDim == WGPUTextureViewDimension_2DArray) || ((df & 4) && pb.viewDim == WGPUTextureViewDimension_2D && group == 1))
+						tv = nullptr;
+					if ((df & 0x40000000) && view && view->baseTexture->physAddress == s_debugNullTex.load())
+						tv = nullptr;
+				}
+			}
+			if (!tv) [[unlikely]]
+			{
+				m_skip[view ? 9 : 8]++;
+				if (view)
+				{
+					auto* bt = (WebGPUTexture*)view->baseTexture;
+					uint64 k = ((uint64)bt->fi.format << 32) | ((uint64)pb.sampleType << 16) | (uint64)pb.viewDim;
+					if (m_loggedDummy.insert(k).second)
+						LogErr(fmt::format("dummy texture: tex fmt {} kind {} dim {} {}x{} -> shader sampleType {} viewDim {}", (int)bt->fi.format, (int)bt->fi.kind, (int)bt->dim, bt->width, bt->height, (int)pb.sampleType, (int)pb.viewDim));
+				}
+				tv = GetDummyView(pb.sampleType, pb.viewDim, &tvUidOut);
+			}
+			return tv;
+		};
 		for (const auto& pb : sh->prepared)
 		{
-			WGPUBuffer buf = nullptr;
+			uint64 handleKey = 0;
 			uint32 boff = 0;
-			WGPUTextureView tv = nullptr;
-			uint64 tvUid = 0;
-			WGPUSampler smp = nullptr;
 			if (pb.kind == BindKind::Uniform || pb.kind == BindKind::Storage)
 			{
 				WgrScopedTimer _tu(m_tUni);
-				buf = m_uniformRing;
+				handleKey = (uint64)(uintptr_t)m_uniformRing;
 				sint32 off = -1;
 				if (pb.uboIndex == -2)
 				{
@@ -5512,86 +5816,24 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 					off = 0;
 				if (pb.isDyn)
 				{
-					boff = 0;
 					dyn.add(pb.binding, (uint32)off);
 				}
 				else
+				{
 					boff = (uint32)off; // over the dynamic offset limit: offset is part of the bind group
+					if (nonDynCount < 16)
+						nonDynOff[nonDynCount++] = boff;
+				}
 			}
 			else if (pb.kind == BindKind::Texture)
 			{
-				const bool depthAsFloat = pb.bi < 32 && (depthMask & (1u << pb.bi));
-				LatteTextureView* view = pb.relUnit >= 0 ? m_boundTextures[pb.relUnit + texUnitBase] : nullptr;
-				if (view)
-				{
-					auto* bt = (WebGPUTexture*)view->baseTexture;
-					bool compatible = (pb.sampleType == WGPUTextureSampleType_Depth) == (bt->fi.kind == FormatInfo::Kind::Depth);
-					if (pb.sampleType == WGPUTextureSampleType_Sint)
-						compatible = bt->fi.kind == FormatInfo::Kind::Sint;
-					else if (pb.sampleType == WGPUTextureSampleType_Uint)
-						compatible = bt->fi.kind == FormatInfo::Kind::Uint;
-					else if (pb.sampleType == WGPUTextureSampleType_Float)
-						compatible = bt->fi.kind == FormatInfo::Kind::Float || (depthAsFloat && bt->fi.kind == FormatInfo::Kind::Depth);
-					bool isBoundDepth = depthAsFloat && m_boundFBO && m_boundFBO->depthBuffer.texture && m_boundFBO->depthBuffer.texture->baseTexture == view->baseTexture;
-					if (compatible && isBoundDepth)
-					{
-						if (outHasFeedback)
-							*outHasFeedback = true;
-						if (pb.viewDim == WGPUTextureViewDimension_2D)
-							tv = GetDepthReadCopy(view, &tvUid);
-					}
-					else if (compatible)
-					{
-						uint32 word4 = LatteGPUState.contextRegister[texRegBase + pb.relUnit * 7 + 4];
-						if (pb.viewDim == WGPUTextureViewDimension_1D && bt->hostDim == WGPUTextureDimension_2D)
-							tv = Get1DCopyView((WebGPUTextureView*)view, word4, &tvUid);
-						else if (!bt->fi.isDepth && IsBoundColorAttachment(bt) && SampledRangeOverlapsAttachment((WebGPUTextureView*)view, pb.viewDim))
-						{
-							if (outHasFeedback)
-								*outHasFeedback = true;
-							if (s_wgrProf) [[unlikely]]
-								m_feedbackByShader[{shader->baseHash, (uint32)shader->shaderType * 100 + (uint32)pb.relUnit}]++;
-							tv = ((WebGPUTextureView*)view)->GetSampleView(pb.viewDim, word4, GetFeedbackCopy(bt), &tvUid);
-						}
-						else
-							tv = ((WebGPUTextureView*)view)->GetSampleView(pb.viewDim, word4, nullptr, &tvUid);
-					}
-				}
-				if (tv && view && !depthAsFloat && pb.sampleType == WGPUTextureSampleType_Float && ((WebGPUTexture*)view->baseTexture)->isDepthOrUnfilterable) [[unlikely]]
-				{
-					auto* bt = (WebGPUTexture*)view->baseTexture;
-					if (m_loggedDummy.insert(0xBAD0000000000000ull ^ (shader->baseHash << 8) ^ pb.binding).second)
-						LogErr(fmt::format("unfilterable mismatch: shader {:016x} type {} binding {} bi {} mask {:x} tex {:08x} fmt {}", shader->baseHash, (int)shader->shaderType, pb.binding, pb.bi, depthMask, (uint32)bt->physAddress, (int)bt->fi.format));
-				}
-				if (anyDebug) [[unlikely]]
-				{
-					if (int df = s_debugFlags.load())
-					{
-						bool cube = pb.viewDim == WGPUTextureViewDimension_Cube || pb.viewDim == WGPUTextureViewDimension_CubeArray;
-						if (cube && view && (df & 8) && ((WebGPUTexture*)view->baseTexture)->fi.blockSize == 1)
-							tv = nullptr;
-						if (cube && view && (df & 16) && ((WebGPUTexture*)view->baseTexture)->fi.blockSize != 1)
-							tv = nullptr;
-						if (((df & 1) && cube) || ((df & 2) && pb.viewDim == WGPUTextureViewDimension_2DArray) || ((df & 4) && pb.viewDim == WGPUTextureViewDimension_2D && group == 1))
-							tv = nullptr;
-						if ((df & 0x40000000) && view && view->baseTexture->physAddress == s_debugNullTex.load())
-							tv = nullptr;
-					}
-				}
-				if (!tv) [[unlikely]]
-				{
-					m_skip[view ? 9 : 8]++;
-					if (view)
-					{
-						auto* bt = (WebGPUTexture*)view->baseTexture;
-						uint64 k = ((uint64)bt->fi.format << 32) | ((uint64)pb.sampleType << 16) | (uint64)pb.viewDim;
-						if (m_loggedDummy.insert(k).second)
-							LogErr(fmt::format("dummy texture: tex fmt {} kind {} dim {} {}x{} -> shader sampleType {} viewDim {}", (int)bt->fi.format, (int)bt->fi.kind, (int)bt->dim, bt->width, bt->height, (int)pb.sampleType, (int)pb.viewDim));
-					}
-					tv = GetDummyView(pb.sampleType, pb.viewDim, &tvUid);
-				}
+				uint64 tvUid = 0;
+				WGPUTextureView tv = resolveTexView(pb, tvUid);
+				handleKey = tvUid;
 				if (m_trace) [[unlikely]]
 				{
+					LatteTextureView* view = pb.relUnit >= 0 ? m_boundTextures[pb.relUnit + texUnitBase] : nullptr;
+					const bool depthAsFloat = pb.bi < 32 && (depthMask & (1u << pb.bi));
 					if (view)
 					{
 						auto* bt = (WebGPUTexture*)view->baseTexture;
@@ -5612,17 +5854,28 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			}
 			else
 			{
-				LatteTextureView* view = pb.relUnit >= 0 ? m_boundTextures[pb.relUnit + texUnitBase] : nullptr;
-				bool comparison = pb.kind == BindKind::SamplerComparison;
-				bool nonFiltering = pb.pairedTexBi >= 0 && (pb.pairedNonFilter || (depthMask & (1u << pb.pairedTexBi)) != 0);
-				smp = GetSampler(shader, pb.relUnit >= 0 ? (uint32)pb.relUnit : 0u, view ? (WebGPUTexture*)view->baseTexture : nullptr, comparison, nonFiltering);
+				const bool comparison = pb.kind == BindKind::SamplerComparison;
+				const bool nonFiltering = pb.pairedTexBi >= 0 && (pb.pairedNonFilter || (depthMask & (1u << pb.pairedTexBi)) != 0);
+				WGPUSampler smp = nullptr;
+				if (!anyDebug && pb.samplerIndex >= 0) [[likely]]
+				{
+					const uint32 flagIdx = (comparison ? 2u : 0u) | (nonFiltering ? 1u : 0u);
+					const _LatteRegisterSetSampler* sw = LatteGPUState.contextNew.SQ_TEX_SAMPLER + pb.samplerIndex;
+					const auto& ce = m_samplerRegCache[(uint32)pb.samplerIndex][flagIdx];
+					if (ce.sampler && ce.w0 == sw->WORD0.getRawValue() && ce.w1 == sw->WORD1.getRawValue()) [[likely]]
+						smp = ce.sampler;
+				}
+				if (!smp) [[unlikely]]
+				{
+					LatteTextureView* view = pb.relUnit >= 0 ? m_boundTextures[pb.relUnit + texUnitBase] : nullptr;
+					smp = GetSampler(shader, pb.relUnit >= 0 ? (uint32)pb.relUnit : 0u, view ? (WebGPUTexture*)view->baseTexture : nullptr, comparison, nonFiltering);
+				}
+				handleKey = (uint64)(uintptr_t)smp;
 			}
 			mixk(pb.binding);
-			mixk((uint64)(uintptr_t)buf ^ tvUid ^ (uint64)(uintptr_t)smp);
+			mixk(handleKey);
 			if (boff)
 				mixk(boff);
-			if (nResolved < 64)
-				resolved[nResolved++] = {pb.binding, boff, buf, tv, smp};
 		}
 		if (key == 0)
 			key = 1;
@@ -5649,23 +5902,33 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			}
 			slotIdx = (slotIdx + 1) & (BG_CACHE_CAP - 1);
 		}
+		// Cold path (~0.3% cache miss): build WGPUBindGroupEntry list from already-cached views/samplers
 		m_bgMisses++;
 		m_bgEntriesScratch.clear();
-		m_bgEntriesScratch.reserve(nResolved);
-		for (uint32 i = 0; i < nResolved; i++)
+		m_bgEntriesScratch.reserve(sh->prepared.size());
+		uint32 nonDynIdx = 0;
+		for (const auto& pb : sh->prepared)
 		{
 			WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-			e.binding = resolved[i].binding;
-			if (resolved[i].buf)
+			e.binding = pb.binding;
+			if (pb.kind == BindKind::Uniform || pb.kind == BindKind::Storage)
 			{
-				e.buffer = resolved[i].buf;
-				e.offset = resolved[i].off;
+				e.buffer = m_uniformRing;
+				e.offset = pb.isDyn ? 0u : (nonDynIdx < nonDynCount ? nonDynOff[nonDynIdx++] : 0u);
 				e.size = UBO_BINDING_SIZE;
 			}
-			else if (resolved[i].tv)
-				e.textureView = resolved[i].tv;
+			else if (pb.kind == BindKind::Texture)
+			{
+				uint64 dummyUid = 0;
+				e.textureView = resolveTexView(pb, dummyUid);
+			}
 			else
-				e.sampler = resolved[i].smp;
+			{
+				LatteTextureView* view = pb.relUnit >= 0 ? m_boundTextures[pb.relUnit + texUnitBase] : nullptr;
+				bool comparison = pb.kind == BindKind::SamplerComparison;
+				bool nonFiltering = pb.pairedTexBi >= 0 && (pb.pairedNonFilter || (depthMask & (1u << pb.pairedTexBi)) != 0);
+				e.sampler = GetSampler(shader, pb.relUnit >= 0 ? (uint32)pb.relUnit : 0u, view ? (WebGPUTexture*)view->baseTexture : nullptr, comparison, nonFiltering);
+			}
 			m_bgEntriesScratch.push_back(e);
 		}
 		WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -6969,6 +7232,33 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 					}
 				}
 			}
+			// Permanent direct-BG fast path for texture-less all-dynamic-uniform shaders (95%+ of VS, bypasses hash/BG cache even across sequences)
+			PrepareShaderBindings(shader, sh, group);
+			if (!sh->hasTexOrSampler && sh->allUniformsDyn && !anyDebug && !m_trace && !fusedVS)
+			{
+				WGPUBindGroup bg = GetUniformOnlyBindGroup(sh, group, vis);
+				outDyn.count = (uint32)sh->dynUniforms.size();
+				{
+					WgrScopedTimer _tu(m_tUni);
+					for (const auto& ds : sh->dynUniforms)
+					{
+						sint32 off = (ds.uboIndex == -1) ? UploadUniformVars(shader)
+						                                 : UploadUniformBuffer(shader, (uint32)ds.uboIndex, ds.uboMaxSize);
+						outDyn.binding[ds.dynPos] = ds.binding;
+						outDyn.offset[ds.dynPos] = off < 0 ? 0u : (uint32)off;
+					}
+				}
+				if (!isXfb)
+				{
+					m_seqBg[group] = bg;
+					m_seqDyn[group] = outDyn;
+					m_seqBgHasFeedback[group] = false;
+					m_seqBgValid[group] = (bg != nullptr);
+					m_seqShader[group] = sh;
+				}
+				m_bgHits++;
+				return bg;
+			}
 			bool hasFbk = false;
 			WGPUBindGroup bg = CreateStageBindGroup(shader, sh, group, vis, dMask, outDyn, &hasFbk);
 			if (!isXfb && !fusedVS)
@@ -7008,10 +7298,12 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 					((WebGPUTexture*)m_boundFBO->colorBuffer[i].texture->baseTexture)->contentGen++;
 		}
 		auto beginPass = [&]() {
+			double tbp0 = WgrNow();
 			if (isXfb)
 				BeginXfbPass();
 			else
 				BeginPassForFBO(m_boundFBO);
+			m_tVtxBeginPass += WgrNow() - tbp0;
 		};
 		if (isXfb)
 			LatteStreamout_PrepareDrawcall(count, instanceCount);
@@ -7194,6 +7486,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			}
 			if (bytes > VERTEX_RING_SIZE)
 				continue;
+			m_vtxRepackCount++;
 			uint32 off = AlignUp(m_vertexRingPos, 4);
 			if (off + bytes > VERTEX_RING_SIZE)
 			{
@@ -7493,7 +7786,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 
 	void OccBeginInCurrentPass(WebGPUQuery* q)
 	{
-		if (!q || !m_pass || !m_passOccBatch || m_occOpenInPass)
+		if (!q || !HasPass() || !m_passOccBatch || m_occOpenInPass)
 			return;
 		if (m_passOccBatch->used >= OCC_BATCH_CAP)
 		{
@@ -7502,9 +7795,10 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			Submit();
 			return;
 		}
-		FlushPassCmds();
 		uint32 slot = m_passOccBatch->used++;
-		wgpuRenderPassEncoderBeginOcclusionQuery(m_pass, slot);
+		EnsurePassCmdSpace(2);
+		m_passCmdBuf[m_passCmdCount++] = 11u;
+		m_passCmdBuf[m_passCmdCount++] = slot;
 		m_occOpenInPass = true;
 		m_passOccBatch->refCount++;
 		q->spans.push_back({m_passOccBatch, slot});
@@ -7512,10 +7806,10 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 
 	void OccEndInCurrentPass()
 	{
-		if (!m_pass || !m_occOpenInPass)
+		if (!HasPass() || !m_occOpenInPass)
 			return;
-		FlushPassCmds();
-		wgpuRenderPassEncoderEndOcclusionQuery(m_pass);
+		EnsurePassCmdSpace(1);
+		m_passCmdBuf[m_passCmdCount++] = 12u;
 		m_occOpenInPass = false;
 	}
 
@@ -7650,7 +7944,7 @@ void WebGPUQuery::begin()
 		return;
 	active = true;
 	s_wgr->m_activeOccQuery = this;
-	if (s_wgr->m_pass)
+	if (s_wgr->HasPass())
 	{
 		if (s_wgr->m_passOccBatch)
 			s_wgr->OccBeginInCurrentPass(this);

@@ -86,10 +86,10 @@ index 2d38e72..51f7bca 100644
  		newValue &= ~2;
  		hCPU->sprExtended.dmaL = newValue;
 diff --git a/src/Cafe/HW/Espresso/PPCState.h b/src/Cafe/HW/Espresso/PPCState.h
-index 5b702cb..39e9878 100644
+index 5b702cb..cd9f70b 100644
 --- a/src/Cafe/HW/Espresso/PPCState.h
 +++ b/src/Cafe/HW/Espresso/PPCState.h
-@@ -104,6 +104,11 @@ struct PPCInterpreter_t
+@@ -104,6 +104,12 @@ struct PPCInterpreter_t
  
  	// extra variables for recompiler
  	void* rspTemp;
@@ -97,6 +97,7 @@ index 5b702cb..39e9878 100644
 +	uint32 webCurThreadMptr;
 +	uint32 webCurThreadMptrBE;
 +	uint32 webCallDepth;
++	uint32 webYieldSysCheck;
 +#endif
  };
  
@@ -120,10 +121,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..690aeb9
+index 0000000..08fcd54
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,4701 @@
+@@ -0,0 +1,5059 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -131,12 +132,16 @@ index 0000000..690aeb9
 +#include "Cafe/HW/Espresso/Recompiler/IML/IML.h"
 +#include "Cafe/HW/MMU/MMU.h"
 +#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
++#include "Cafe/OS/libs/coreinit/coreinit_MessageQueue.h"
 +#include "Cafe/OS/libs/gx2/GX2_Command.h"
 +#include "Cafe/HW/Latte/Core/LattePM4.h"
++#include "Cafe/HW/Latte/ISA/RegDefines.h"
 +#include "BackendWasm.h"
 +#include <emscripten.h>
 +#include <mutex>
 +#include <algorithm>
++
++extern std::atomic<bool> g_webHotSteady;
 +
 +// ---------------------------------------------------------------------------------------------------- runtime
 +
@@ -410,36 +415,40 @@ index 0000000..690aeb9
 +		}
 +		if (hCPU->remainingCycles <= 0)
 +		{
-+			const uint32 coreId = hCPU->spr.UPIR & 3u;
-+			const uint32 lr = hCPU->spr.LR & ~3u;
-+			uint32 hb = s_hotSlotBegin.load(std::memory_order_relaxed);
-+			uint32 he = s_hotSlotEnd.load(std::memory_order_relaxed);
-+			if (hb)
++			static thread_local uint32 t_hotSampleSkip = 0;
++			if (!g_webHotSteady.load(std::memory_order_relaxed) || (++t_hotSampleSkip & 3u) == 0u)
 +			{
-+				auto recordCov = [&](uint32 addr) {
-+					if (addr >= MEMORY_CODEAREA_ADDR && addr < PPC_REC_CODE_AREA_END)
-+					{
-+						uint32 curSlot = (uint32)(uintptr_t)ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[addr / 4];
-+						bool isHot = (curSlot >= hb && curSlot < he);
-+						if (isHot)
-+							s_hotHits.fetch_add(1, std::memory_order_relaxed);
-+						else
-+							s_coldHits.fetch_add(1, std::memory_order_relaxed);
-+						if (coreId == 1)
++				const uint32 coreId = hCPU->spr.UPIR & 3u;
++				const uint32 lr = hCPU->spr.LR & ~3u;
++				uint32 hb = s_hotSlotBegin.load(std::memory_order_relaxed);
++				uint32 he = s_hotSlotEnd.load(std::memory_order_relaxed);
++				if (hb)
++				{
++					auto recordCov = [&](uint32 addr) {
++						if (addr >= MEMORY_CODEAREA_ADDR && addr < PPC_REC_CODE_AREA_END)
 +						{
++							uint32 curSlot = (uint32)(uintptr_t)ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[addr / 4];
++							bool isHot = (curSlot >= hb && curSlot < he);
 +							if (isHot)
-+								s_hotHitsC1.fetch_add(1, std::memory_order_relaxed);
++								s_hotHits.fetch_add(1, std::memory_order_relaxed);
 +							else
-+								s_coldHitsC1.fetch_add(1, std::memory_order_relaxed);
++								s_coldHits.fetch_add(1, std::memory_order_relaxed);
++							if (coreId == 1)
++							{
++								if (isHot)
++									s_hotHitsC1.fetch_add(1, std::memory_order_relaxed);
++								else
++									s_coldHitsC1.fetch_add(1, std::memory_order_relaxed);
++							}
 +						}
-+					}
-+				};
-+				recordCov(ip);
-+				recordCov(lr);
++					};
++					recordCov(ip);
++					recordCov(lr);
++				}
++				const uint32 coreTag = coreId << 30;
++				WasmJit_RecordHotSample(ip | coreTag);
++				WasmJit_RecordHotSample(lr | coreTag);
 +			}
-+			const uint32 coreTag = coreId << 30;
-+			WasmJit_RecordHotSample(ip | coreTag);
-+			WasmJit_RecordHotSample(lr | coreTag);
 +			break;
 +		}
 +		if (ip >= PPC_REC_CODE_AREA_END)
@@ -2221,51 +2230,71 @@ index 0000000..690aeb9
 +				}
 +				if (strcmp(hleName, "coreinit.OSYieldThread") == 0 && coreinit::__CemuIsMulticoreMode())
 +				{
-+					// Pure-Wasm lock-free fast path for Core 0 & Core 2 spinning threads (e.g. BotW RadarMgr ~150k yields/s)
++					// Pure-Wasm lock-free fast path for spinning threads on all 3 cores (Core 1 falls through every 64th call for __OSCheckSystemEvents)
 +					static_assert(sizeof(coreinit::g_coreRunQueueMinPrio[0]) == 4);
 +					static_assert(offsetof(OSThread_t, suspendCounter) == 0x328);
 +					static_assert(offsetof(OSThread_t, effectivePriority) == 0x32C);
 +					static_assert(offsetof(OSThread_t, requestFlags) == 0x5D8);
-+					const uint32 core = lTiBase + 0, thr = lTiBase + 1;
++					const uint32 core = lTiBase + 0, thr = lTiBase + 1, allowFast = lTiBase + 2;
 +					hcpuLoad32(offsetof(PPCInterpreter_t, spr.UPIR));
 +					ltee(core);
-+					i32c(1);
-+					op(OP_I32_NE);
-+					lget(core);
 +					i32cu(3);
 +					op(OP_I32_LT_U);
-+					op(OP_I32_AND);
 +					blockStart(OP_IF, T_VOID);
 +					{
-+						hcpuLoad32(offsetof(PPCInterpreter_t, webCurThreadMptr));
-+						ltee(thr);
++						i32c(1);
++						lset(allowFast);
++						lget(core);
++						i32c(1);
++						op(OP_I32_EQ);
 +						blockStart(OP_IF, T_VOID);
 +						{
-+							lget(thr);
-+							i32cu(memBase);
++							lget(L_HCPU);
++							hcpuLoad32(offsetof(PPCInterpreter_t, webYieldSysCheck));
++							i32c(1);
 +							op(OP_I32_ADD);
++							ltee(allowFast);
++							mem(OP_I32_STORE, 2, offsetof(PPCInterpreter_t, webYieldSysCheck));
++							lget(allowFast);
++							i32c(63);
++							op(OP_I32_AND);
++							lset(allowFast);
++						}
++						end();
++						lget(allowFast);
++						blockStart(OP_IF, T_VOID);
++						{
++							hcpuLoad32(offsetof(PPCInterpreter_t, webCurThreadMptr));
 +							ltee(thr);
-+							mem(OP_I32_LOAD, 2, offsetof(OSThread_t, requestFlags));
-+							op(OP_I32_EQZ);
-+							lget(thr);
-+							mem(OP_I32_LOAD, 2, offsetof(OSThread_t, suspendCounter));
-+							op(OP_I32_EQZ);
-+							op(OP_I32_AND);
-+							lget(core);
-+							i32c(2);
-+							op(OP_I32_SHL);
-+							c.u8(0xFE);
-+							c.uleb(0x10); // i32.atomic.load
-+							c.uleb(2);
-+							c.uleb((uint32)(uintptr_t)&coreinit::g_coreRunQueueMinPrio[0]);
-+							lget(thr);
-+							mem(OP_I32_LOAD, 2, offsetof(OSThread_t, effectivePriority));
-+							bswap32();
-+							op(OP_I32_GT_S);
-+							op(OP_I32_AND);
 +							blockStart(OP_IF, T_VOID);
 +							{
-+								emitFastReturn(false);
++								lget(thr);
++								i32cu(memBase);
++								op(OP_I32_ADD);
++								ltee(thr);
++								mem(OP_I32_LOAD, 2, offsetof(OSThread_t, requestFlags));
++								op(OP_I32_EQZ);
++								lget(thr);
++								mem(OP_I32_LOAD, 2, offsetof(OSThread_t, suspendCounter));
++								op(OP_I32_EQZ);
++								op(OP_I32_AND);
++								lget(core);
++								i32c(2);
++								op(OP_I32_SHL);
++								c.u8(0xFE);
++								c.uleb(0x10); // i32.atomic.load
++								c.uleb(2);
++								c.uleb((uint32)(uintptr_t)&coreinit::g_coreRunQueueMinPrio[0]);
++								lget(thr);
++								mem(OP_I32_LOAD, 2, offsetof(OSThread_t, effectivePriority));
++								bswap32();
++								op(OP_I32_GT_S);
++								op(OP_I32_AND);
++								blockStart(OP_IF, T_VOID);
++								{
++									emitFastReturn(false);
++								}
++								end();
 +							}
 +							end();
 +						}
@@ -3158,6 +3187,336 @@ index 0000000..690aeb9
 +					i32cu((uint32)(uintptr_t)&WebInline_GX2SetBlendControlRegSlow);
 +					c.u8(OP_CALL_INDIRECT);
 +					c.uleb(TypeIndex({{T_I32, T_I32}, {}}));
++					c.uleb(0);
++					reloadCyc();
++				}
++				end();
++			}
++			end();
++			return true;
++		}
++		if (ci.callAddress == (uintptr_t)&WebInline_OSPeekMessageSlow && ci.regParam0.IsValid() && ci.regParam1.IsValid() && ci.regReturn.IsValid())
++		{
++			static_assert(offsetof(coreinit::OSMessageQueue, usedCount) == 0x38);
++			const uint32 q = lTiBase + 0, needSlow = lTiBase + 1, res = lTiBase + 2;
++			i32c(0);
++			lset(res);
++			i32c(1);
++			lset(needSlow);
++			lget(gpr(ci.regParam0));
++			ltee(q);
++			i32c(0);
++			op(OP_I32_NE);
++			lget(q);
++			i32c(3);
++			op(OP_I32_AND);
++			op(OP_I32_EQZ);
++			op(OP_I32_AND);
++			blockStart(OP_IF, T_VOID);
++			{
++				lget(q);
++				i32cu(memBase + (uint32)offsetof(coreinit::OSMessageQueue, usedCount));
++				op(OP_I32_ADD);
++				c.u8(0xFE);
++				c.uleb(0x10); // i32.atomic.load
++				c.uleb(2);
++				c.uleb(0);
++				lset(needSlow);
++			}
++			end();
++			lget(needSlow);
++			blockStart(OP_IF, T_VOID);
++			{
++				flushCyc();
++				lget(L_HCPU);
++				lget(gpr(ci.regParam0));
++				lget(gpr(ci.regParam1));
++				i32cu((uint32)(uintptr_t)&WebInline_OSPeekMessageSlow);
++				c.u8(OP_CALL_INDIRECT);
++				c.uleb(TypeIndex({{T_I32, T_I32, T_I32}, {T_I32}}));
++				c.uleb(0);
++				lset(res);
++				reloadCyc();
++			}
++			end();
++			lget(res);
++			lset(gpr(ci.regReturn));
++			return true;
++		}
++		if (ci.callAddress == (uintptr_t)&WebInline_OSReceiveMessageSlow && ci.regParam0.IsValid() && ci.regParam1.IsValid() && ci.regParam2.IsValid() && ci.regReturn.IsValid())
++		{
++			static_assert(offsetof(coreinit::OSMessageQueue, usedCount) == 0x38);
++			const uint32 q = lTiBase + 0, needSlow = lTiBase + 1, res = lTiBase + 2;
++			i32c(0);
++			lset(res);
++			i32c(1);
++			lset(needSlow);
++			lget(gpr(ci.regParam2));
++			i32c(1);
++			op(OP_I32_AND);
++			op(OP_I32_EQZ); // (flags & OS_MESSAGE_BLOCK) == 0
++			lget(gpr(ci.regParam0));
++			ltee(q);
++			i32c(0);
++			op(OP_I32_NE);
++			op(OP_I32_AND);
++			lget(q);
++			i32c(3);
++			op(OP_I32_AND);
++			op(OP_I32_EQZ);
++			op(OP_I32_AND);
++			lget(q);
++			i32c(0);
++			mem(OP_I32_LOAD, 2, (uint32)(uintptr_t)&coreinit::g_webSystemMessageQueueMptr);
++			op(OP_I32_NE);
++			op(OP_I32_AND);
++			blockStart(OP_IF, T_VOID);
++			{
++				lget(q);
++				i32cu(memBase + (uint32)offsetof(coreinit::OSMessageQueue, usedCount));
++				op(OP_I32_ADD);
++				c.u8(0xFE);
++				c.uleb(0x10); // i32.atomic.load
++				c.uleb(2);
++				c.uleb(0);
++				lset(needSlow);
++			}
++			end();
++			lget(needSlow);
++			blockStart(OP_IF, T_VOID);
++			{
++				flushCyc();
++				lget(L_HCPU);
++				lget(gpr(ci.regParam0));
++				lget(gpr(ci.regParam1));
++				lget(gpr(ci.regParam2));
++				i32cu((uint32)(uintptr_t)&WebInline_OSReceiveMessageSlow);
++				c.u8(OP_CALL_INDIRECT);
++				c.uleb(TypeIndex({{T_I32, T_I32, T_I32, T_I32}, {T_I32}}));
++				c.uleb(0);
++				lset(res);
++				reloadCyc();
++			}
++			end();
++			lget(res);
++			lset(gpr(ci.regReturn));
++			return true;
++		}
++		if (ci.callAddress == (uintptr_t)&WebInline_OSGetSemaphoreCountSlow && ci.regParam0.IsValid() && ci.regReturn.IsValid())
++		{
++			static_assert(offsetof(coreinit::OSSemaphore, count) == 0x0C);
++			const uint32 s = lTiBase + 0, res = lTiBase + 1;
++			lget(gpr(ci.regParam0));
++			ltee(s);
++			i32c(0);
++			op(OP_I32_NE);
++			lget(s);
++			i32c(3);
++			op(OP_I32_AND);
++			op(OP_I32_EQZ);
++			op(OP_I32_AND);
++			blockStart(OP_IF, T_VOID);
++			{
++				lget(s);
++				i32cu(memBase + (uint32)offsetof(coreinit::OSSemaphore, count));
++				op(OP_I32_ADD);
++				c.u8(0xFE);
++				c.uleb(0x10); // i32.atomic.load
++				c.uleb(2);
++				c.uleb(0);
++				bswap32();
++				lset(res);
++			}
++			op(OP_ELSE);
++			{
++				lget(s);
++				i32cu((uint32)(uintptr_t)&WebInline_OSGetSemaphoreCountSlow);
++				c.u8(OP_CALL_INDIRECT);
++				c.uleb(TypeIndex({{T_I32}, {T_I32}}));
++				c.uleb(0);
++				lset(res);
++			}
++			end();
++			lget(res);
++			lset(gpr(ci.regReturn));
++			return true;
++		}
++		if ((ci.callAddress == (uintptr_t)&WebInline_GX2SetVertexUniformBlockSlow ||
++			 ci.callAddress == (uintptr_t)&WebInline_GX2SetPixelUniformBlockSlow) &&
++			ci.regParam0.IsValid() && ci.regParam1.IsValid() && ci.regParam2.IsValid())
++		{
++			const bool isVs = (ci.callAddress == (uintptr_t)&WebInline_GX2SetVertexUniformBlockSlow);
++			const uint32 regBase = isVs ? (mmSQ_VTX_UNIFORM_BLOCK_START - mmSQ_TEX_RESOURCE_WORD0)
++			                            : (mmSQ_PS_UNIFORM_BLOCK_START - mmSQ_TEX_RESOURCE_WORD0);
++			const uint32 cb = lTiBase + 0, wp = lTiBase + 1;
++			hcpuLoad32(offsetof(PPCInterpreter_t, spr.UPIR));
++			i32cu((uint32)sizeof(GX2::GX2PerCoreCBState));
++			op(OP_I32_MUL);
++			i32cu((uint32)(uintptr_t)&GX2::s_perCoreCBState[0]);
++			op(OP_I32_ADD);
++			ltee(cb);
++			mem(OP_I32_LOAD, 2, offsetof(GX2::GX2PerCoreCBState, currentWritePtr));
++			ltee(wp);
++			blockStart(OP_IF, T_VOID);
++			{
++				lget(wp);
++				lget(cb);
++				mem(OP_I32_LOAD, 2, offsetof(GX2::GX2PerCoreCBState, bufferPtr));
++				op(OP_I32_SUB);
++				i32c(2);
++				op(OP_I32_SHR_U);
++				i32c(9);
++				op(OP_I32_ADD);
++				lget(cb);
++				mem(OP_I32_LOAD, 2, offsetof(GX2::GX2PerCoreCBState, bufferSizeInU32s));
++				op(0x4D); // i32.le_u
++				blockStart(OP_IF, T_VOID);
++				{
++					lget(wp);
++					i32cu(_swapEndianU32(pm4HeaderType3(IT_SET_RESOURCE, 8)));
++					mem(OP_I32_STORE, 2, 0);
++					lget(wp);
++					lget(gpr(ci.regParam0));
++					i32c(7);
++					op(OP_I32_MUL);
++					i32cu(regBase);
++					op(OP_I32_ADD);
++					bswap32();
++					mem(OP_I32_STORE, 2, 4);
++					lget(wp);
++					lget(gpr(ci.regParam2)); // addr (virtualToPhysical is 1:1)
++					bswap32();
++					mem(OP_I32_STORE, 2, 8);
++					lget(wp);
++					lget(gpr(ci.regParam1)); // size
++					i32c(1);
++					op(OP_I32_SUB);
++					bswap32();
++					mem(OP_I32_STORE, 2, 12);
++					lget(wp);
++					i32c(0);
++					mem(OP_I32_STORE, 2, 16);
++					lget(wp);
++					i32cu(_swapEndianU32(1u));
++					mem(OP_I32_STORE, 2, 20);
++					lget(wp);
++					i32c(0);
++					mem(OP_I32_STORE, 2, 24);
++					lget(wp);
++					i32c(0);
++					mem(OP_I32_STORE, 2, 28);
++					lget(wp);
++					i32cu(_swapEndianU32(0xC0000000u));
++					mem(OP_I32_STORE, 2, 32);
++					lget(cb);
++					lget(wp);
++					i32c(36);
++					op(OP_I32_ADD);
++					mem(OP_I32_STORE, 2, offsetof(GX2::GX2PerCoreCBState, currentWritePtr));
++				}
++				op(OP_ELSE);
++				{
++					flushCyc();
++					lget(L_HCPU);
++					lget(gpr(ci.regParam0));
++					lget(gpr(ci.regParam1));
++					lget(gpr(ci.regParam2));
++					i32cu((uint32)ci.callAddress);
++					c.u8(OP_CALL_INDIRECT);
++					c.uleb(TypeIndex({{T_I32, T_I32, T_I32, T_I32}, {}}));
++					c.uleb(0);
++					reloadCyc();
++				}
++				end();
++			}
++			end();
++			return true;
++		}
++		if (ci.callAddress == (uintptr_t)&WebInline_GX2SetAttribBufferSlow &&
++			ci.regParam0.IsValid() && ci.regParam1.IsValid() && ci.regParam2.IsValid() && ci.regParam3.IsValid())
++		{
++			const uint32 cb = lTiBase + 0, wp = lTiBase + 1;
++			hcpuLoad32(offsetof(PPCInterpreter_t, spr.UPIR));
++			i32cu((uint32)sizeof(GX2::GX2PerCoreCBState));
++			op(OP_I32_MUL);
++			i32cu((uint32)(uintptr_t)&GX2::s_perCoreCBState[0]);
++			op(OP_I32_ADD);
++			ltee(cb);
++			mem(OP_I32_LOAD, 2, offsetof(GX2::GX2PerCoreCBState, currentWritePtr));
++			ltee(wp);
++			blockStart(OP_IF, T_VOID);
++			{
++				lget(wp);
++				lget(cb);
++				mem(OP_I32_LOAD, 2, offsetof(GX2::GX2PerCoreCBState, bufferPtr));
++				op(OP_I32_SUB);
++				i32c(2);
++				op(OP_I32_SHR_U);
++				i32c(9);
++				op(OP_I32_ADD);
++				lget(cb);
++				mem(OP_I32_LOAD, 2, offsetof(GX2::GX2PerCoreCBState, bufferSizeInU32s));
++				op(0x4D); // i32.le_u
++				blockStart(OP_IF, T_VOID);
++				{
++					lget(wp);
++					i32cu(_swapEndianU32(pm4HeaderType3(IT_SET_RESOURCE, 8)));
++					mem(OP_I32_STORE, 2, 0);
++					lget(wp);
++					lget(gpr(ci.regParam0));
++					i32c(7);
++					op(OP_I32_MUL);
++					i32cu(0x8C0u);
++					op(OP_I32_ADD);
++					bswap32();
++					mem(OP_I32_STORE, 2, 4);
++					lget(wp);
++					lget(gpr(ci.regParam3)); // addr
++					bswap32();
++					mem(OP_I32_STORE, 2, 8);
++					lget(wp);
++					lget(gpr(ci.regParam1)); // size
++					i32c(1);
++					op(OP_I32_SUB);
++					bswap32();
++					mem(OP_I32_STORE, 2, 12);
++					lget(wp);
++					lget(gpr(ci.regParam2)); // stride
++					i32cu(0xFFFFu);
++					op(OP_I32_AND);
++					i32c(11);
++					op(OP_I32_SHL);
++					bswap32();
++					mem(OP_I32_STORE, 2, 16);
++					lget(wp);
++					i32c(0);
++					mem(OP_I32_STORE, 2, 20);
++					lget(wp);
++					i32c(0);
++					mem(OP_I32_STORE, 2, 24);
++					lget(wp);
++					i32c(0);
++					mem(OP_I32_STORE, 2, 28);
++					lget(wp);
++					i32cu(_swapEndianU32(0xC0000000u));
++					mem(OP_I32_STORE, 2, 32);
++					lget(cb);
++					lget(wp);
++					i32c(36);
++					op(OP_I32_ADD);
++					mem(OP_I32_STORE, 2, offsetof(GX2::GX2PerCoreCBState, currentWritePtr));
++				}
++				op(OP_ELSE);
++				{
++					flushCyc();
++					lget(L_HCPU);
++					lget(gpr(ci.regParam0));
++					lget(gpr(ci.regParam1));
++					lget(gpr(ci.regParam2));
++					lget(gpr(ci.regParam3));
++					i32cu((uint32)(uintptr_t)&WebInline_GX2SetAttribBufferSlow);
++					c.u8(OP_CALL_INDIRECT);
++					c.uleb(TypeIndex({{T_I32, T_I32, T_I32, T_I32, T_I32}, {}}));
 +					c.uleb(0);
 +					reloadCyc();
 +				}
@@ -4827,10 +5186,10 @@ index 0000000..690aeb9
 +}
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h
 new file mode 100644
-index 0000000..e515c57
+index 0000000..9bb6503
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,63 @@
 +#pragma once
 +
 +// PPC -> WebAssembly backend (IML -> wasm module per recompiled function)
@@ -4888,6 +5247,12 @@ index 0000000..e515c57
 +void WebInline_GX2SetBlendControlRegSlow(struct PPCInterpreter_t* hCPU, uint32 regAddr);
 +uint32 WebInline_OSGetThreadSpecific(uint32 index);
 +void WebInline_OSSetThreadSpecific(uint32 index, uint32 val);
++uint32 WebInline_OSPeekMessageSlow(struct PPCInterpreter_t* hCPU, uint32 queueAddr, uint32 msgAddr);
++uint32 WebInline_OSReceiveMessageSlow(struct PPCInterpreter_t* hCPU, uint32 queueAddr, uint32 msgAddr, uint32 flags);
++sint32 WebInline_OSGetSemaphoreCountSlow(uint32 semAddr);
++void WebInline_GX2SetVertexUniformBlockSlow(struct PPCInterpreter_t* hCPU, uint32 index, uint32 size, uint32 addr);
++void WebInline_GX2SetPixelUniformBlockSlow(struct PPCInterpreter_t* hCPU, uint32 index, uint32 size, uint32 addr);
++void WebInline_GX2SetAttribBufferSlow(struct PPCInterpreter_t* hCPU, uint32 index, uint32 size, uint32 stride, uint32 addr);
 diff --git a/src/Cafe/HW/Espresso/Recompiler/IML/IMLInstruction.cpp b/src/Cafe/HW/Espresso/Recompiler/IML/IMLInstruction.cpp
 index 665478d..669cc9a 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/IML/IMLInstruction.cpp
@@ -5042,7 +5407,7 @@ index 6fe2e98..f2a8377 100644
  // x86-64
  static void GetInstructionFixedRegisters(IMLInstruction* instruction, IMLFixedRegisters& fixedRegs)
 diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
-index 3851700..5e532ef 100644
+index 3851700..d0a0a05 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
 +++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
 @@ -18,6 +18,12 @@
@@ -6417,8 +6782,8 @@ index 3851700..5e532ef 100644
 +				coldC1Hits.clear();
 +			}
 +		}
-+		else if (hotBuildCount == 0 && quietTicks >= 900 && totalHotSamples >= 15000 &&
-+			(hotFuncHits.size() >= 300 || quietTicks >= 2000))
++		else if (hotBuildCount == 0 && quietTicks >= 500 && totalHotSamples >= 10000 &&
++			(hotFuncHits.size() >= 250 || quietTicks >= 1400))
 +		{
 +			PPCRecompilerWasm_flush();
 +			pendingFlushTicks = 0;
@@ -6429,14 +6794,14 @@ index 3851700..5e532ef 100644
 +				prevHotFuncHits = hotFuncHits;
 +				hotBuildCount = 1;
 +				totalHotModuleBytes += modBytes;
-+				hotCooldownTicks = 900; // 9s settle before checking coverage
++				hotCooldownTicks = 500; // 5s settle before checking coverage
 +				quietTicks = 0;
 +				hotFuncHits.clear();
 +				totalHotSamples = 0;
 +			}
 +			else
 +			{
-+				hotCooldownTicks = 500;
++				hotCooldownTicks = 400;
 +			}
 +		}
 +		else if (hotBuildCount >= 1)
@@ -6445,7 +6810,7 @@ index 3851700..5e532ef 100644
 +			uint64 dCold = coldHits - lastColdHits;
 +			uint64 dHotC1 = hotHitsC1 - lastHotHitsC1;
 +			uint64 dColdC1 = coldHitsC1 - lastColdHitsC1;
-+			const bool hasC1Window = (dHotC1 + dColdC1) >= 1500;
++			const bool hasC1Window = (dHotC1 + dColdC1) >= 1200;
 +			const double c1Frac = hasC1Window ? ((double)dHotC1 / (double)(dHotC1 + dColdC1)) : 1.0;
 +			const bool needRefine = (hotBuildCount == 1) && hasC1Window && (c1Frac < 0.97 || coldC1Hits.size() >= 64);
 +			const bool needZoneRescue = (hotBuildCount >= 2 && hotBuildCount < 4) && hasC1Window &&
@@ -6455,7 +6820,7 @@ index 3851700..5e532ef 100644
 +			else if (!needRefine && hasC1Window)
 +				g_webHotSteady.store(true, std::memory_order_relaxed);
 +			// Refinement pass (hot#2) or zone-change / title->gameplay rescue pass (hot#3/#4 if c1cov < 75%)
-+			if ((needRefine || needZoneRescue) && quietTicks >= 600 && totalHotSamples >= 6000)
++			if ((needRefine || needZoneRescue) && quietTicks >= 350 && totalHotSamples >= 4000)
 +			{
 +				std::unordered_map<uint32, uint32> merged = hotFuncHits;
 +				const uint32 prevDiv = needZoneRescue ? 8u : 2u;
@@ -6473,7 +6838,7 @@ index 3851700..5e532ef 100644
 +					hotBuildCount++;
 +					totalHotModuleBytes += modBytes;
 +					g_webHotSteady.store(true, std::memory_order_relaxed);
-+					hotCooldownTicks = 900;
++					hotCooldownTicks = 600;
 +					quietTicks = 0;
 +					hotFuncHits.clear();
 +					totalHotSamples = 0;
@@ -6481,7 +6846,7 @@ index 3851700..5e532ef 100644
 +				}
 +				else
 +				{
-+					hotCooldownTicks = 1000;
++					hotCooldownTicks = 800;
 +				}
 +			}
 +			else if (!needRefine && !needZoneRescue && dHot + dCold >= 6000)
@@ -6598,7 +6963,7 @@ index 2460e8b..67020a0 100644
  	alignas(16) uint64 _x64XMM_xorNegateMaskBottom[2];
  	alignas(16) uint64 _x64XMM_xorNegateMaskPair[2];
 diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompilerImlGen.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompilerImlGen.cpp
-index 7bb68df..10bc2e1 100644
+index 7bb68df..6fa1f1c 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompilerImlGen.cpp
 +++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompilerImlGen.cpp
 @@ -6,6 +6,10 @@
@@ -6612,7 +6977,7 @@ index 7bb68df..10bc2e1 100644
  
  bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext);
  
-@@ -302,6 +306,825 @@ IMLReg _GetRegTemporaryS8(ppcImlGenContext_t* ppcImlGenContext, uint32 index)
+@@ -302,6 +306,907 @@ IMLReg _GetRegTemporaryS8(ppcImlGenContext_t* ppcImlGenContext, uint32 index)
  	return PPCRecompilerImlGen_loadRegister(ppcImlGenContext, PPCREC_NAME_TEMPORARY + index);
  }
  
@@ -6715,8 +7080,14 @@ index 7bb68df..10bc2e1 100644
 +	TLS_GET_ADDR,
 +	GX2_CALL_DL,
 +	GX2_SET_BLEND_REG,
++	GX2_SET_VS_UBO,
++	GX2_SET_PS_UBO,
++	GX2_SET_ATTRIB_BUF,
 +	GET_THREAD_SPECIFIC,
 +	SET_THREAD_SPECIFIC,
++	PEEK_MSG,
++	RECV_MSG,
++	GET_SEM_COUNT,
 +};
 +
 +static bool PPCRecompiler_isHleStubAddr(MPTR targetAddr, uint32& hleIdOut)
@@ -6826,6 +7197,11 @@ index 7bb68df..10bc2e1 100644
 +			outKind = WebTrivialHleKind::FASTMUTEX_TRYLOCK;
 +			return true;
 +		}
++		if (strcmp(hleName, "coreinit.OSGetSemaphoreCount") == 0)
++		{
++			outKind = WebTrivialHleKind::GET_SEM_COUNT;
++			return true;
++		}
 +	}
 +	if (!cemuLog_isLoggingEnabled(LogType::CoreinitThread))
 +	{
@@ -6839,6 +7215,16 @@ index 7bb68df..10bc2e1 100644
 +			outKind = WebTrivialHleKind::SET_THREAD_SPECIFIC;
 +			return true;
 +		}
++		if (strcmp(hleName, "coreinit.OSPeekMessage") == 0)
++		{
++			outKind = WebTrivialHleKind::PEEK_MSG;
++			return true;
++		}
++		if (strcmp(hleName, "coreinit.OSReceiveMessage") == 0)
++		{
++			outKind = WebTrivialHleKind::RECV_MSG;
++			return true;
++		}
 +	}
 +	if (!cemuLog_isLoggingEnabled(LogType::GX2))
 +	{
@@ -6850,6 +7236,21 @@ index 7bb68df..10bc2e1 100644
 +		if (strcmp(hleName, "gx2.GX2SetBlendControlReg") == 0)
 +		{
 +			outKind = WebTrivialHleKind::GX2_SET_BLEND_REG;
++			return true;
++		}
++		if (strcmp(hleName, "gx2.GX2SetVertexUniformBlock") == 0)
++		{
++			outKind = WebTrivialHleKind::GX2_SET_VS_UBO;
++			return true;
++		}
++		if (strcmp(hleName, "gx2.GX2SetPixelUniformBlock") == 0)
++		{
++			outKind = WebTrivialHleKind::GX2_SET_PS_UBO;
++			return true;
++		}
++		if (strcmp(hleName, "gx2.GX2SetAttribBuffer") == 0)
++		{
++			outKind = WebTrivialHleKind::GX2_SET_ATTRIB_BUF;
 +			return true;
 +		}
 +	}
@@ -6970,6 +7371,31 @@ index 7bb68df..10bc2e1 100644
 +		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_GX2SetBlendControlRegSlow, r3, IMLREG_INVALID, IMLREG_INVALID, IMLREG_INVALID);
 +		break;
 +	}
++	case WebTrivialHleKind::GX2_SET_VS_UBO:
++	{
++		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
++		IMLReg r4 = _GetRegGPR(ppcImlGenContext, 4);
++		IMLReg r5 = _GetRegGPR(ppcImlGenContext, 5);
++		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_GX2SetVertexUniformBlockSlow, r3, r4, r5, IMLREG_INVALID);
++		break;
++	}
++	case WebTrivialHleKind::GX2_SET_PS_UBO:
++	{
++		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
++		IMLReg r4 = _GetRegGPR(ppcImlGenContext, 4);
++		IMLReg r5 = _GetRegGPR(ppcImlGenContext, 5);
++		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_GX2SetPixelUniformBlockSlow, r3, r4, r5, IMLREG_INVALID);
++		break;
++	}
++	case WebTrivialHleKind::GX2_SET_ATTRIB_BUF:
++	{
++		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
++		IMLReg r4 = _GetRegGPR(ppcImlGenContext, 4);
++		IMLReg r5 = _GetRegGPR(ppcImlGenContext, 5);
++		IMLReg r6 = _GetRegGPR(ppcImlGenContext, 6);
++		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_GX2SetAttribBufferSlow, r3, r4, r5, IMLREG_INVALID, r6);
++		break;
++	}
 +	case WebTrivialHleKind::GET_THREAD_SPECIFIC:
 +	{
 +		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
@@ -6981,6 +7407,27 @@ index 7bb68df..10bc2e1 100644
 +		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
 +		IMLReg r4 = _GetRegGPR(ppcImlGenContext, 4);
 +		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_OSSetThreadSpecific, r3, r4, IMLREG_INVALID, IMLREG_INVALID);
++		break;
++	}
++	case WebTrivialHleKind::PEEK_MSG:
++	{
++		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
++		IMLReg r4 = _GetRegGPR(ppcImlGenContext, 4);
++		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_OSPeekMessageSlow, r3, r4, IMLREG_INVALID, r3);
++		break;
++	}
++	case WebTrivialHleKind::RECV_MSG:
++	{
++		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
++		IMLReg r4 = _GetRegGPR(ppcImlGenContext, 4);
++		IMLReg r5 = _GetRegGPR(ppcImlGenContext, 5);
++		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_OSReceiveMessageSlow, r3, r4, r5, r3);
++		break;
++	}
++	case WebTrivialHleKind::GET_SEM_COUNT:
++	{
++		IMLReg r3 = _GetRegGPR(ppcImlGenContext, 3);
++		ppcImlGenContext->emitInst().make_call_imm((uintptr_t)&WebInline_OSGetSemaphoreCountSlow, r3, IMLREG_INVALID, IMLREG_INVALID, r3);
 +		break;
 +	}
 +	default:
@@ -7438,7 +7885,7 @@ index 7bb68df..10bc2e1 100644
  bool PPCRecompiler_canInlineFunction(MPTR functionPtr, sint32* functionInstructionCount)
  {
  	for (sint32 i = 0; i < 6; i++)
-@@ -587,6 +1410,152 @@ bool PPCRecompilerImlGen_B(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
+@@ -587,6 +1492,152 @@ bool PPCRecompilerImlGen_B(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
  	}
  	if( opcode&PPC_OPC_LK )
  	{
@@ -7591,7 +8038,7 @@ index 7bb68df..10bc2e1 100644
  		// function call
  		ppcImlGenContext->emitInst().make_macro(IMLOperation::MACRO_BL, ppcImlGenContext->ppcAddressOfCurrentInstruction, jumpAddressDest, ppcImlGenContext->cyclesSinceLastBranch, IMLREG_INVALID);
  		return true;
-@@ -595,7 +1564,73 @@ bool PPCRecompilerImlGen_B(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
+@@ -595,7 +1646,73 @@ bool PPCRecompilerImlGen_B(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
  	if (ppcImlGenContext->boundaryTracker->ContainsAddress(jumpAddressDest))
  		ppcImlGenContext->emitInst().make_jump();
  	else
@@ -7665,7 +8112,7 @@ index 7bb68df..10bc2e1 100644
  	return true;
  }
  
-@@ -709,6 +1744,13 @@ bool PPCRecompilerImlGen_BCSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
+@@ -709,6 +1826,13 @@ bool PPCRecompilerImlGen_BCSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
  		ppcImlGenContext->emitInst().make_r_s32(IMLOperation::OP_ASSIGN, registerLR, ppcImlGenContext->ppcAddressOfCurrentInstruction + 4);
  	}
  
@@ -7679,7 +8126,7 @@ index 7bb68df..10bc2e1 100644
  	if (!BO.decrementerIgnore())
  	{
  		cemu_assert_unimplemented();
-@@ -722,14 +1764,14 @@ bool PPCRecompilerImlGen_BCSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
+@@ -722,14 +1846,14 @@ bool PPCRecompilerImlGen_BCSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
  		PPCBasicBlockInfo* currentBasicBlock = ppcImlGenContext->currentBasicBlock;
  		IMLSegment* bctrSeg = PPCIMLGen_CreateNewSegmentAsBranchTarget(*ppcImlGenContext, *currentBasicBlock);
  		ppcImlGenContext->emitInst().make_conditional_jump(regCRBit, !BO.conditionInverted());
@@ -7696,7 +8143,7 @@ index 7bb68df..10bc2e1 100644
  	}
  	return true;
  }
-@@ -2781,7 +3823,7 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
+@@ -2781,7 +3905,7 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
  }
  
  // returns false if code flow is not interrupted
@@ -7705,7 +8152,7 @@ index 7bb68df..10bc2e1 100644
  {
  	hasBranchTarget = false;
  	branchTarget = 0xFFFFFFFF;
-@@ -2818,13 +3860,33 @@ bool PPCRecompiler_CheckIfInstructionEndsSegment(PPCFunctionBoundaryTracker& bou
+@@ -2818,13 +3942,33 @@ bool PPCRecompiler_CheckIfInstructionEndsSegment(PPCFunctionBoundaryTracker& bou
  		uint32 LI;
  		bool AA, LK;
  		Espresso::decodeOp_B(opcode, LI, AA, LK);
@@ -7740,7 +8187,7 @@ index 7bb68df..10bc2e1 100644
  		makeNextInstEnterable = LK;
  		continueDefaultPath = false;
  		return true;
-@@ -2860,7 +3922,7 @@ bool PPCRecompiler_CheckIfInstructionEndsSegment(PPCFunctionBoundaryTracker& bou
+@@ -2860,7 +4004,7 @@ bool PPCRecompiler_CheckIfInstructionEndsSegment(PPCFunctionBoundaryTracker& bou
  	return false;
  }
  
@@ -7749,7 +8196,7 @@ index 7bb68df..10bc2e1 100644
  {
  	cemu_assert_debug(ppcStart <= ppcEnd);
  
-@@ -2876,7 +3938,7 @@ void PPCRecompiler_DetermineBasicBlockRange(std::vector<PPCBasicBlockInfo>& basi
+@@ -2876,7 +4020,7 @@ void PPCRecompiler_DetermineBasicBlockRange(std::vector<PPCBasicBlockInfo>& basi
  		bool hasBranchTarget = false;
  		bool hasContinuedFlow = false;
  		uint32 branchTarget = 0;
@@ -7758,7 +8205,7 @@ index 7bb68df..10bc2e1 100644
  		{
  			curBlockInfo->hasBranchTarget = hasBranchTarget;
  			curBlockInfo->branchTarget = branchTarget;
-@@ -2901,7 +3963,7 @@ void PPCRecompiler_DetermineBasicBlockRange(std::vector<PPCBasicBlockInfo>& basi
+@@ -2901,7 +4045,7 @@ void PPCRecompiler_DetermineBasicBlockRange(std::vector<PPCBasicBlockInfo>& basi
  	}
  }
  
@@ -7767,7 +8214,7 @@ index 7bb68df..10bc2e1 100644
  {
  	cemu_assert(!entryAddresses.empty());
  	std::vector<PPCBasicBlockInfo> basicBlockList;
-@@ -2913,7 +3975,7 @@ std::vector<PPCBasicBlockInfo> PPCRecompiler_DetermineBasicBlockRange(PPCFunctio
+@@ -2913,7 +4057,7 @@ std::vector<PPCBasicBlockInfo> PPCRecompiler_DetermineBasicBlockRange(PPCFunctio
  	combinedBranchTargets.insert(entryAddresses.begin(), entryAddresses.end());
  
  	for (auto& funcRangeIt : funcRanges)
@@ -7776,7 +8223,7 @@ index 7bb68df..10bc2e1 100644
  
  	// mark all segments that start at entryAddresses as enterable (debug code for verification, can be removed)
  	size_t numMarkedEnterable = 0;
-@@ -3018,7 +4080,7 @@ bool PPCRecompiler_IsBasicBlockATightFiniteLoop(IMLSegment* imlSegment, PPCBasic
+@@ -3018,7 +4162,7 @@ bool PPCRecompiler_IsBasicBlockATightFiniteLoop(IMLSegment* imlSegment, PPCBasic
  	return true;
  }
  
@@ -7785,7 +8232,7 @@ index 7bb68df..10bc2e1 100644
  {
  	IMLSegment* imlSegment = basicBlockInfo.GetFirstSegmentInChain();
  	if (!basicBlockInfo.hasBranchTarget)
-@@ -3029,16 +4091,30 @@ void PPCRecompiler_HandleCycleCheckCount(ppcImlGenContext_t& ppcImlGenContext, P
+@@ -3029,16 +4173,30 @@ void PPCRecompiler_HandleCycleCheckCount(ppcImlGenContext_t& ppcImlGenContext, P
  	if (PPCRecompiler_IsBasicBlockATightFiniteLoop(imlSegment, basicBlockInfo))
  		return;
  
@@ -7819,7 +8266,7 @@ index 7bb68df..10bc2e1 100644
  
  	cemu_assert_debug(splitSeg->nextSegmentBranchNotTaken);
  	// let the IML optimizer and RA know that the original segment should be used during analysis for dead code elimination
-@@ -3081,7 +4157,11 @@ void PPCRecompiler_SetSegmentsUncertainFlow(ppcImlGenContext_t& ppcImlGenContext
+@@ -3081,7 +4239,11 @@ void PPCRecompiler_SetSegmentsUncertainFlow(ppcImlGenContext_t& ppcImlGenContext
  
  bool PPCRecompiler_GenerateIML(ppcImlGenContext_t& ppcImlGenContext, PPCFunctionBoundaryTracker& boundaryTracker, std::set<uint32>& entryAddresses)
  {
@@ -7831,7 +8278,7 @@ index 7bb68df..10bc2e1 100644
  
  	// create segments
  	std::unordered_map<uint32, PPCBasicBlockInfo*> addrToBB;
-@@ -3144,10 +4224,11 @@ bool PPCRecompiler_GenerateIML(ppcImlGenContext_t& ppcImlGenContext, PPCFunction
+@@ -3144,10 +4306,11 @@ bool PPCRecompiler_GenerateIML(ppcImlGenContext_t& ppcImlGenContext, PPCFunction
  
  	// generate cycle check instructions
  	// note: Introduces new segments
@@ -7844,7 +8291,7 @@ index 7bb68df..10bc2e1 100644
  	}
  
  	// fill in all the basic blocks
-@@ -3243,6 +4324,9 @@ bool PPCRecompiler_GenerateIML(ppcImlGenContext_t& ppcImlGenContext, PPCFunction
+@@ -3243,6 +4406,9 @@ bool PPCRecompiler_GenerateIML(ppcImlGenContext_t& ppcImlGenContext, PPCFunction
  
  bool PPCRecompiler_generateIntermediateCode(ppcImlGenContext_t& ppcImlGenContext, PPCRecFunction_t* ppcRecFunc, std::set<uint32>& entryAddresses, PPCFunctionBoundaryTracker& boundaryTracker)
  {
@@ -7854,7 +8301,7 @@ index 7bb68df..10bc2e1 100644
  	ppcImlGenContext.boundaryTracker = &boundaryTracker;
  	if (!PPCRecompiler_GenerateIML(ppcImlGenContext, boundaryTracker, entryAddresses))
  		return false;
-@@ -3255,6 +4339,16 @@ bool PPCRecompiler_generateIntermediateCode(ppcImlGenContext_t& ppcImlGenContext
+@@ -3255,6 +4421,16 @@ bool PPCRecompiler_generateIntermediateCode(ppcImlGenContext_t& ppcImlGenContext
  		recRange.ppcSize = range.length;
  		ppcRecFunc->list_ranges.push_back(recRange);
  	}
@@ -7939,7 +8386,7 @@ index 12873b0..cff97b7 100644
  
  void LatteAsyncCommands_waitUntilAllProcessed()
 diff --git a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
-index a561a20..896676c 100644
+index a561a20..7942a00 100644
 --- a/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteBufferCache.cpp
 @@ -1,7 +1,11 @@
@@ -7977,6 +8424,15 @@ index a561a20..896676c 100644
  		if (m_hasCacheAlloc)
  			g_deallocateQueue.emplace_back(m_cacheOffset); // release after current drawcall
  		// remove from array
+@@ -1092,7 +1105,7 @@ public:
+ 				m_invalidationRangeBegin = uploadEnd;
+ 				checkAndSyncModifications(uploadBegin, uploadEnd, true);
+ 			}
+-			if (uploadEnd == m_invalidationRangeEnd)
++			else if (uploadEnd == m_invalidationRangeEnd)
+ 			{
+ 				m_invalidationRangeEnd = uploadBegin;
+ 				checkAndSyncModifications(uploadBegin, uploadEnd, true);
 @@ -1108,6 +1121,97 @@ public:
  		}
  	}
@@ -8075,39 +8531,45 @@ index a561a20..896676c 100644
  	void invalidate(MPTR rangeBegin, MPTR rangeEnd)
  	{
  		rangeBegin = std::max(rangeBegin, m_rangeBegin);
-@@ -1328,6 +1432,31 @@ private:
+@@ -1328,6 +1432,37 @@ private:
  
  	static uint64 hashPage(uint8* mem)
  	{
 +#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
 +		cemu_assert_debug((CACHE_PAGE_SIZE % 64) == 0);
-+		const v128_t vk0 = wasm_u64x2_const(0x55F23EADull, 0x185FDC6Dull);
-+		const v128_t vk1 = wasm_u64x2_const(0xF7431F49ull, 0xA4C7AE9Dull);
-+		v128_t h0 = wasm_i64x2_splat(0);
-+		v128_t h1 = wasm_i64x2_splat(0);
-+		v128_t h2 = wasm_i64x2_splat(0);
-+		v128_t h3 = wasm_i64x2_splat(0);
++		// Use i32x4.mul (single x86 pmulld) instead of i64x2.mul (emulated via 7 SSE ops on x86-64 V8)
++		const v128_t vk0 = wasm_u32x4_const(0x55F23EADu, 0x185FDC6Du, 0x9E3779B1u, 0x85EBCA77u);
++		const v128_t vk1 = wasm_u32x4_const(0xF7431F49u, 0xA4C7AE9Du, 0xC2B2AE3Du, 0x27D4EB2Fu);
++		v128_t h0 = wasm_i32x4_splat(0);
++		v128_t h1 = wasm_i32x4_splat(0);
++		v128_t h2 = wasm_i32x4_splat(0);
++		v128_t h3 = wasm_i32x4_splat(0);
 +		const uint8* p = mem;
 +		const uint8* end = mem + CACHE_PAGE_SIZE;
 +		while (p < end)
 +		{
-+			h0 = wasm_v128_or(wasm_u64x2_shr(h0, 7), wasm_i64x2_shl(h0, 57));
-+			h1 = wasm_v128_or(wasm_u64x2_shr(h1, 7), wasm_i64x2_shl(h1, 57));
-+			h2 = wasm_v128_or(wasm_u64x2_shr(h2, 7), wasm_i64x2_shl(h2, 57));
-+			h3 = wasm_v128_or(wasm_u64x2_shr(h3, 7), wasm_i64x2_shl(h3, 57));
-+			h0 = wasm_i64x2_add(h0, wasm_i64x2_mul(wasm_v128_load(p + 0), vk0));
-+			h1 = wasm_i64x2_add(h1, wasm_i64x2_mul(wasm_v128_load(p + 16), vk1));
-+			h2 = wasm_i64x2_add(h2, wasm_i64x2_mul(wasm_v128_load(p + 32), vk0));
-+			h3 = wasm_i64x2_add(h3, wasm_i64x2_mul(wasm_v128_load(p + 48), vk1));
++			h0 = wasm_v128_or(wasm_u32x4_shr(h0, 7), wasm_i32x4_shl(h0, 25));
++			h1 = wasm_v128_or(wasm_u32x4_shr(h1, 7), wasm_i32x4_shl(h1, 25));
++			h2 = wasm_v128_or(wasm_u32x4_shr(h2, 7), wasm_i32x4_shl(h2, 25));
++			h3 = wasm_v128_or(wasm_u32x4_shr(h3, 7), wasm_i32x4_shl(h3, 25));
++			h0 = wasm_i32x4_add(h0, wasm_i32x4_mul(wasm_v128_load(p + 0), vk0));
++			h1 = wasm_i32x4_add(h1, wasm_i32x4_mul(wasm_v128_load(p + 16), vk1));
++			h2 = wasm_i32x4_add(h2, wasm_i32x4_mul(wasm_v128_load(p + 32), vk0));
++			h3 = wasm_i32x4_add(h3, wasm_i32x4_mul(wasm_v128_load(p + 48), vk1));
 +			p += 64;
 +		}
-+		v128_t s = wasm_i64x2_add(wasm_i64x2_add(h0, h1), wasm_i64x2_add(h2, h3));
-+		return (uint64)wasm_i64x2_extract_lane(s, 0) + (uint64)wasm_i64x2_extract_lane(s, 1);
++		v128_t s0 = wasm_v128_xor(h0, wasm_i32x4_shl(h2, 1));
++		v128_t s1 = wasm_v128_xor(h1, wasm_i32x4_shl(h3, 3));
++		uint64 lo = (uint64)(uint32)wasm_i32x4_extract_lane(s0, 0) | ((uint64)(uint32)wasm_i32x4_extract_lane(s0, 1) << 32);
++		uint64 hi = (uint64)(uint32)wasm_i32x4_extract_lane(s0, 2) | ((uint64)(uint32)wasm_i32x4_extract_lane(s0, 3) << 32);
++		uint64 lo2 = (uint64)(uint32)wasm_i32x4_extract_lane(s1, 0) | ((uint64)(uint32)wasm_i32x4_extract_lane(s1, 1) << 32);
++		uint64 hi2 = (uint64)(uint32)wasm_i32x4_extract_lane(s1, 2) | ((uint64)(uint32)wasm_i32x4_extract_lane(s1, 3) << 32);
++		return (lo + hi * 0x9E3779B97F4A7C15ull) ^ (lo2 * 0xBF58476D1CE4E5B9ull + hi2);
 +#else
  		static const uint64 k0 = 0x55F23EAD;
  		static const uint64 k1 = 0x185FDC6D;
  		static const uint64 k2 = 0xF7431F49;
-@@ -1356,6 +1485,7 @@ private:
+@@ -1356,6 +1491,7 @@ private:
  		}
  
  		return h0 + h1 + h2 + h3;
@@ -8115,7 +8577,7 @@ index a561a20..896676c 100644
  	}
  
  	// flag page as having streamout data, also write streamout signatures to page memory
-@@ -1499,6 +1629,9 @@ public:
+@@ -1499,6 +1635,9 @@ public:
  				if (!newRange->allocateCacheMemory())
  				{
  					cemuLog_log(LogType::Force, "Failed to free enough memory in GPU buffer");
@@ -8125,7 +8587,7 @@ index a561a20..896676c 100644
  					cemu_assert(false);
  				}
  			}
-@@ -1526,24 +1659,48 @@ std::vector<uint32> BufferCacheNode::g_deallocateQueue;
+@@ -1526,24 +1665,48 @@ std::vector<uint32> BufferCacheNode::g_deallocateQueue;
  
  void LatteBufferCache_removeSingleNodeFromTree(BufferCacheNode* node)
  {
@@ -8174,7 +8636,7 @@ index a561a20..896676c 100644
  		return newRange;
  	}
  	else
-@@ -1554,7 +1711,10 @@ BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
+@@ -1554,7 +1717,10 @@ BufferCacheNode* LatteBufferCache_reserveRange(MPTR physAddress, uint32 size)
  		for (auto& it : s_gpuCacheQueryResult)
  			g_gpuBufferCache.RemoveRange(it->GetRangeBegin(), it->GetRangeEnd()); // remove from interval tree, BufferCacheNode::Create below will delete the range objects
  		BufferCacheNode* newRange = BufferCacheNode::Create(mergedRangeStart, mergedRangeEnd, s_gpuCacheQueryResult);
@@ -8185,7 +8647,7 @@ index a561a20..896676c 100644
  		return newRange;
  	}
  }
-@@ -1569,6 +1729,33 @@ uint32 LatteBufferCache_retrieveDataInCache(MPTR physAddress, uint32 size)
+@@ -1569,6 +1735,33 @@ uint32 LatteBufferCache_retrieveDataInCache(MPTR physAddress, uint32 size)
  	return range->getBufferOffset(physAddress);
  }
  
@@ -8219,7 +8681,7 @@ index a561a20..896676c 100644
  void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, uint32 streamoutBufferOffset)
  {
  	if (size == 0)
-@@ -1582,7 +1769,64 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
+@@ -1582,7 +1775,64 @@ void LatteBufferCache_copyStreamoutDataToCache(MPTR physAddress, uint32 size, ui
  
  	// write streamout signatures, flag affected pages
  	range->writeStreamout(physAddress, (physAddress + size));
@@ -8284,7 +8746,7 @@ index a561a20..896676c 100644
  
  void LatteBufferCache_invalidate(MPTR physAddress, uint32 size)
  {
-@@ -1627,6 +1871,11 @@ void LatteBufferCache_init(size_t bufferSize)
+@@ -1627,6 +1877,11 @@ void LatteBufferCache_init(size_t bufferSize)
  void LatteBufferCache_UnloadAll()
  {
      BufferCacheNode::UnloadAll();
@@ -8360,10 +8822,21 @@ index c08c98b..315d59a 100644
  			if ( lookupRangeSize == 0 )
  				lookupRangeSize = 1;
 diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-index 2bd0810..af0fe42 100644
+index 2bd0810..7c8591d 100644
 --- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
-@@ -165,8 +165,26 @@ void LatteCP_signalEnterWait()
+@@ -158,15 +158,37 @@ void LatteCP_signalEnterWait()
+ {
+ 	// based on the assumption that games won't do a rugpull and swap out buffer data in the middle of an uninterrupted sequence of drawcalls,
+ 	// we only flush caches when the GPU goes idle or has to wait for any operation
++#ifdef __EMSCRIPTEN__
++	LatteIndices_markNeedsVerify();
++#else
+ 	LatteIndices_invalidateAll();
++#endif
+ }
+ 
+ /*
  * Read a U32 from the command buffer
  * If no data is available then wait in a busy loop
  */
@@ -8390,7 +8863,7 @@ index 2bd0810..af0fe42 100644
  	// no display list active
  	while (true)
  	{
-@@ -174,7 +192,7 @@ uint32 LatteCP_readU32Deprc()
+@@ -174,7 +196,7 @@ uint32 LatteCP_readU32Deprc()
  		if ( TCL::TCLGPUReadRBWord(cmdWord) )
  			return cmdWord;
  
@@ -8399,7 +8872,7 @@ index 2bd0810..af0fe42 100644
  		performanceMonitor.gpuTime_idleTime.beginMeasuring();
  		// no command data available, spin in a busy loop for a bit then check again
  		for (sint32 busy = 0; busy < 80; busy++)
-@@ -184,15 +202,47 @@ uint32 LatteCP_readU32Deprc()
+@@ -184,15 +206,47 @@ uint32 LatteCP_readU32Deprc()
  		LatteThread_HandleOSScreen(); // check if new frame was presented via OSScreen API
  
  		if ( TCL::TCLGPUReadRBWord(cmdWord) )
@@ -8448,7 +8921,7 @@ index 2bd0810..af0fe42 100644
  	}
  	UNREACHABLE;
  }
-@@ -480,9 +530,17 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+@@ -480,9 +534,17 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait for memory address
  		performanceMonitor.gpuTime_fenceTime.beginMeasuring();
@@ -8466,7 +8939,7 @@ index 2bd0810..af0fe42 100644
  			fenceMemValue &= fenceMask;
  			if (compareOp == GPU7_WAIT_MEM_OP_LESS)
  			{
-@@ -531,10 +589,27 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
+@@ -531,10 +593,27 @@ LatteCMDPtr LatteCP_itWaitRegMem(LatteCMDPtr cmd, uint32 nWords)
  				stalls = true;
  			}
  
@@ -8494,7 +8967,7 @@ index 2bd0810..af0fe42 100644
  		performanceMonitor.gpuTime_fenceTime.endMeasuring();
  	}
  	else
-@@ -633,6 +708,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -633,6 +712,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  	{
  		// wait
  		LatteCP_signalEnterWait();
@@ -8502,7 +8975,7 @@ index 2bd0810..af0fe42 100644
  		size_t loopCount = 0;
  		while (true)
  		{
-@@ -647,6 +723,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
+@@ -647,6 +727,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
  			if (semaphoreData->compare_exchange_strong(oldVal, oldVal - 1))
  				break;
  		}
@@ -8510,7 +8983,7 @@ index 2bd0810..af0fe42 100644
  	}
  	else
  	{
-@@ -963,6 +1040,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -963,6 +1044,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  	MPTR reserved1 = LatteReadCMD(); // reserved
  	// wait for flip
  	uint32 currentFlipCount = LatteGPUState.flipCounter;
@@ -8518,7 +8991,7 @@ index 2bd0810..af0fe42 100644
  	while (true)
  	{
  		_mm_pause();
-@@ -974,6 +1052,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
+@@ -974,6 +1056,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
  		LatteTiming_HandleTimedVsync();
  		std::this_thread::yield();
  	}
@@ -8526,7 +8999,7 @@ index 2bd0810..af0fe42 100644
  	return cmd;
  }
  
-@@ -1196,6 +1275,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
+@@ -1196,6 +1279,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
  				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
  				LatteCMDPtr cmdData = cmd;
  				cmd += nWords;
@@ -8534,7 +9007,7 @@ index 2bd0810..af0fe42 100644
  				switch (itCode)
  				{
  				case IT_SET_CONTEXT_REG:
-@@ -1524,7 +1604,7 @@ void LatteCP_ProcessRingbuffer()
+@@ -1524,7 +1608,7 @@ void LatteCP_ProcessRingbuffer()
  			case IT_INDIRECT_BUFFER_PRIV:
  			{
  				LatteCP_itIndirectBufferDepr(cmd, nWords);
@@ -8544,7 +9017,7 @@ index 2bd0810..af0fe42 100644
  			}
  			case IT_STRMOUT_BUFFER_UPDATE:
 diff --git a/src/Cafe/HW/Latte/Core/LatteIndices.cpp b/src/Cafe/HW/Latte/Core/LatteIndices.cpp
-index aa64a70..d1de99f 100644
+index aa64a70..97a27dd 100644
 --- a/src/Cafe/HW/Latte/Core/LatteIndices.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteIndices.cpp
 @@ -8,9 +8,12 @@
@@ -8561,19 +9034,26 @@ index aa64a70..d1de99f 100644
  {
  	struct CacheEntry
  	{
-@@ -26,7 +29,19 @@ struct
+@@ -25,11 +28,85 @@ struct
+ 		Renderer::INDEX_TYPE renderIndexType;
  		uint32 outputCount;
  		Renderer::IndexAllocation indexAllocation;
++#ifdef __EMSCRIPTEN__
++		uint64 verifiedGen;
++		uint64 dataHash;
++		uint32 lastRestartIndex;
++#endif
  	};
 +#ifdef __EMSCRIPTEN__
-+	// 256 sets x 4 ways = 1024 cached index buffers (BotW Great Plateau draws ~5500 draws/frame across shadow/depth/G-buffer passes)
-+	static constexpr size_t NUM_SETS = 256;
++	// 1024 sets x 4 ways = 4096 cached index buffers (keeps full BotW Great Plateau working set resident across frames)
++	static constexpr size_t NUM_SETS = 1024;
 +	static constexpr size_t NUM_WAYS = 4;
 +	std::array<CacheEntry, NUM_SETS * NUM_WAYS> entry;
++	uint64 verifyGen{1};
 +	static inline size_t SetBase(const void* ptr)
 +	{
 +		uintptr_t h = reinterpret_cast<uintptr_t>(ptr);
-+		return (((h >> 3) ^ (h >> 11) ^ (h >> 19)) & (NUM_SETS - 1)) * NUM_WAYS;
++		return (((h >> 3) ^ (h >> 13) ^ (h >> 22)) & (NUM_SETS - 1)) * NUM_WAYS;
 +	}
 +#else
  	std::array<CacheEntry, 8> entry;
@@ -8581,30 +9061,108 @@ index aa64a70..d1de99f 100644
  	uint64 currentUsageCounter{0};
  }LatteIndexCache{};
  
-@@ -598,6 +613,86 @@ void LatteIndices_fastConvertU32_NEON(const void* indexDataInput, void* indexDat
++#ifdef __EMSCRIPTEN__
++void LatteIndices_markNeedsVerify()
++{
++	LatteIndexCache.verifyGen++;
++}
++
++static inline uint64 LatteIndices_hashRaw(const void* data, uint32 byteSize)
++{
++	const uint8* p = (const uint8*)data;
++	uint32 rem = byteSize;
++#if defined(LATTE_INDICES_WASM_SIMD)
++	v128_t h0 = wasm_i64x2_splat(0x9E3779B97F4A7C15ull ^ (uint64)byteSize);
++	v128_t h1 = wasm_i64x2_splat(0xBF58476D1CE4E5B9ull);
++	while (rem >= 64)
++	{
++		v128_t v0 = wasm_v128_xor(wasm_v128_load(p), wasm_v128_load(p + 16));
++		v128_t v1 = wasm_v128_xor(wasm_v128_load(p + 32), wasm_v128_load(p + 48));
++		h0 = wasm_i64x2_add(wasm_v128_xor(wasm_i64x2_shl(h0, 5), wasm_u64x2_shr(h0, 59)), v0);
++		h1 = wasm_i64x2_add(wasm_v128_xor(wasm_i64x2_shl(h1, 7), wasm_u64x2_shr(h1, 57)), v1);
++		p += 64;
++		rem -= 64;
++	}
++	while (rem >= 16)
++	{
++		v128_t v = wasm_v128_load(p);
++		h0 = wasm_i64x2_add(wasm_v128_xor(wasm_i64x2_shl(h0, 5), wasm_u64x2_shr(h0, 59)), v);
++		p += 16;
++		rem -= 16;
++	}
++	v128_t hm = wasm_v128_xor(h0, h1);
++	uint64 acc = (uint64)wasm_i64x2_extract_lane(hm, 0) ^ ((uint64)wasm_i64x2_extract_lane(hm, 1) * 0x94D049BB133111EBull);
++#else
++	uint64 acc = 0x9E3779B97F4A7C15ull ^ (uint64)byteSize;
++#endif
++	while (rem >= 8)
++	{
++		uint64 v;
++		memcpy(&v, p, 8);
++		acc = ((acc << 5) | (acc >> 59)) ^ (v * 0x9E3779B97F4A7C15ull);
++		p += 8;
++		rem -= 8;
++	}
++	while (rem >= 2)
++	{
++		uint16 v;
++		memcpy(&v, p, 2);
++		acc = ((acc << 7) | (acc >> 57)) ^ (uint64)v;
++		p += 2;
++		rem -= 2;
++	}
++	if (rem)
++		acc = ((acc << 3) | (acc >> 61)) ^ (uint64)(*p);
++	return acc ^ (acc >> 33);
++}
++#endif
++
+ void LatteIndices_invalidate(const void* memPtr, uint32 size)
+ {
+ 	for(auto& entry : LatteIndexCache.entry)
+@@ -598,6 +675,169 @@ void LatteIndices_fastConvertU32_NEON(const void* indexDataInput, void* indexDat
  
  #endif
  
 +#if defined(LATTE_INDICES_WASM_SIMD)
 +// wasm SIMD: byte swap 8 (U16) or 4 (U32) indices per step while tracking the maximum
-+void LatteIndices_fastConvertU16_WASM(const void* indexDataInput, void* indexDataOutput, uint32 count, uint32& indexMax)
++void LatteIndices_fastConvertU16_WASM(const void* indexDataInput, void* indexDataOutput, uint32 count, uint32 primitiveRestartIndex, uint32& indexMax)
 +{
 +	const uint8* src = (const uint8*)indexDataInput;
 +	uint8* dst = (uint8*)indexDataOutput;
 +	uint32 n8 = count >> 3;
 +	v128_t vMax0 = wasm_i16x8_splat(0);
 +	v128_t vMax1 = wasm_i16x8_splat(0);
++	const bool filterRestart = primitiveRestartIndex <= 0xFFFFu;
++	const v128_t vRestart = wasm_i16x8_splat((sint16)(primitiveRestartIndex & 0xFFFFu));
 +	uint32 i = 0;
-+	for (; i + 1 < n8; i += 2)
++	if (filterRestart)
 +	{
-+		v128_t v0 = wasm_v128_load(src + i * 16);
-+		v128_t v1 = wasm_v128_load(src + i * 16 + 16);
-+		v0 = wasm_i8x16_shuffle(v0, v0, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-+		v1 = wasm_i8x16_shuffle(v1, v1, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-+		wasm_v128_store(dst + i * 16, v0);
-+		wasm_v128_store(dst + i * 16 + 16, v1);
-+		vMax0 = wasm_u16x8_max(vMax0, v0);
-+		vMax1 = wasm_u16x8_max(vMax1, v1);
++		for (; i + 1 < n8; i += 2)
++		{
++			v128_t v0 = wasm_v128_load(src + i * 16);
++			v128_t v1 = wasm_v128_load(src + i * 16 + 16);
++			v0 = wasm_i8x16_shuffle(v0, v0, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++			v1 = wasm_i8x16_shuffle(v1, v1, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++			wasm_v128_store(dst + i * 16, v0);
++			wasm_v128_store(dst + i * 16 + 16, v1);
++			vMax0 = wasm_u16x8_max(vMax0, wasm_v128_andnot(v0, wasm_i16x8_eq(v0, vRestart)));
++			vMax1 = wasm_u16x8_max(vMax1, wasm_v128_andnot(v1, wasm_i16x8_eq(v1, vRestart)));
++		}
++	}
++	else
++	{
++		for (; i + 1 < n8; i += 2)
++		{
++			v128_t v0 = wasm_v128_load(src + i * 16);
++			v128_t v1 = wasm_v128_load(src + i * 16 + 16);
++			v0 = wasm_i8x16_shuffle(v0, v0, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++			v1 = wasm_i8x16_shuffle(v1, v1, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++			wasm_v128_store(dst + i * 16, v0);
++			wasm_v128_store(dst + i * 16 + 16, v1);
++			vMax0 = wasm_u16x8_max(vMax0, v0);
++			vMax1 = wasm_u16x8_max(vMax1, v1);
++		}
 +	}
 +	v128_t vMax = wasm_u16x8_max(vMax0, vMax1);
 +	if (i < n8)
@@ -8612,7 +9170,7 @@ index aa64a70..d1de99f 100644
 +		v128_t v = wasm_v128_load(src + i * 16);
 +		v = wasm_i8x16_shuffle(v, v, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
 +		wasm_v128_store(dst + i * 16, v);
-+		vMax = wasm_u16x8_max(vMax, v);
++		vMax = wasm_u16x8_max(vMax, filterRestart ? wasm_v128_andnot(v, wasm_i16x8_eq(v, vRestart)) : v);
 +	}
 +	uint32 m = 0;
 +	if (n8)
@@ -8624,27 +9182,29 @@ index aa64a70..d1de99f 100644
 +	}
 +	const uint16* s16 = (const uint16*)(src + n8 * 16);
 +	uint16* d16 = (uint16*)(dst + n8 * 16);
-+	for (uint32 i = 0; i < (count & 7); i++)
++	for (uint32 j = 0; j < (count & 7); j++)
 +	{
-+		uint16 idx = _swapEndianU16(s16[i]);
-+		d16[i] = idx;
-+		m = std::max<uint32>(m, idx);
++		uint16 idx = _swapEndianU16(s16[j]);
++		d16[j] = idx;
++		if (!filterRestart || idx != primitiveRestartIndex)
++			m = std::max<uint32>(m, idx);
 +	}
 +	indexMax = std::max(indexMax, m);
 +}
 +
-+void LatteIndices_fastConvertU32_WASM(const void* indexDataInput, void* indexDataOutput, uint32 count, uint32& indexMax)
++void LatteIndices_fastConvertU32_WASM(const void* indexDataInput, void* indexDataOutput, uint32 count, uint32 primitiveRestartIndex, uint32& indexMax)
 +{
 +	const uint8* src = (const uint8*)indexDataInput;
 +	uint8* dst = (uint8*)indexDataOutput;
 +	uint32 n4 = count >> 2;
 +	v128_t vMax = wasm_i32x4_splat(0);
++	const v128_t vRestart = wasm_i32x4_splat((sint32)primitiveRestartIndex);
 +	for (uint32 i = 0; i < n4; i++)
 +	{
 +		v128_t v = wasm_v128_load(src + i * 16);
 +		v = wasm_i8x16_shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
 +		wasm_v128_store(dst + i * 16, v);
-+		vMax = wasm_u32x4_max(vMax, v);
++		vMax = wasm_u32x4_max(vMax, wasm_v128_andnot(v, wasm_i32x4_eq(v, vRestart)));
 +	}
 +	uint32 m = 0;
 +	if (n4)
@@ -8659,77 +9219,251 @@ index aa64a70..d1de99f 100644
 +	{
 +		uint32 idx = _swapEndianU32(s32[i]);
 +		d32[i] = idx;
-+		m = std::max(m, idx);
++		if (idx != primitiveRestartIndex)
++			m = std::max(m, idx);
 +	}
 +	indexMax = std::max(indexMax, m);
++}
++
++static void LatteIndices_altMaxU16_WASM(const void* indexData, uint32 count, uint32 primitiveRestartIndex, bool bigEndian, uint32& indexMax)
++{
++	const uint8* src = (const uint8*)indexData;
++	uint32 n8 = count >> 3;
++	v128_t vMax = wasm_i16x8_splat(0);
++	const v128_t vRestart = wasm_i16x8_splat((sint16)(primitiveRestartIndex & 0xFFFFu));
++	for (uint32 i = 0; i < n8; i++)
++	{
++		v128_t v = wasm_v128_load(src + i * 16);
++		if (bigEndian)
++			v = wasm_i8x16_shuffle(v, v, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++		vMax = wasm_u16x8_max(vMax, wasm_v128_andnot(v, wasm_i16x8_eq(v, vRestart)));
++	}
++	uint32 m = 0;
++	if (n8)
++	{
++		vMax = wasm_u16x8_max(vMax, wasm_i8x16_shuffle(vMax, vMax, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7));
++		vMax = wasm_u16x8_max(vMax, wasm_i8x16_shuffle(vMax, vMax, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3));
++		vMax = wasm_u16x8_max(vMax, wasm_i8x16_shuffle(vMax, vMax, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1));
++		m = wasm_u16x8_extract_lane(vMax, 0);
++	}
++	const uint16* s16 = (const uint16*)(src + n8 * 16);
++	for (uint32 i = 0; i < (count & 7); i++)
++	{
++		uint16 idx = bigEndian ? _swapEndianU16(s16[i]) : s16[i];
++		if (idx != primitiveRestartIndex)
++			m = std::max<uint32>(m, idx);
++	}
++	indexMax = m;
++}
++
++static void LatteIndices_altMaxU32_WASM(const void* indexData, uint32 count, uint32 primitiveRestartIndex, bool bigEndian, uint32& indexMax)
++{
++	const uint8* src = (const uint8*)indexData;
++	uint32 n4 = count >> 2;
++	v128_t vMax = wasm_i32x4_splat(0);
++	const v128_t vRestart = wasm_i32x4_splat((sint32)primitiveRestartIndex);
++	for (uint32 i = 0; i < n4; i++)
++	{
++		v128_t v = wasm_v128_load(src + i * 16);
++		if (bigEndian)
++			v = wasm_i8x16_shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++		vMax = wasm_u32x4_max(vMax, wasm_v128_andnot(v, wasm_i32x4_eq(v, vRestart)));
++	}
++	uint32 m = 0;
++	if (n4)
++	{
++		vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 2, 3, 0, 1));
++		vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 1, 0, 3, 2));
++		m = (uint32)wasm_i32x4_extract_lane(vMax, 0);
++	}
++	const uint32* s32 = (const uint32*)(src + n4 * 16);
++	for (uint32 i = 0; i < (count & 3); i++)
++	{
++		uint32 idx = bigEndian ? _swapEndianU32(s32[i]) : s32[i];
++		if (idx != primitiveRestartIndex)
++			m = std::max(m, idx);
++	}
++	indexMax = m;
 +}
 +#endif
 +
  template<typename T, typename TInput>
  void _LatteIndices_alternativeCalculateIndexMax(const void* indexData, uint32 count, uint32 primitiveRestartIndex, uint32& indexMax)
  {
-@@ -662,11 +757,22 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -632,19 +872,35 @@ void LatteIndices_alternativeCalculateIndexMax(const void* indexData, LatteIndex
+ 
+ 	if (indexType == LatteIndexType::U16_BE)
+ 	{
++#if defined(LATTE_INDICES_WASM_SIMD)
++		LatteIndices_altMaxU16_WASM(indexData, count, primitiveRestartIndex, true, indexMax);
++#else
+ 		_LatteIndices_alternativeCalculateIndexMax<uint16, uint16be>(indexData, count, primitiveRestartIndex, indexMax);
++#endif
+ 	}
+ 	else if (indexType == LatteIndexType::U32_BE)
+ 	{
++#if defined(LATTE_INDICES_WASM_SIMD)
++		LatteIndices_altMaxU32_WASM(indexData, count, primitiveRestartIndex, true, indexMax);
++#else
+ 		_LatteIndices_alternativeCalculateIndexMax<uint32, uint32be>(indexData, count, primitiveRestartIndex, indexMax);
++#endif
+ 	}
+ 	else if (indexType == LatteIndexType::U16_LE)
+ 	{
++#if defined(LATTE_INDICES_WASM_SIMD)
++		LatteIndices_altMaxU16_WASM(indexData, count, primitiveRestartIndex, false, indexMax);
++#else
+ 		_LatteIndices_alternativeCalculateIndexMax<uint16, uint16>(indexData, count, primitiveRestartIndex, indexMax);
++#endif
+ 	}
+ 	else if (indexType == LatteIndexType::U32_LE)
+ 	{
++#if defined(LATTE_INDICES_WASM_SIMD)
++		LatteIndices_altMaxU32_WASM(indexData, count, primitiveRestartIndex, false, indexMax);
++#else
+ 		_LatteIndices_alternativeCalculateIndexMax<uint32, uint32>(indexData, count, primitiveRestartIndex, indexMax);
++#endif
+ 	}
+ 	else
+ 	{
+@@ -662,6 +918,51 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  	// [ ] better cache implementation, allow to cache across frames
  
  	// reuse from cache if data didn't change
++	uint32 primitiveRestartIndex = LatteGPUState.contextNew.VGT_MULTI_PRIM_IB_RESET_INDX.get_RESTART_INDEX();
 +#ifdef __EMSCRIPTEN__
++	const uint32 rawInputBytes = (indexType == LatteIndexType::U16_BE || indexType == LatteIndexType::U16_LE) ? (count * 2u) :
++	                             (indexType == LatteIndexType::U32_BE || indexType == LatteIndexType::U32_LE) ? (count * 4u) : 0u;
++	uint64 computedRawHash = 0;
++	bool hasComputedRawHash = false;
 +	const size_t setBase = LatteIndexCache.SetBase(indexData);
 +	auto setBegin = LatteIndexCache.entry.begin() + setBase;
 +	auto setEnd = setBegin + decltype(LatteIndexCache)::NUM_WAYS;
-+	auto cacheEntry = std::find_if(setBegin, setEnd, [indexData, count, primitiveMode, indexType](const auto& entry)
++	auto cacheEntry = std::find_if(setBegin, setEnd, [indexData, count, primitiveMode, indexType, primitiveRestartIndex](const auto& entry)
 +	{
-+		return entry.lastPtr == indexData && entry.lastCount == count && entry.lastPrimitiveMode == primitiveMode && entry.lastIndexType == indexType;
++		return entry.lastPtr == indexData && entry.lastCount == count && entry.lastPrimitiveMode == primitiveMode && entry.lastIndexType == indexType && entry.lastRestartIndex == primitiveRestartIndex;
 +	});
 +	if (cacheEntry != setEnd)
++	{
++		bool valid = (cacheEntry->verifiedGen == LatteIndexCache.verifyGen);
++		if (!valid)
++		{
++			if (rawInputBytes == 0)
++			{
++				cacheEntry->verifiedGen = LatteIndexCache.verifyGen;
++				valid = true;
++			}
++			else
++			{
++				computedRawHash = LatteIndices_hashRaw(indexData, rawInputBytes);
++				hasComputedRawHash = true;
++				if (computedRawHash == cacheEntry->dataHash)
++				{
++					cacheEntry->verifiedGen = LatteIndexCache.verifyGen;
++					valid = true;
++				}
++			}
++		}
++		if (valid)
++		{
++			indexMax = cacheEntry->indexMax;
++			renderIndexType = cacheEntry->renderIndexType;
++			outputCount = cacheEntry->outputCount;
++			indexAllocation = cacheEntry->indexAllocation;
++			cacheEntry->lastUsed = LatteIndices_GetNextUsageIndex();
++			return;
++		}
++	}
 +#else
  	auto cacheEntry = std::find_if(LatteIndexCache.entry.begin(), LatteIndexCache.entry.end(), [indexData, count, primitiveMode, indexType](const auto& entry)
  	{
  		return entry.lastPtr == indexData && entry.lastCount == count && entry.lastPrimitiveMode == primitiveMode && entry.lastIndexType == indexType;
- 	});
- 	if (cacheEntry != LatteIndexCache.entry.end())
+@@ -675,6 +976,7 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+ 		cacheEntry->lastUsed = LatteIndices_GetNextUsageIndex();
+ 		return;
+ 	}
 +#endif
- 	{
- 		indexMax = cacheEntry->indexMax;
- 		renderIndexType = cacheEntry->renderIndexType;
-@@ -831,6 +937,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+ 
+ 	outputCount = 0;
+ 	if (indexType == LatteIndexType::AUTO)
+@@ -686,8 +988,6 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+ 	else
+ 		cemu_assert_debug(false);
+ 
+-	uint32 primitiveRestartIndex = LatteGPUState.contextNew.VGT_MULTI_PRIM_IB_RESET_INDX.get_RESTART_INDEX();
+-
+ 	// calculate index output size
+ 	uint32 indexOutputSize = LatteIndices_calculateIndexOutputSize(primitiveMode, indexType, count);
+ 	if (indexOutputSize == 0)
+@@ -831,6 +1131,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  				LatteIndices_convertBE<uint16>(indexData, indexOutputPtr, count, indexMax);
  #elif defined(__aarch64__)
  			LatteIndices_fastConvertU16_NEON(indexData, indexOutputPtr, count, indexMax);
 +#elif defined(LATTE_INDICES_WASM_SIMD)
-+			LatteIndices_fastConvertU16_WASM(indexData, indexOutputPtr, count, indexMax);
++			LatteIndices_fastConvertU16_WASM(indexData, indexOutputPtr, count, primitiveRestartIndex, indexMax);
  #else
  			LatteIndices_convertBE<uint16>(indexData, indexOutputPtr, count, indexMax);
  #endif
-@@ -844,6 +952,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -844,6 +1146,8 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  				LatteIndices_convertBE<uint32>(indexData, indexOutputPtr, count, indexMax);
  #elif defined(__aarch64__)
  			LatteIndices_fastConvertU32_NEON(indexData, indexOutputPtr, count, indexMax);
 +#elif defined(LATTE_INDICES_WASM_SIMD)
-+			LatteIndices_fastConvertU32_WASM(indexData, indexOutputPtr, count, indexMax);
++			LatteIndices_fastConvertU32_WASM(indexData, indexOutputPtr, count, primitiveRestartIndex, indexMax);
  #else
  			LatteIndices_convertBE<uint32>(indexData, indexOutputPtr, count, indexMax);
  #endif
-@@ -870,7 +980,11 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+@@ -870,10 +1174,17 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
  	g_renderer->indexData_uploadIndexMemory(indexAllocation);
  	performanceMonitor.cycle[performanceMonitor.cycleIndex].indexDataUploaded += indexOutputSize;
  	// get least recently used cache entry
 +#ifdef __EMSCRIPTEN__
-+	auto lruEntry = std::min_element(setBegin, setEnd, [](const auto& a, const auto& b)
++	auto lruEntry = (cacheEntry != setEnd) ? cacheEntry : std::min_element(setBegin, setEnd, [](const auto& a, const auto& b)
++	{
++		return a.lastUsed < b.lastUsed;
++	});
 +#else
  	auto lruEntry = std::min_element(LatteIndexCache.entry.begin(), LatteIndexCache.entry.end(), [](const auto& a, const auto& b)
-+#endif
  	{
  		return a.lastUsed < b.lastUsed;
  	});
++#endif
+ 	// invalidate previous allocation
+ 	if(lruEntry->lastPtr != nullptr)
+ 		g_renderer->indexData_releaseIndexMemory(lruEntry->indexAllocation);
+@@ -887,4 +1198,9 @@ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32
+ 	lruEntry->outputCount = outputCount;
+ 	lruEntry->indexAllocation = indexAllocation;
+ 	lruEntry->lastUsed = LatteIndices_GetNextUsageIndex();
++#ifdef __EMSCRIPTEN__
++	lruEntry->lastRestartIndex = primitiveRestartIndex;
++	lruEntry->verifiedGen = LatteIndexCache.verifyGen;
++	lruEntry->dataHash = rawInputBytes ? (hasComputedRawHash ? computedRawHash : LatteIndices_hashRaw(indexData, rawInputBytes)) : 0ull;
++#endif
+ }
+diff --git a/src/Cafe/HW/Latte/Core/LatteIndices.h b/src/Cafe/HW/Latte/Core/LatteIndices.h
+index 26ddb06..0a9f308 100644
+--- a/src/Cafe/HW/Latte/Core/LatteIndices.h
++++ b/src/Cafe/HW/Latte/Core/LatteIndices.h
+@@ -4,4 +4,7 @@
+ 
+ void LatteIndices_invalidate(const void* memPtr, uint32 size);
+ void LatteIndices_invalidateAll();
++#ifdef __EMSCRIPTEN__
++void LatteIndices_markNeedsVerify();
++#endif
+ void LatteIndices_decode(const void* indexData, LatteIndexType indexType, uint32 count, LattePrimitiveMode primitiveMode, uint32& indexMax, Renderer::INDEX_TYPE& renderIndexType, uint32& outputCount, Renderer::IndexAllocation& indexAllocation);
+\ No newline at end of file
 diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
-index 9c8bd67..44cd777 100644
+index 9c8bd67..e9e00f3 100644
 --- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
-@@ -87,8 +87,14 @@ LatteCachedFBO::LatteCachedFBO(uint64 key) : key(key)
+@@ -87,8 +87,16 @@ LatteCachedFBO::LatteCachedFBO(uint64 key) : key(key)
  	calculateEffectiveRenderAreaSize();
  }
  
 +static uint32 s_fboFastCacheVer = 1;
++static uint32 s_fboTexDelVer = 1;
 +static LatteCachedFBO* s_lastAppliedFBO = nullptr;
 +static uint64 s_lastAppliedFBOKey = 0;
 +static uint32 s_lastAppliedFBOVer = 0;
@@ -8737,20 +9471,22 @@ index 9c8bd67..44cd777 100644
  void LatteMRT::NotifyTextureDeletion(LatteTexture* texture)
  {
 +	s_fboFastCacheVer++;
++	s_fboTexDelVer++;
  	for (sint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
  	{
  		if (sLatteCurrentRendertargets.colorBuffer[i].view && sLatteCurrentRendertargets.colorBuffer[i].view->baseTexture == texture)
-@@ -105,6 +111,9 @@ LatteCachedFBO* LatteMRT::CreateCachedFBO(uint64 key)
+@@ -105,6 +113,10 @@ LatteCachedFBO* LatteMRT::CreateCachedFBO(uint64 key)
  
  void LatteMRT::DeleteCachedFBO(LatteCachedFBO* cfbo)
  {
 +	s_fboFastCacheVer++;
++	s_fboTexDelVer++;
 +	if (s_lastAppliedFBO == cfbo)
 +		s_lastAppliedFBO = nullptr;
  	// color textures
  	for (sint32 i = 0; i < 8; i++)
  	{
-@@ -127,11 +136,13 @@ LatteCachedFBO* g_emptyFBO = nullptr;
+@@ -127,11 +139,13 @@ LatteCachedFBO* g_emptyFBO = nullptr;
  
  void LatteMRT::SetColorAttachment(uint32 index, LatteTextureView* view)
  {
@@ -8764,7 +9500,7 @@ index 9c8bd67..44cd777 100644
  	sLatteCurrentRendertargets.depthBuffer.view = view;
  	sLatteCurrentRendertargets.depthBuffer.hasStencil = hasStencil;
  }
-@@ -180,18 +191,30 @@ void LatteMRT::ApplyCurrentState()
+@@ -180,18 +194,30 @@ void LatteMRT::ApplyCurrentState()
  		g_renderer->rendertarget_bindFramebufferObject(g_emptyFBO);
  		return;
  	}
@@ -8795,7 +9531,7 @@ index 9c8bd67..44cd777 100644
  	g_renderer->rendertarget_bindFramebufferObject(cfbo);
  	fboLookupView->list_fboLookup.push_back(cfbo);
  	// some extra checks to verify that looked up fbo matches active buffers
-@@ -203,6 +226,7 @@ void LatteMRT::ApplyCurrentState()
+@@ -203,6 +229,7 @@ void LatteMRT::ApplyCurrentState()
  
  void LatteMRT::BindColorBufferOnly(LatteTextureView* view)
  {
@@ -8803,7 +9539,7 @@ index 9c8bd67..44cd777 100644
  	cemu_assert_debug(!view->baseTexture->isDepth);
  	SetColorAttachment(0, view);
  	for (sint32 i = 1; i < 8; i++)
-@@ -213,6 +237,7 @@ void LatteMRT::BindColorBufferOnly(LatteTextureView* view)
+@@ -213,6 +240,7 @@ void LatteMRT::BindColorBufferOnly(LatteTextureView* view)
  
  void LatteMRT::BindDepthBufferOnly(LatteTextureView* view)
  {
@@ -8811,7 +9547,90 @@ index 9c8bd67..44cd777 100644
  	cemu_assert_debug(view->baseTexture->isDepth);
  	for (sint32 i = 0; i < 8; i++)
  		SetColorAttachment(i, nullptr);
-@@ -462,6 +487,26 @@ Latte::E_GX2SURFFMT LatteMRT::GetDepthBufferFormat(const LatteContextRegister& l
+@@ -335,13 +363,19 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
+ 	cemu_assert_debug(colorControlReg.get_DEGAMMA_ENABLE() == false); // not supported
+ 	// start with color buffer mask from pixel shader output
+ 	uint8 colorBufferMask = pixelShader->pixelColorOutputMask;
++	if (colorBufferMask == 0)
++		return 0;
+ 	// combine color buffer mask with color channel mask from mmCB_TARGET_MASK (disable render buffer if all colors are blocked)
+ 	uint32 channelTargetMask = lcr.CB_TARGET_MASK.get_MASK();
+-	for (uint32 i = 0; i < 8; i++)
++	for (uint32 m = colorBufferMask; m != 0; m &= m - 1)
+ 	{
+-		if (((channelTargetMask >> (i * 4)) & 0xF) == 0)
+-			colorBufferMask &= ~(1 << i);
++		uint32 i = (uint32)std::countr_zero(m);
++		if (((channelTargetMask >> (i * 4)) & 0xF) == 0 || regView[mmCB_COLOR0_BASE + i] == MPTR_NULL)
++			colorBufferMask &= ~(1u << i);
+ 	}
++	// When 0 or 1 attachment is active, the multi-attachment smaller-than-scissor filter below is a no-op
++	if (colorBufferMask == 0 || std::has_single_bit(colorBufferMask))
++		return colorBufferMask;
+ 
+ 	// on hardware pixels writes are not bounded by the color/depth buffer dimensions. Instead they are bounded by only the scissor box
+ 	// thus unlike on host APIs, you can have a smaller buffer bound (by accident) and still write to a larger render rectangle
+@@ -354,12 +388,12 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
+ 		uint32 height;
+ 	} minAssumedArea;
+ 	{
+-		float vpWidth = lcr.PA_CL_VPORT_XSCALE.get_SCALE() / 0.5f;
++		float vpWidth = lcr.PA_CL_VPORT_XSCALE.get_SCALE() * 2.0f;
+ 		float vpX = lcr.PA_CL_VPORT_XOFFSET.get_OFFSET() - lcr.PA_CL_VPORT_XSCALE.get_SCALE();
+-		float vpHeight = lcr.PA_CL_VPORT_YSCALE.get_SCALE() / -0.5f;
++		float vpHeight = lcr.PA_CL_VPORT_YSCALE.get_SCALE() * -2.0f;
+ 		float vpY = lcr.PA_CL_VPORT_YOFFSET.get_OFFSET() + lcr.PA_CL_VPORT_YSCALE.get_SCALE();
+ 
+-		cemu_assert_debug(lcr.PA_SC_GENERIC_SCISSOR_TL.get_WINDOW_OFFSET_DISABLE() == true); // todo (not exposed by GX2 API)
++		cemu_assert_debug(lcr.PA_SC_GENERIC_SCISSOR_TL.get_WINDOW_OFFSET_DISABLE() == true); // todo (not exposed by GX2 API?)
+ 		// precalculate the minimum viewport&scissor pixel extend
+ 		minAssumedArea.width = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_X();
+ 		minAssumedArea.height = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_Y();
+@@ -369,34 +403,21 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
+ 			minAssumedArea.height = static_cast<uint32>(std::clamp(vpY + std::max(vpHeight, 0.0f), 0.0f, (float)minAssumedArea.height));
+ 	}
+ 
+-	for (uint32 i = 0; i < 8; i++)
++	for (uint32 m = colorBufferMask; m != 0; m &= m - 1)
+ 	{
+-		if( (colorBufferMask&(1<<i)) == 0 )
+-			continue;
+-		if (regView[mmCB_COLOR0_BASE + i] == MPTR_NULL) [[unlikely]]
+-		{
+-			colorBufferMask &= ~(1 << i);
+-			continue;
+-		}
+-		// get width/height
++		uint32 i = (uint32)std::countr_zero(m);
++		// get width/height (division-free height check: pitchHeight / colorBufferPitch < minHeight <=> pitchHeight < minHeight * colorBufferPitch)
+ 		uint32 regColorSize = regView[mmCB_COLOR0_SIZE + i];
+-		uint32 regColorInfo = regView[mmCB_COLOR0_INFO + i];
+-		// decode color buffer reg info
+-		uint32 colorBufferPitch = (((regColorSize >> 0) & 0x3FF) + 1);
+-		colorBufferPitch <<= 3;
+-		uint32 pitchHeight = (((regColorSize >> 10) & 0xFFFFF) + 1);
+-		pitchHeight <<= 6;
+-		uint32 colorBufferHeight = pitchHeight / colorBufferPitch;
+-		uint32 colorBufferWidth = colorBufferPitch;
+-
+-		if (colorBufferWidth < minAssumedArea.width || colorBufferHeight < minAssumedArea.height)
++		uint32 colorBufferPitch = (((regColorSize >> 0) & 0x3FF) + 1) << 3;
++		uint64 pitchHeight = (uint64)(((regColorSize >> 10) & 0xFFFFF) + 1) << 6;
++		if (colorBufferPitch < minAssumedArea.width || pitchHeight < (uint64)minAssumedArea.height * colorBufferPitch)
+ 		{
+-			blockMask |= (1<<i);
++			blockMask |= (1u << i);
+ 			cemuLog_logDebugOnce(LogType::Force, "Color texture smaller than scissor/viewport");
+ 		}
+ 	}
+-	// as an dditional heuristic, only apply filter if there is more than one attachment (todo - consider depthbuffer in the count buffer?)
+-	if (!std::has_single_bit(colorBufferMask) && colorBufferMask != blockMask)
++	// as an additional heuristic, only apply filter if there is more than one attachment (todo - consider depthbuffer in the count buffer?)
++	if (colorBufferMask != blockMask)
+ 		colorBufferMask &= ~blockMask;
+ 
+ 	return colorBufferMask;
+@@ -462,6 +483,34 @@ Latte::E_GX2SURFFMT LatteMRT::GetDepthBufferFormat(const LatteContextRegister& l
  	return Latte::E_GX2SURFFMT::D16_UNORM;
  }
  
@@ -8820,142 +9639,183 @@ index 9c8bd67..44cd777 100644
 +	bool valid = false;
 +	bool retVal = false;
 +	bool depthMask = false;
++	bool depthHasStencil = false;
 +	bool allowOpt = false;
 +	bool hasValidFB = false;
 +	bool isResized = false;
 +	uint8 colorMask = 0;
 +	uint32 texVer = 0;
-+	uint32 fboVer = 0;
++	uint32 delVer = 0;
 +	uint32 scissorTL = 0, scissorBR = 0;
 +	uint32 cbBase[8]{}, cbSize[8]{}, cbInfo[8]{}, cbView[8]{};
 +	uint32 dbBase = 0, dbSize = 0, dbInfo = 0, dbView = 0;
++	LatteTextureView* colorViews[8]{};
++	LatteTextureView* depthView = nullptr;
 +	sint32 rtUpdateCount = 0;
 +	LatteTextureView* rtUpdateList[9]{};
 +	LatteMRTQuad realSize{}, effSize{};
++	uint64 lastUsed = 0;
 +};
-+static FboFastCache s_fboFast;
++static constexpr sint32 kFboFastEntries = 16;
++static FboFastCache s_fboFast[kFboFastEntries];
++static sint32 s_fboFastCurIdx = -1;
++static uint32 s_fboFastCurAttachVer = 0;
++static uint64 s_fboFastClock = 1;
 +
  bool LatteMRT::UpdateCurrentFBO()
  {
  	catchOpenGLError();
-@@ -471,6 +516,73 @@ bool LatteMRT::UpdateCurrentFBO()
+@@ -471,6 +520,84 @@ bool LatteMRT::UpdateCurrentFBO()
  	uint8 colorBufferMask = GetActiveColorBufferMask(pixelShader, LatteGPUState.contextNew);
  	bool depthBufferMask = GetActiveDepthBufferMask(LatteGPUState.contextNew);
  
 +	const uint32* regs = LatteGPUState.contextRegister;
 +	const uint32 curScissorTL = LatteGPUState.contextNew.PA_SC_GENERIC_SCISSOR_TL.getRawValue();
 +	const uint32 curScissorBR = LatteGPUState.contextNew.PA_SC_GENERIC_SCISSOR_BR.getRawValue();
-+	if (s_fboFast.valid &&
-+		s_fboFast.texVer == g_latteTexFastCacheVer &&
-+		s_fboFast.fboVer == s_fboFastCacheVer &&
-+		s_fboFast.colorMask == colorBufferMask &&
-+		s_fboFast.depthMask == depthBufferMask &&
-+		s_fboFast.scissorTL == curScissorTL &&
-+		s_fboFast.scissorBR == curScissorBR &&
-+		s_fboFast.allowOpt == LatteGPUState.allowFramebufferSizeOptimization)
-+	{
-+		bool regsMatch = true;
++	auto checkEntry = [&](sint32 idx) -> bool {
++		FboFastCache& e = s_fboFast[idx];
++		if (!e.valid ||
++			e.texVer != g_latteTexFastCacheVer ||
++			e.delVer != s_fboTexDelVer ||
++			e.colorMask != colorBufferMask ||
++			e.depthMask != depthBufferMask ||
++			e.scissorTL != curScissorTL ||
++			e.scissorBR != curScissorBR ||
++			e.allowOpt != LatteGPUState.allowFramebufferSizeOptimization)
++			return false;
++		if (depthBufferMask)
++		{
++			if (e.dbBase != regs[mmDB_HTILE_DATA_BASE] ||
++				e.dbSize != regs[mmDB_DEPTH_SIZE] ||
++				e.dbInfo != regs[mmDB_DEPTH_INFO] ||
++				e.dbView != regs[mmDB_DEPTH_VIEW])
++				return false;
++		}
 +		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
 +		{
 +			if ((colorBufferMask & (1u << i)) == 0)
 +				continue;
-+			if (s_fboFast.cbBase[i] != regs[mmCB_COLOR0_BASE + i] ||
-+				s_fboFast.cbSize[i] != regs[mmCB_COLOR0_SIZE + i] ||
-+				s_fboFast.cbInfo[i] != regs[mmCB_COLOR0_INFO + i] ||
-+				s_fboFast.cbView[i] != regs[mmCB_COLOR0_VIEW + i])
-+			{
-+				regsMatch = false;
-+				break;
-+			}
++			if (e.cbBase[i] != regs[mmCB_COLOR0_BASE + i] ||
++				e.cbSize[i] != regs[mmCB_COLOR0_SIZE + i] ||
++				e.cbInfo[i] != regs[mmCB_COLOR0_INFO + i] ||
++				e.cbView[i] != regs[mmCB_COLOR0_VIEW + i])
++				return false;
 +		}
-+		if (regsMatch && depthBufferMask)
++		const uint32 curFrame = LatteGPUState.frameCounter;
++		for (sint32 k = 0; k < e.rtUpdateCount; k++)
 +		{
-+			if (s_fboFast.dbBase != regs[mmDB_HTILE_DATA_BASE] ||
-+				s_fboFast.dbSize != regs[mmDB_DEPTH_SIZE] ||
-+				s_fboFast.dbInfo != regs[mmDB_DEPTH_INFO] ||
-+				s_fboFast.dbView != regs[mmDB_DEPTH_VIEW])
++			LatteTexture* bt = e.rtUpdateList[k]->baseTexture;
++			if (bt->forceInvalidate || bt->reloadFromDynamicTextures)
 +			{
-+				regsMatch = false;
++				e.valid = false;
++				return false;
 +			}
++			if (bt->lastDataUpdateFrameCounter != curFrame)
++				LatteTexture_UpdateDataToLatest(bt);
 +		}
-+		if (regsMatch)
++		if (idx != s_fboFastCurIdx || s_fboFastCurAttachVer != s_fboFastCacheVer)
 +		{
-+			const uint32 curFrame = LatteGPUState.frameCounter;
-+			bool texFresh = true;
-+			for (sint32 k = 0; k < s_fboFast.rtUpdateCount; k++)
-+			{
-+				LatteTexture* bt = s_fboFast.rtUpdateList[k]->baseTexture;
-+				if (bt->forceInvalidate || bt->reloadFromDynamicTextures || bt->lastDataUpdateFrameCounter != curFrame)
-+				{
-+					texFresh = false;
-+					break;
-+				}
-+			}
-+			if (texFresh)
-+			{
-+				for (sint32 k = 0; k < s_fboFast.rtUpdateCount; k++)
-+				{
-+					sLatteRenderTargetState.rtUpdateList[k] = s_fboFast.rtUpdateList[k];
-+					LatteTC_MarkTextureStillInUse(s_fboFast.rtUpdateList[k]->baseTexture);
-+				}
-+				sLatteRenderTargetState.rtUpdateListCount = s_fboFast.rtUpdateCount;
-+				sLatteRenderTargetState.currentRenderSize = s_fboFast.realSize;
-+				sLatteRenderTargetState.currentEffectiveSize = s_fboFast.effSize;
-+				sLatteRenderTargetState.renderTargetIsResized = s_fboFast.isResized;
-+				hasValidFramebufferAttached = s_fboFast.hasValidFB;
-+				return s_fboFast.retVal;
-+			}
++			for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
++				sLatteCurrentRendertargets.colorBuffer[i].view = e.colorViews[i];
++			sLatteCurrentRendertargets.depthBuffer.view = e.depthView;
++			sLatteCurrentRendertargets.depthBuffer.hasStencil = e.depthHasStencil;
++			s_fboFastCacheVer++;
++			s_fboFastCurIdx = idx;
++			s_fboFastCurAttachVer = s_fboFastCacheVer;
 +		}
++		e.lastUsed = ++s_fboFastClock;
++		for (sint32 k = 0; k < e.rtUpdateCount; k++)
++		{
++			sLatteRenderTargetState.rtUpdateList[k] = e.rtUpdateList[k];
++			LatteTC_MarkTextureStillInUse(e.rtUpdateList[k]->baseTexture);
++		}
++		sLatteRenderTargetState.rtUpdateListCount = e.rtUpdateCount;
++		sLatteRenderTargetState.currentRenderSize = e.realSize;
++		sLatteRenderTargetState.currentEffectiveSize = e.effSize;
++		sLatteRenderTargetState.renderTargetIsResized = e.isResized;
++		hasValidFramebufferAttached = e.hasValidFB;
++		return true;
++	};
++	if (s_fboFastCurIdx >= 0 && checkEntry(s_fboFastCurIdx))
++		return s_fboFast[s_fboFastCurIdx].retVal;
++	for (sint32 idx = 0; idx < kFboFastEntries; idx++)
++	{
++		if (idx == s_fboFastCurIdx)
++			continue;
++		if (checkEntry(idx))
++			return s_fboFast[idx].retVal;
 +	}
-+	s_fboFast.valid = false;
++	s_fboFastCurIdx = -1;
 +
  	bool hasResizedTexture = false; // set to true if any of the color buffers or the depth buffer reference a resized texture (via graphic pack texture rules)
  	sLatteRenderTargetState.renderTargetIsResized = false;
  	// real size
-@@ -656,6 +768,42 @@ bool LatteMRT::UpdateCurrentFBO()
+@@ -656,6 +783,64 @@ bool LatteMRT::UpdateCurrentFBO()
  		debug_printf("Render target effective size is 0. May indicate a bug in Cemu or invalid color/depth buffers\n");
  		return false;
  	}
-+	// Populate FBO fast-path cache for consecutive draws sharing identical CB/DB registers
++	// Populate 16-entry FBO fast-path cache for draws reusing CB/DB register sets across passes
 +	if (!LatteGPUState.repeatTextureInitialization)
 +	{
-+		s_fboFast.valid = true;
-+		s_fboFast.retVal = true;
-+		s_fboFast.colorMask = colorBufferMask;
-+		s_fboFast.depthMask = depthBufferMask;
-+		s_fboFast.allowOpt = LatteGPUState.allowFramebufferSizeOptimization;
-+		s_fboFast.scissorTL = curScissorTL;
-+		s_fboFast.scissorBR = curScissorBR;
-+		s_fboFast.texVer = g_latteTexFastCacheVer;
-+		s_fboFast.fboVer = s_fboFastCacheVer;
++		sint32 dstIdx = 0;
++		uint64 oldest = ~0ull;
++		for (sint32 idx = 0; idx < kFboFastEntries; idx++)
++		{
++			if (!s_fboFast[idx].valid || s_fboFast[idx].texVer != g_latteTexFastCacheVer || s_fboFast[idx].delVer != s_fboTexDelVer)
++			{
++				dstIdx = idx;
++				break;
++			}
++			if (s_fboFast[idx].lastUsed < oldest)
++			{
++				oldest = s_fboFast[idx].lastUsed;
++				dstIdx = idx;
++			}
++		}
++		FboFastCache& e = s_fboFast[dstIdx];
++		e.valid = true;
++		e.retVal = true;
++		e.colorMask = colorBufferMask;
++		e.depthMask = depthBufferMask;
++		e.allowOpt = LatteGPUState.allowFramebufferSizeOptimization;
++		e.scissorTL = curScissorTL;
++		e.scissorBR = curScissorBR;
++		e.texVer = g_latteTexFastCacheVer;
++		e.delVer = s_fboTexDelVer;
 +		for (uint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
 +		{
++			e.colorViews[i] = sLatteCurrentRendertargets.colorBuffer[i].view;
 +			if ((colorBufferMask & (1u << i)) == 0)
 +				continue;
-+			s_fboFast.cbBase[i] = regs[mmCB_COLOR0_BASE + i];
-+			s_fboFast.cbSize[i] = regs[mmCB_COLOR0_SIZE + i];
-+			s_fboFast.cbInfo[i] = regs[mmCB_COLOR0_INFO + i];
-+			s_fboFast.cbView[i] = regs[mmCB_COLOR0_VIEW + i];
++			e.cbBase[i] = regs[mmCB_COLOR0_BASE + i];
++			e.cbSize[i] = regs[mmCB_COLOR0_SIZE + i];
++			e.cbInfo[i] = regs[mmCB_COLOR0_INFO + i];
++			e.cbView[i] = regs[mmCB_COLOR0_VIEW + i];
 +		}
++		e.depthView = sLatteCurrentRendertargets.depthBuffer.view;
++		e.depthHasStencil = sLatteCurrentRendertargets.depthBuffer.hasStencil;
 +		if (depthBufferMask)
 +		{
-+			s_fboFast.dbBase = regs[mmDB_HTILE_DATA_BASE];
-+			s_fboFast.dbSize = regs[mmDB_DEPTH_SIZE];
-+			s_fboFast.dbInfo = regs[mmDB_DEPTH_INFO];
-+			s_fboFast.dbView = regs[mmDB_DEPTH_VIEW];
++			e.dbBase = regs[mmDB_HTILE_DATA_BASE];
++			e.dbSize = regs[mmDB_DEPTH_SIZE];
++			e.dbInfo = regs[mmDB_DEPTH_INFO];
++			e.dbView = regs[mmDB_DEPTH_VIEW];
 +		}
-+		s_fboFast.rtUpdateCount = sLatteRenderTargetState.rtUpdateListCount;
++		e.rtUpdateCount = sLatteRenderTargetState.rtUpdateListCount;
 +		for (sint32 k = 0; k < sLatteRenderTargetState.rtUpdateListCount; k++)
-+			s_fboFast.rtUpdateList[k] = sLatteRenderTargetState.rtUpdateList[k];
-+		s_fboFast.realSize = sLatteRenderTargetState.currentRenderSize;
-+		s_fboFast.effSize = sLatteRenderTargetState.currentEffectiveSize;
-+		s_fboFast.isResized = sLatteRenderTargetState.renderTargetIsResized;
-+		s_fboFast.hasValidFB = hasValidFramebufferAttached;
++			e.rtUpdateList[k] = sLatteRenderTargetState.rtUpdateList[k];
++		e.realSize = sLatteRenderTargetState.currentRenderSize;
++		e.effSize = sLatteRenderTargetState.currentEffectiveSize;
++		e.isResized = sLatteRenderTargetState.renderTargetIsResized;
++		e.hasValidFB = hasValidFramebufferAttached;
++		e.lastUsed = ++s_fboFastClock;
++		s_fboFastCurIdx = dstIdx;
++		s_fboFastCurAttachVer = s_fboFastCacheVer;
 +	}
  	return true;
  }
  
-@@ -988,7 +1136,9 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
+@@ -988,7 +1173,9 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
  			filter = LatteTextureView::MagFilter::kNearestNeighbor;
  		}
  	}
@@ -9053,8 +9913,22 @@ index f817f75..33427f7 100644
 \ No newline at end of file
 +void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 +void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
+diff --git a/src/Cafe/HW/Latte/Core/LatteTexture.h b/src/Cafe/HW/Latte/Core/LatteTexture.h
+index 9ea4b5f..0b4ca3d 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTexture.h
++++ b/src/Cafe/HW/Latte/Core/LatteTexture.h
+@@ -165,6 +165,9 @@ public:
+ 	uint32 lastDataUpdateFrameCounter{};
+ 	// optimization
+ 	bool useLightHash{};
++#ifdef __EMSCRIPTEN__
++	uint16 unchangedHashStreak{};
++#endif
+ 	// overwrite info
+ 	struct
+ 	{
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
-index d4a3631..f0f10da 100644
+index d4a3631..f3366fd 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
 @@ -3,6 +3,9 @@
@@ -9067,18 +9941,51 @@ index d4a3631..f0f10da 100644
  
  std::unordered_set<LatteTexture*> g_allTextures;
  
-@@ -115,12 +118,35 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -115,12 +118,68 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  		bool isCompressedFormat = hostTexture->IsCompressedFormat();
  		if( isCompressedFormat == false || memRange < 0x200 )
  		{
 -			memRange /= (4*sizeof(uint32));
 -			while( memRange-- )
 +#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
-+			if (memRange >= 64)
++			if (memRange >= 4096)
  			{
 -				hashVal += *texDataU32;
 -				hashVal = (hashVal<<3)|(hashVal>>29);
 -				texDataU32 += 4;
++				// Step 112 bytes (7 * 16, coprime to 2/3/5 pitches) reading 16B: 7x less DRAM traffic while hitting every 16B column every 7 rows
++				v128_t h0 = wasm_i32x4_splat(0);
++				v128_t h1 = wasm_i32x4_splat(0);
++				const uint8* readPtr = (const uint8*)texDataU32;
++				uint32 count = memRange / 224;
++				while (count--)
++				{
++					v128_t v0 = wasm_v128_load(readPtr);
++					v128_t v1 = wasm_v128_load(readPtr + 112);
++					readPtr += 224;
++					h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
++					h1 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h1, 3), wasm_u32x4_shr(h1, 29)), v1);
++				}
++				v128_t h = wasm_v128_xor(h0, h1);
++				hashVal = (uint32)wasm_i32x4_extract_lane(h, 0) + (uint32)wasm_i32x4_extract_lane(h, 1) +
++				          (uint32)wasm_i32x4_extract_lane(h, 2) + (uint32)wasm_i32x4_extract_lane(h, 3);
++			}
++			else if (memRange >= 256)
++			{
++				v128_t h0 = wasm_i32x4_splat(0);
++				const uint8* readPtr = (const uint8*)texDataU32;
++				uint32 count = memRange / 48;
++				while (count--)
++				{
++					v128_t v0 = wasm_v128_load(readPtr);
++					readPtr += 48;
++					h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
++				}
++				hashVal = (uint32)wasm_i32x4_extract_lane(h0, 0) + (uint32)wasm_i32x4_extract_lane(h0, 1) +
++				          (uint32)wasm_i32x4_extract_lane(h0, 2) + (uint32)wasm_i32x4_extract_lane(h0, 3);
++			}
++			else if (memRange >= 64)
++			{
 +				v128_t h0 = wasm_i32x4_splat(0);
 +				v128_t h1 = wasm_i32x4_splat(0);
 +				const uint8* readPtr = (const uint8*)texDataU32;
@@ -9108,21 +10015,21 @@ index d4a3631..f0f10da 100644
  			}
  		}
  		else
-@@ -140,6 +166,24 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -140,6 +199,24 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  		bool isCompressedFormat = hostTexture->IsCompressedFormat();
  		if( isCompressedFormat == false )
  		{
 +#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
-+			// Avoid power-of-2 column alignment (48 divides 1920, gcd(1024,48)=16 skips 12 of every 16 cols)
++			// Step 208 bytes (13 * 16, prime 13 coprime to power-of-2 & 16:9 pitches): 3.7x less DRAM traffic vs 32/112
 +			v128_t h0 = wasm_i32x4_splat(0);
 +			v128_t h1 = wasm_i32x4_splat(0);
 +			const uint8* readPtr = (const uint8*)texDataU32;
-+			uint32 count = memRange / 112;
++			uint32 count = memRange / 416;
 +			while (count--)
 +			{
 +				v128_t v0 = wasm_v128_load(readPtr);
-+				v128_t v1 = wasm_v128_load(readPtr + 16);
-+				readPtr += 112;
++				v128_t v1 = wasm_v128_load(readPtr + 208);
++				readPtr += 416;
 +				h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
 +				h1 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h1, 3), wasm_u32x4_shr(h1, 29)), v1);
 +			}
@@ -9133,7 +10040,7 @@ index d4a3631..f0f10da 100644
  			memRange /= (12*sizeof(uint32));
  			while( memRange-- )
  			{
-@@ -147,6 +191,7 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -147,6 +224,7 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  				hashVal = (hashVal<<3)|(hashVal>>29);
  				texDataU32 += 12;
  			}
@@ -9141,25 +10048,24 @@ index d4a3631..f0f10da 100644
  		}
  		else
  		{
-@@ -183,19 +228,41 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
+@@ -183,19 +261,40 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
  				hashVal = h256.m256i_u32[0] + h256.m256i_u32[1] + h256.m256i_u32[2] + h256.m256i_u32[3] + h256.m256i_u32[4] + h256.m256i_u32[5] + h256.m256i_u32[6] + h256.m256i_u32[7];
  #endif
  			}
 +#elif defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
 +			if (true)
 +			{
-+				// Step by 112 bytes (7 * 16, coprime to common power-of-2 and 16:9 pitches like 1024/1280/1920/2048)
-+				// and read 32 bytes per step so every column of a 2048x2048 linear font atlas is covered every 4 rows.
-+				// The previous scalar step of 256 bytes divided pitch=2048 evenly and left 96.9% of font atlases unhashed.
++				// Step 272 bytes (17 * 16, prime 17 coprime to 1024/1280/1920/2048 pitches): 4.8x less DRAM traffic vs 32/112,
++				// while still covering every 16-byte column of a 2048x2048 linear font atlas every 17 rows.
 +				v128_t h0 = wasm_i32x4_splat(0);
 +				v128_t h1 = wasm_i32x4_splat(0);
 +				const uint8* readPtr = (const uint8*)texDataU32;
-+				uint32 count = memRange / 112;
++				uint32 count = memRange / 544;
 +				while (count--)
 +				{
 +					v128_t v0 = wasm_v128_load(readPtr);
-+					v128_t v1 = wasm_v128_load(readPtr + 16);
-+					readPtr += 112;
++					v128_t v1 = wasm_v128_load(readPtr + 272);
++					readPtr += 544;
 +					h0 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h0, 1), wasm_u32x4_shr(h0, 31)), v0);
 +					h1 = wasm_i32x4_add(wasm_v128_xor(wasm_i32x4_shl(h1, 3), wasm_u32x4_shr(h1, 29)), v1);
 +				}
@@ -9185,7 +10091,62 @@ index d4a3631..f0f10da 100644
  				}
  				hashVal = (h64 & 0xFFFFFFFF) + (h64 >> 32);
  			}
-@@ -360,7 +427,11 @@ bool LatteTC_CleanupCheckTexture(LatteTexture* texture, uint32 currentTick)
+@@ -224,6 +323,9 @@ bool LatteTC_HasTextureChanged(LatteTexture* hostTexture, bool force)
+ 		force = true;
+ 		debug_printf("Force invalidate 0x%08x\n", hostTexture->physAddress);
+ 		hostTexture->forceInvalidate = false;
++#ifdef __EMSCRIPTEN__
++		hostTexture->unchangedHashStreak = 0;
++#endif
+ 	}
+ 	// only check each texture for updates once a frame
+ 	// todo: Instead of relying on frames, it would be better to recheck only after any GPU wait operation occurred.
+@@ -237,18 +339,44 @@ bool LatteTC_HasTextureChanged(LatteTexture* hostTexture, bool force)
+ 		// todo - remove this or find a better way to handle excluded texture invalidation checks (maybe via game profile?)
+ 		return false;
+ 	}
++#ifdef __EMSCRIPTEN__
++	// Large uncompressed non-readback textures unchanged for 30+ consecutive frames step down to staggered
++	// 2-frame (linear/R8 font atlases) or 4-frame (macro-tiled) hash cadence; any change resets streak to 0.
++	if (!force && !hostTexture->useLightHash && !hostTexture->enableReadback && !hostTexture->IsCompressedFormat() &&
++		!(hostTexture->depth == 83 && hostTexture->width == 1024 && hostTexture->height == 1024))
++	{
++		uint32 memRange = hostTexture->texDataPtrHigh - hostTexture->texDataPtrLow;
++		if (memRange >= 65536u && hostTexture->unchangedHashStreak >= 30u)
++		{
++			const bool isLinearOrR8 = hostTexture->tileMode == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED ||
++			                          hostTexture->tileMode == Latte::E_HWTILEMODE::TM_LINEAR_GENERAL ||
++			                          hostTexture->format == Latte::E_GX2SURFFMT::R8_UNORM ||
++			                          hostTexture->format == Latte::E_GX2SURFFMT::R8_G8_UNORM;
++			const uint32 mask = isLinearOrR8 ? 1u : 3u;
++			if (((LatteGPUState.frameCounter ^ (hostTexture->physAddress >> 12)) & mask) != 0u)
++				return false;
++		}
++	}
++#endif
+ 	// workaround for corrupted terrain texture in BotW after video playback
+ 	// probably would be fixed if we added support for invalidating individual slices/mips of a texture
+ 	uint32 texDataHash = LatteTexture_CalculateTextureDataHash(hostTexture);
+ 	if( texDataHash != hostTexture->texDataHash2 )
+ 	{
+ 		hostTexture->texDataHash2 = texDataHash;
++#ifdef __EMSCRIPTEN__
++		hostTexture->unchangedHashStreak = 0;
++#endif
+ 		if (hostTexture->depth == 83 && hostTexture->width == 1024 && hostTexture->height == 1024)
+ 		{
+ 			_botwLargeTexHax = LatteGPUState.frameCounter;
+ 		}
+ 		return true;
+ 	}
++#ifdef __EMSCRIPTEN__
++	if (hostTexture->unchangedHashStreak < 60u)
++		hostTexture->unchangedHashStreak++;
++#endif
+ 	if (_botwLargeTexHax != 0 && hostTexture->depth == 83 && hostTexture->width == 1024 && hostTexture->height == 1024 && _botwLargeTexHax != LatteGPUState.frameCounter)
+ 	{
+ 		_botwLargeTexHax = 0;
+@@ -360,7 +488,11 @@ bool LatteTC_CleanupCheckTexture(LatteTexture* texture, uint32 currentTick)
  	if( !texture->isUpdatedOnGPU )
  	{
  		// RAM-only textures are safe to be deleted since we can always restore them from RAM
@@ -9198,7 +10159,7 @@ index d4a3631..f0f10da 100644
  			LatteTexture_Delete(texture);
  			return true;
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp b/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp
-index 7b8a0b7..e61ffbd 100644
+index 7b8a0b7..234898f 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteTextureLegacy.cpp
 @@ -108,8 +108,32 @@ Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_
@@ -9220,7 +10181,7 @@ index 7b8a0b7..e61ffbd 100644
 +	TexRegFastEntry way[2];
 +	uint8 lru;
 +};
-+static constexpr uint32 kTexRegFastSets = 1024;
++static constexpr uint32 kTexRegFastSets = 2048;
 +static TexRegFastSet s_texRegFastCache[kTexRegFastSets] = {};
 +
  void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, uint32 glBackendBaseTexUnit, _LatteRegisterSetTextureUnit* texRegBase)
@@ -9234,7 +10195,7 @@ index 7b8a0b7..e61ffbd 100644
  	for (sint32 z = 0; z < shaderContext->textureUnitListCount; z++)
  	{
  		sint32 textureIndex = shaderContext->textureUnitList[z];
-@@ -119,6 +143,54 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
+@@ -119,6 +143,55 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
  		MPTR physAddr = (texRegister.word2.get_BASE_ADDRESS() << 8);
  		if (physAddr == MPTR_NULL)
  			continue; // invalid data
@@ -9258,10 +10219,11 @@ index 7b8a0b7..e61ffbd 100644
 +					LatteTexture* baseTexture = e.view->baseTexture;
 +					if (!baseTexture->forceInvalidate &&
 +						!baseTexture->reloadFromDynamicTextures &&
-+						baseTexture->lastDataUpdateFrameCounter == curFrame &&
 +						baseTexture->swizzle == e.swizzle &&
 +						(!e.hasMultipleMips || baseTexture->physMipAddress == e.physMipAddr))
 +					{
++						if (baseTexture->lastDataUpdateFrameCounter != curFrame)
++							LatteTexture_UpdateDataToLatest(baseTexture);
 +						set.lru = (uint8)(w ^ 1);
 +						g_renderer->texture_setLatteTexture(e.view, textureIndex + glBackendBaseTexUnit);
 +						LatteTC_MarkTextureStillInUse(baseTexture);
@@ -9289,7 +10251,7 @@ index 7b8a0b7..e61ffbd 100644
  		MPTR physMipAddr = (texRegister.word3.get_MIP_ADDRESS() << 8);
  
  		// word0
-@@ -178,7 +250,6 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
+@@ -178,7 +251,6 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
  			physAddr &= ~0x700;
  		}
  
@@ -9297,7 +10259,7 @@ index 7b8a0b7..e61ffbd 100644
  		// look for already existing texture
  		LatteTextureView* textureView;
  		if (!isDepthSampler)
-@@ -285,6 +356,30 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
+@@ -285,6 +357,30 @@ void LatteTexture_updateTexturesForStage(LatteDecompilerShader* shaderContext, u
  			texScaleV = (float)baseTexture->overwriteInfo.height / (float)baseTexture->height;
  		}
  		LatteTexture_setEffectiveTextureScale(shaderContext->shaderType, textureIndex, texScaleU, texScaleV);
@@ -10123,7 +11085,7 @@ index 80ec212..a2d989c 100644
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp b/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp
-index dcca09c..95fa9fc 100644
+index dcca09c..028e15a 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.cpp
 @@ -32,6 +32,14 @@ namespace coreinit
@@ -10202,8 +11164,60 @@ index dcca09c..95fa9fc 100644
  		// wake up any thread waiting to read a message
  		if (!msgQueue->threadQueueReceive.isEmpty())
  			msgQueue->threadQueueReceive.wakeupSingleThreadWaitQueue(true);
+@@ -124,9 +151,16 @@ namespace coreinit
+ 		return g_systemMessageQueue.GetPtr();
+ 	}
+ 
++#ifdef __EMSCRIPTEN__
++	uint32 g_webSystemMessageQueueMptr = 0;
++#endif
++
+ 	void InitializeMessageQueue()
+ 	{
+ 		OSInitMessageQueue(g_systemMessageQueue.GetPtr(), _systemMessageQueueArray.GetPtr(), _systemMessageQueueArray.GetCount());
++#ifdef __EMSCRIPTEN__
++		g_webSystemMessageQueueMptr = g_systemMessageQueue.GetMPTR();
++#endif
+ 
+ 		cafeExportRegister("coreinit", OSInitMessageQueueEx, LogType::CoreinitThread);
+ 		cafeExportRegister("coreinit", OSInitMessageQueue, LogType::CoreinitThread);
+@@ -137,3 +171,19 @@ namespace coreinit
+ 	}
+ };
+ 
++#ifdef __EMSCRIPTEN__
++uint32 WebInline_OSPeekMessageSlow(PPCInterpreter_t* hCPU, uint32 queueAddr, uint32 msgAddr)
++{
++	auto* q = (coreinit::OSMessageQueue*)memory_getPointerFromVirtualOffsetAllowNull(queueAddr);
++	auto* m = (coreinit::OSMessage*)memory_getPointerFromVirtualOffsetAllowNull(msgAddr);
++	return coreinit::OSPeekMessage(q, m) ? 1u : 0u;
++}
++
++uint32 WebInline_OSReceiveMessageSlow(PPCInterpreter_t* hCPU, uint32 queueAddr, uint32 msgAddr, uint32 flags)
++{
++	auto* q = (coreinit::OSMessageQueue*)memory_getPointerFromVirtualOffsetAllowNull(queueAddr);
++	auto* m = (coreinit::OSMessage*)memory_getPointerFromVirtualOffsetAllowNull(msgAddr);
++	return coreinit::OSReceiveMessage(q, m, flags) ? 1u : 0u;
++}
++#endif
++
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.h b/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.h
+index 35fdc3e..a8e167c 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.h
++++ b/src/Cafe/OS/libs/coreinit/coreinit_MessageQueue.h
+@@ -47,5 +47,9 @@ namespace coreinit
+ 
+ 	OSMessageQueue* OSGetSystemMessageQueue();
+ 
++#ifdef __EMSCRIPTEN__
++	extern uint32 g_webSystemMessageQueueMptr;
++#endif
++
+ 	void InitializeMessageQueue();
+ };
+\ No newline at end of file
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
-index bb31077..b725e0c 100644
+index bb31077..41de6bb 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.cpp
 @@ -2,6 +2,8 @@
@@ -10215,7 +11229,7 @@ index bb31077..b725e0c 100644
  
  #if BOOST_OS_WINDOWS
  #include <synchapi.h>
-@@ -11,10 +13,100 @@ CRITICAL_SECTION s_csSchedulerLock;
+@@ -11,10 +13,121 @@ CRITICAL_SECTION s_csSchedulerLock;
  pthread_mutex_t s_ptmSchedulerLock;
  #endif
  
@@ -10257,24 +11271,21 @@ index bb31077..b725e0c 100644
 +static inline void WebSchedLockReleasing() {}
 +#endif
 +
- void __OSLockScheduler(void* obj)
- {
- #if BOOST_OS_WINDOWS
- 	EnterCriticalSection(&s_csSchedulerLock);
-+#elif defined(__EMSCRIPTEN__)
++#ifdef __EMSCRIPTEN__
++static inline void WebLockSchedulerRaw()
++{
 +	// the lock is taken and released at a very high rate by the emulated cores; a thread that sleeps in the futex
 +	// (wake-up costs tens of microseconds in browsers) keeps losing the race and starves. The GPU thread signalling
 +	// buffer retirement lost ~25% of its time here while the game thread waited for exactly that signal in
 +	// GX2DrawDone. Spin on trylock first so waiters grab the lock as soon as it is released
 +	// (a woken futex waiter usually finds the lock re-taken by a spinning core and goes back to sleep, so keep
-+	// spinning for up to ~2ms; only long holds such as starting a new fiber thread fall through to the futex)
++	// spinning for up to ~2ms; only long holds fall through to the futex)
 +	double spinStart = 0;
 +	const bool gpuProf = t_webIsGpuThread && WebSchedProf();
 +	const double gpuWait0 = gpuProf ? emscripten_get_now() : 0.0;
 +	if (pthread_mutex_trylock(&s_ptmSchedulerLock) == 0)
 +	{
 +		WebSchedLockAcquired();
-+		s_schedulerLockCount++;
 +		return;
 +	}
 +	const bool schedProf = WebSchedProf();
@@ -10296,8 +11307,6 @@ index bb31077..b725e0c 100644
 +			WebSchedLockAcquired();
 +			if (gpuProf)
 +				g_webSchedGpuWaitUs.fetch_add((uint64)((s_schedLockAt - gpuWait0) * 1000.0), std::memory_order_relaxed);
-+			s_schedulerLockCount++;
-+			cemu_assert_debug(s_schedulerLockCount <= 1);
 +			return;
 +		}
 +		if ((i & 1023) == 1023)
@@ -10313,10 +11322,36 @@ index bb31077..b725e0c 100644
 +	WebSchedLockAcquired();
 +	if (gpuProf)
 +		g_webSchedGpuWaitUs.fetch_add((uint64)((s_schedLockAt - gpuWait0) * 1000.0), std::memory_order_relaxed);
++}
++
++void __OSWebReleaseSchedulerLockForSwitch()
++{
++	if (s_schedulerLockCount > 0)
++	{
++		WebSchedLockReleasing();
++		pthread_mutex_unlock(&s_ptmSchedulerLock);
++	}
++}
++
++void __OSWebAcquireSchedulerLockAfterSwitch()
++{
++	if (s_schedulerLockCount > 0)
++	{
++		WebLockSchedulerRaw();
++	}
++}
++#endif
++
+ void __OSLockScheduler(void* obj)
+ {
+ #if BOOST_OS_WINDOWS
+ 	EnterCriticalSection(&s_csSchedulerLock);
++#elif defined(__EMSCRIPTEN__)
++	WebLockSchedulerRaw();
  #else
  	pthread_mutex_lock(&s_ptmSchedulerLock);
  #endif
-@@ -37,6 +129,7 @@ bool __OSTryLockScheduler(void* obj)
+@@ -37,6 +150,7 @@ bool __OSTryLockScheduler(void* obj)
  #endif
  	if (r)
  	{
@@ -10324,7 +11359,7 @@ index bb31077..b725e0c 100644
  		s_schedulerLockCount++;
  		return true;
  	}
-@@ -50,6 +143,7 @@ void __OSUnlockScheduler(void* obj)
+@@ -50,6 +164,7 @@ void __OSUnlockScheduler(void* obj)
  #if BOOST_OS_WINDOWS
  	LeaveCriticalSection(&s_csSchedulerLock);
  #else
@@ -10332,7 +11367,7 @@ index bb31077..b725e0c 100644
  	pthread_mutex_unlock(&s_ptmSchedulerLock);
  #endif
  }
-@@ -112,7 +206,12 @@ namespace coreinit
+@@ -112,7 +227,12 @@ namespace coreinit
  #else
  		pthread_mutexattr_t ma;
  		pthread_mutexattr_init(&ma);
@@ -10345,8 +11380,23 @@ index bb31077..b725e0c 100644
  		pthread_mutex_init(&s_ptmSchedulerLock, &ma);
  #endif
  		cafeExportRegister("coreinit", __OSLockScheduler, LogType::Placeholder);
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.h b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.h
+index 5442ff1..99519da 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.h
++++ b/src/Cafe/OS/libs/coreinit/coreinit_Scheduler.h
+@@ -4,6 +4,10 @@ void __OSLockScheduler(void* obj = nullptr);
+ bool __OSHasSchedulerLock();
+ bool __OSTryLockScheduler(void* obj = nullptr);
+ void __OSUnlockScheduler(void* obj = nullptr);
++#ifdef __EMSCRIPTEN__
++void __OSWebReleaseSchedulerLockForSwitch();
++void __OSWebAcquireSchedulerLockAfterSwitch();
++#endif
+ 
+ namespace coreinit
+ {
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp
-index ca03b0e..3a1cf32 100644
+index ca03b0e..cadae57 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Synchronization.cpp
 @@ -26,11 +26,41 @@ namespace coreinit
@@ -10792,7 +11842,7 @@ index ca03b0e..3a1cf32 100644
  
  		// OSFastCond
  		cafeExportRegister("coreinit", OSFastCond_Init, LogType::CoreinitThreadSync);
-@@ -673,3 +864,40 @@ namespace coreinit
+@@ -673,3 +864,48 @@ namespace coreinit
  	}
  
  };
@@ -10832,24 +11882,35 @@ index ca03b0e..3a1cf32 100644
 +{
 +	return memory_getVirtualOffsetFromPointer(coreinit::OSGetCurrentThread());
 +}
++
++sint32 WebInline_OSGetSemaphoreCountSlow(uint32 semAddr)
++{
++	auto* sem = (coreinit::OSSemaphore*)memory_getPointerFromVirtualOffsetAllowNull(semAddr);
++	if (!sem)
++		return 0;
++	return coreinit::OSGetSemaphoreCount(sem);
++}
 +#endif
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-index 08b93b1..f4276df 100644
+index 08b93b1..74bffb6 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-@@ -2,6 +2,11 @@
+@@ -2,6 +2,14 @@
  #include "Cafe/HW/Espresso/PPCCallback.h"
  #include "Cafe/OS/RPL/rpl.h"
  #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
 +#include <emscripten/threading.h>
++#ifdef __wasm_simd128__
++#include <wasm_simd128.h>
++#endif
 +extern std::atomic<uint32> g_webPaused;
 +#endif
  #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
  #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
  #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
-@@ -13,6 +18,12 @@
+@@ -13,6 +21,12 @@
  #include "util/helpers/Semaphore.h"
  #include "util/helpers/ConcurrentQueue.h"
  #include "util/Fiber/Fiber.h"
@@ -10862,7 +11923,7 @@ index 08b93b1..f4276df 100644
  
  #include "util/helpers/helpers.h"
  
-@@ -68,11 +79,29 @@ namespace coreinit
+@@ -68,11 +82,29 @@ namespace coreinit
  
  	CafeStaticVar<OSThreadQueue, 3> g_coreRunQueue{coreinit::g_coreinitStaticData};
  	CounterSemaphore g_coreRunQueueThreadCount[3];
@@ -10892,7 +11953,7 @@ index 08b93b1..f4276df 100644
  
  	struct OSHostThread
  	{
-@@ -88,6 +117,10 @@ namespace coreinit
+@@ -88,6 +120,10 @@ namespace coreinit
  		uint8  padding[1024 * 128];
  		PPCInterpreter_t ppcInstance;
  		uint32 selectedCore;
@@ -10903,7 +11964,37 @@ index 08b93b1..f4276df 100644
  	};
  
  	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
-@@ -631,11 +664,83 @@ namespace coreinit
+@@ -111,6 +147,21 @@ namespace coreinit
+ 	// delete host thread
+ 	void __OSDeleteHostThread(OSThread_t* thread)
+ 	{
++#ifdef __EMSCRIPTEN__
++		// Delay deletion by 4 exits so concurrent cross-core Fiber::Switch exits are safely parked before delete
++		static OSHostThread* _deleteRing[4]{};
++		static uint32 _deleteCursor = 0;
++		cemu_assert_debug(__OSHasSchedulerLock());
++		if (_deleteRing[_deleteCursor])
++		{
++			delete _deleteRing[_deleteCursor];
++			_deleteRing[_deleteCursor] = nullptr;
++		}
++		auto hostThread = s_threadToFiber[thread];
++		s_threadToFiber.erase(thread);
++		_deleteRing[_deleteCursor] = hostThread;
++		_deleteCursor = (_deleteCursor + 1) & 3u;
++#else
+ 		static OSHostThread* _deleteQueue = nullptr;
+ 		cemu_assert_debug(__OSHasSchedulerLock());
+ 
+@@ -126,6 +177,7 @@ namespace coreinit
+ 		auto hostThread = s_threadToFiber[thread];
+ 		s_threadToFiber.erase(thread);
+ 		_deleteQueue = hostThread;
++#endif
+ 	}
+ 
+ 
+@@ -631,11 +683,83 @@ namespace coreinit
  		OSExitThread(exitCode);
  	}
  
@@ -10987,7 +12078,7 @@ index 08b93b1..f4276df 100644
  	void _OSSleepTicks_alarmHandler(uint64 currentTick, void* context)
  	{
  		cemu_assert_debug(__OSHasSchedulerLock());
-@@ -737,6 +842,11 @@ namespace coreinit
+@@ -737,6 +861,11 @@ namespace coreinit
  				continue;
  			g_coreRunQueue.GetPtr()[i].addThread(thread, thread->linkRun + i);
  			thread->currentRunQueue[i] = (g_coreRunQueue.GetPtr() + i);
@@ -10999,7 +12090,7 @@ index 08b93b1..f4276df 100644
  			g_coreRunQueueThreadCount[i].increment();
  		}
  	}
-@@ -750,6 +860,9 @@ namespace coreinit
+@@ -750,6 +879,9 @@ namespace coreinit
  				continue;
  			g_coreRunQueue.GetPtr()[i].removeThread(thread, thread->linkRun + i);
  			thread->currentRunQueue[i] = nullptr;
@@ -11009,7 +12100,7 @@ index 08b93b1..f4276df 100644
  			g_coreRunQueueThreadCount[i].decrement();
  		}
  	}
-@@ -926,9 +1039,18 @@ namespace coreinit
+@@ -926,9 +1058,18 @@ namespace coreinit
  		{
  			// temporarily boosted threads have their priority set to 0 (maximum)
  			thread->effectivePriority = 0;
@@ -11030,7 +12121,106 @@ index 08b93b1..f4276df 100644
  	}
  
  	bool OSSetThreadPriority(OSThread_t* thread, sint32 newPriority)
-@@ -1118,6 +1240,9 @@ namespace coreinit
+@@ -1036,9 +1177,21 @@ namespace coreinit
+ 
+ 	void __OSThreadLoadContext(PPCInterpreter_t* hCPU, OSThread_t* thread)
+ 	{
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++		static_assert(sizeof(FPR_t) == 16 && offsetof(FPR_t, fp0int) == 0 && offsetof(FPR_t, fp1int) == 8);
++		static_assert(sizeof(thread->context.fp_ps0[0]) == 8 && sizeof(thread->context.fp_ps1[0]) == 8);
++		// load GPR (8x v128 byte-swapped 4x32 instead of 32 scalar swaps)
++		for (uint32 i = 0; i < 32; i += 4)
++		{
++			v128_t v = wasm_v128_load(&thread->context.gpr[i]);
++			v = wasm_i8x16_shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++			wasm_v128_store(&hCPU->gpr[i], v);
++		}
++#else
+ 		// load GPR
+ 		for (uint32 i = 0; i < 32; i++)
+ 			hCPU->gpr[i] = _swapEndianU32(thread->context.gpr[i]);
++#endif
+ 
+ 		// load SPR cr, lr, ctr, xer
+ 		ppc_setCR(hCPU, thread->context.cr);
+@@ -1048,6 +1201,19 @@ namespace coreinit
+ 
+ 		hCPU->fpscr = thread->context.fpscr.fpscr;
+ 
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++		// load floating point and Gekko registers (16x v128 2x64 byte-swap + interleave)
++		for (uint32 i = 0; i < 32; i += 2)
++		{
++			v128_t p0 = wasm_v128_load(&thread->context.fp_ps0[i]);
++			p0 = wasm_i8x16_shuffle(p0, p0, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
++			v128_t p1 = wasm_v128_load(&thread->context.fp_ps1[i]);
++			p1 = wasm_i8x16_shuffle(p1, p1, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
++			wasm_v128_store(&hCPU->fpr[i], wasm_i64x2_shuffle(p0, p1, 0, 2));
++			wasm_v128_store(&hCPU->fpr[i + 1], wasm_i64x2_shuffle(p0, p1, 1, 3));
++		}
++		memcpy(hCPU->spr.UGQR, thread->context.gqr, sizeof(hCPU->spr.UGQR));
++#else
+ 		// store floating point and Gekko registers
+ 		for (uint32 i = 0; i < 32; i++)
+ 		{
+@@ -1059,15 +1225,26 @@ namespace coreinit
+ 		{
+ 			hCPU->spr.UGQR[0 + i] = thread->context.gqr[i];
+ 		}
++#endif
+ 
+ 		hCPU->instructionPointer = thread->context.srr0;
+ 	}
+ 
+ 	void __OSThreadStoreContext(PPCInterpreter_t* hCPU, OSThread_t* thread)
+ 	{
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++		// store GPR
++		for (uint32 i = 0; i < 32; i += 4)
++		{
++			v128_t v = wasm_v128_load(&hCPU->gpr[i]);
++			v = wasm_i8x16_shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++			wasm_v128_store(&thread->context.gpr[i], v);
++		}
++#else
+ 		// store GPR
+ 		for (uint32 i = 0; i < 32; i++)
+ 			thread->context.gpr[i] = _swapEndianU32(hCPU->gpr[i]);
++#endif
+ 		// store SPRs
+ 		thread->context.cr = ppc_getCR(hCPU);
+ 		thread->context.lr = _swapEndianU32(hCPU->spr.LR);
+@@ -1077,6 +1254,21 @@ namespace coreinit
+ 		thread->context.fpscr.fpscr = hCPU->fpscr;
+ 		thread->context.fpscr.padding = 0;
+ 
++#if defined(__EMSCRIPTEN__) && defined(__wasm_simd128__)
++		// store floating point and Gekko registers
++		for (uint32 i = 0; i < 32; i += 2)
++		{
++			v128_t f0 = wasm_v128_load(&hCPU->fpr[i]);
++			v128_t f1 = wasm_v128_load(&hCPU->fpr[i + 1]);
++			v128_t p0 = wasm_i64x2_shuffle(f0, f1, 0, 2);
++			p0 = wasm_i8x16_shuffle(p0, p0, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
++			v128_t p1 = wasm_i64x2_shuffle(f0, f1, 1, 3);
++			p1 = wasm_i8x16_shuffle(p1, p1, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
++			wasm_v128_store(&thread->context.fp_ps0[i], p0);
++			wasm_v128_store(&thread->context.fp_ps1[i], p1);
++		}
++		memcpy(thread->context.gqr, hCPU->spr.UGQR, sizeof(thread->context.gqr));
++#else
+ 		// store floating point and Gekko registers
+ 		for (uint32 i = 0; i < 32; i++)
+ 		{
+@@ -1088,6 +1280,7 @@ namespace coreinit
+ 		{
+ 			thread->context.gqr[i] = hCPU->spr.UGQR[0 + i];
+ 		}
++#endif
+ 
+ 		thread->context.srr0 = hCPU->instructionPointer;
+ 	}
+@@ -1118,6 +1311,9 @@ namespace coreinit
  		else
  			executedCycles -= hCPU->skippedCycles;
  		thread->totalCycles += (uint64)executedCycles;
@@ -11040,7 +12230,7 @@ index 08b93b1..f4276df 100644
  		// store context and set current thread to null
  		__OSThreadStoreContext(hCPU, thread);
  		OSSetCurrentThread(OSGetCoreId(), nullptr);
-@@ -1134,6 +1259,11 @@ namespace coreinit
+@@ -1134,6 +1330,11 @@ namespace coreinit
  		hCPU->coreInterruptMask = 1;
  		PPCInterpreter_setCurrentInstance(hCPU);
  		OSSetCurrentThread(OSGetCoreId(), thread);
@@ -11052,7 +12242,7 @@ index 08b93b1..f4276df 100644
  		__OSThreadLoadContext(hCPU, thread);
  		thread->context.upir = coreIndex;
  		thread->quantumTicks = ppcThreadQuantum;
-@@ -1148,7 +1278,28 @@ namespace coreinit
+@@ -1148,7 +1349,28 @@ namespace coreinit
  	{
  		uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
  		// run one timeslice
@@ -11081,7 +12271,7 @@ index 08b93b1..f4276df 100644
  		hCPU->skippedCycles = 0;
  		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
  		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
-@@ -1199,6 +1350,10 @@ namespace coreinit
+@@ -1199,6 +1421,10 @@ namespace coreinit
  
  	void __OSCheckSystemEvents()
  	{
@@ -11092,7 +12282,7 @@ index 08b93b1..f4276df 100644
  		// AX update
  		snd_core::AXOut_update();
  		// alarm update
-@@ -1216,6 +1371,9 @@ namespace coreinit
+@@ -1216,6 +1442,9 @@ namespace coreinit
  		bool isMainCore = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
  		sint32 coreIndex = t_assignedCoreIndex;
  		__OSUnlockScheduler();
@@ -11102,7 +12292,7 @@ index 08b93b1..f4276df 100644
  		while (true)
  		{
  			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
-@@ -1226,12 +1384,26 @@ namespace coreinit
+@@ -1226,12 +1455,26 @@ namespace coreinit
  				{
  					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
  					__OSSwitchToThreadFiber(nextThread, coreIndex);
@@ -11129,7 +12319,7 @@ index 08b93b1..f4276df 100644
  				if(g_isMulticoreMode == false)
  					coreIndex = (coreIndex + 1) % 3;
  			}
-@@ -1245,12 +1417,24 @@ namespace coreinit
+@@ -1245,12 +1488,24 @@ namespace coreinit
  		}
  	}
  
@@ -11154,7 +12344,7 @@ index 08b93b1..f4276df 100644
  
  		//if (ppcInterpreterCurrentInstance)
  		//	debug_printf("Core %d store thread %08x (t = %d)\n", hostThread->ppcInstance.sprNew.UPIR, memory_getVirtualOffsetFromPointer(hostThread->thread), t_assignedCoreIndex);
-@@ -1280,6 +1464,27 @@ namespace coreinit
+@@ -1280,6 +1535,27 @@ namespace coreinit
  		bool isMainThread = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
  
  		// find next thread to run
@@ -11182,7 +12372,7 @@ index 08b93b1..f4276df 100644
  		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
  		if(isMainThread)
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
-@@ -1292,11 +1497,18 @@ namespace coreinit
+@@ -1292,11 +1568,18 @@ namespace coreinit
  		{
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
  		}
@@ -11201,7 +12391,7 @@ index 08b93b1..f4276df 100644
  		__OSLoadThread(hostThread->m_thread, &hostThread->ppcInstance, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
  	}
-@@ -1316,6 +1528,10 @@ namespace coreinit
+@@ -1316,6 +1599,10 @@ namespace coreinit
  		PPCInterpreter_t* hCPU = &hostThread->ppcInstance;
  		__OSLoadThread(hostThread->m_thread, hCPU, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
@@ -11212,7 +12402,7 @@ index 08b93b1..f4276df 100644
  		__OSUnlockScheduler(); // lock is always held when switching to a fiber, so we need to unlock it here
  		while (true)
  		{
-@@ -1332,6 +1548,40 @@ namespace coreinit
+@@ -1332,6 +1619,40 @@ namespace coreinit
  			hCPU->reservedMemAddr = 0;
  			hCPU->reservedMemValue = 0;
  
@@ -11253,7 +12443,7 @@ index 08b93b1..f4276df 100644
  			// reschedule
  			__OSLockScheduler();
  			__OSThreadSwitchToNext();
-@@ -1339,7 +1589,7 @@ namespace coreinit
+@@ -1339,7 +1660,7 @@ namespace coreinit
  		}
  	}
  
@@ -11262,7 +12452,7 @@ index 08b93b1..f4276df 100644
  	#include <unistd.h>
  	#include <sys/prctl.h>
  
-@@ -1360,7 +1610,7 @@ namespace coreinit
+@@ -1360,7 +1681,7 @@ namespace coreinit
  
  		ConfigureHostFloatingPointEnvironment();
  
@@ -11271,7 +12461,7 @@ index 08b93b1..f4276df 100644
  		if (g_gdbstub)
  		{
  			// need to allow the GDBStub to attach to our thread
-@@ -1426,7 +1676,7 @@ namespace coreinit
+@@ -1426,7 +1747,7 @@ namespace coreinit
  			threadItr.join();
  		sSchedulerThreads.clear();
  		g_schedulerThreadHandles.clear();
@@ -11280,7 +12470,7 @@ index 08b93b1..f4276df 100644
  		{
  			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
  			g_schedulerThreadIds.clear();
-@@ -1602,7 +1852,11 @@ namespace coreinit
+@@ -1602,7 +1923,11 @@ namespace coreinit
  		cafeExportRegister("coreinit", OSSleepThread, LogType::CoreinitThread);
  		cafeExportRegister("coreinit", OSWakeupThread, LogType::CoreinitThread);
  
@@ -11292,7 +12482,7 @@ index 08b93b1..f4276df 100644
  		cafeExportRegister("coreinit", OSSleepTicks, LogType::CoreinitThread);
  
  		cafeExportRegister("coreinit", OSSetThreadDeallocator, LogType::CoreinitThread);
-@@ -1631,6 +1885,9 @@ namespace coreinit
+@@ -1631,6 +1956,9 @@ namespace coreinit
  		{
  			g_coreRunQueueThreadCount[i].reset();
  			OSInitThreadQueue(g_coreRunQueue.GetPtr() + i);
@@ -11302,7 +12492,7 @@ index 08b93b1..f4276df 100644
  		}
  		for (sint32 i = 0; i < Espresso::CORE_COUNT; i++)
  			__currentCoreThread[i] = nullptr;
-@@ -1638,3 +1895,109 @@ namespace coreinit
+@@ -1638,3 +1966,109 @@ namespace coreinit
  		__OSInitTerminatorThreads();
  	}
  }
@@ -11427,7 +12617,7 @@ index 951ddfe..6da44ac 100644
  	void InitializeThread();
  
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Command.cpp b/src/Cafe/OS/libs/gx2/GX2_Command.cpp
-index 08397ec..5353e77 100644
+index 08397ec..2725dea 100644
 --- a/src/Cafe/OS/libs/gx2/GX2_Command.cpp
 +++ b/src/Cafe/OS/libs/gx2/GX2_Command.cpp
 @@ -323,21 +323,8 @@ namespace GX2
@@ -11507,7 +12697,7 @@ index 08397ec..5353e77 100644
  		cafeExportRegister("gx2", GX2DirectCallDisplayList, LogType::GX2);
  		cafeExportRegister("gx2", GX2CopyDisplayList, LogType::GX2);
  
-@@ -541,3 +567,25 @@ namespace GX2
+@@ -541,3 +567,85 @@ namespace GX2
      }
  
  }
@@ -11531,6 +12721,66 @@ index 08397ec..5353e77 100644
 +	wp[2] = 0u;
 +	wp[3] = size >> 2;
 +	cb.currentWritePtr = wp + 4;
++}
++
++static inline void WebInline_GX2SubmitUniformBlockSlow(PPCInterpreter_t* hCPU, uint32 regBase, uint32 index, uint32 size, uint32 addr)
++{
++	auto& cb = GX2::s_perCoreCBState[hCPU->spr.UPIR];
++	uint32be* wp = cb.currentWritePtr;
++	if (!wp)
++		return;
++	if ((uint32)(wp - cb.bufferPtr) + 9 > cb.bufferSizeInU32s)
++	{
++		GX2::GX2Command_Flush(9, true);
++		wp = cb.currentWritePtr;
++		if (!wp)
++			return;
++	}
++	wp[0] = pm4HeaderType3(IT_SET_RESOURCE, 8);
++	wp[1] = regBase + index * 7;
++	wp[2] = memory_virtualToPhysical(addr);
++	wp[3] = size - 1;
++	wp[4] = 0u;
++	wp[5] = 1u;
++	wp[6] = 0u;
++	wp[7] = 0u;
++	wp[8] = 0xC0000000u;
++	cb.currentWritePtr = wp + 9;
++}
++
++void WebInline_GX2SetVertexUniformBlockSlow(PPCInterpreter_t* hCPU, uint32 index, uint32 size, uint32 addr)
++{
++	WebInline_GX2SubmitUniformBlockSlow(hCPU, mmSQ_VTX_UNIFORM_BLOCK_START - mmSQ_TEX_RESOURCE_WORD0, index, size, addr);
++}
++
++void WebInline_GX2SetPixelUniformBlockSlow(PPCInterpreter_t* hCPU, uint32 index, uint32 size, uint32 addr)
++{
++	WebInline_GX2SubmitUniformBlockSlow(hCPU, mmSQ_PS_UNIFORM_BLOCK_START - mmSQ_TEX_RESOURCE_WORD0, index, size, addr);
++}
++
++void WebInline_GX2SetAttribBufferSlow(PPCInterpreter_t* hCPU, uint32 index, uint32 size, uint32 stride, uint32 addr)
++{
++	auto& cb = GX2::s_perCoreCBState[hCPU->spr.UPIR];
++	uint32be* wp = cb.currentWritePtr;
++	if (!wp)
++		return;
++	if ((uint32)(wp - cb.bufferPtr) + 9 > cb.bufferSizeInU32s)
++	{
++		GX2::GX2Command_Flush(9, true);
++		wp = cb.currentWritePtr;
++		if (!wp)
++			return;
++	}
++	wp[0] = pm4HeaderType3(IT_SET_RESOURCE, 8);
++	wp[1] = 0x8C0u + index * 7;
++	wp[2] = memory_virtualToPhysical(addr);
++	wp[3] = size - 1;
++	wp[4] = (stride & 0xFFFFu) << 11;
++	wp[5] = 0u;
++	wp[6] = 0u;
++	wp[7] = 0u;
++	wp[8] = 0xC0000000u;
++	cb.currentWritePtr = wp + 9;
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/gx2/GX2_Command.h b/src/Cafe/OS/libs/gx2/GX2_Command.h
