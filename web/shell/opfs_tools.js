@@ -487,7 +487,7 @@ export async function deleteSave(titleId) {
 
 export async function clearShaderCache(titleId = null) {
   let removed = 0;
-  for (const sub of ["cemu/shaderCache/transferable", "cemu/shaderCache/precompiled", "cemu/cache"]) {
+  for (const sub of ["cemu/shaderCache/webgpu", "cemu/shaderCache/transferable", "cemu/shaderCache/precompiled", "cemu/cache"]) {
     let dir;
     try { dir = await getOpfsDir(sub, false); } catch { continue; }
     for await (const [name] of dir.entries()) {
@@ -510,7 +510,11 @@ export function getRecentNfc() {
   try { return JSON.parse(localStorage.getItem(NFC_RECENT_KEY) || "[]"); } catch { return []; }
 }
 
-export async function stageNfcFile(name, arrayBuffer) {
+export function stageNfcFile(name, arrayBuffer) {
+  return _stageNfcFile(name, arrayBuffer);
+}
+
+async function _stageNfcFile(name, arrayBuffer) {
   const safe = (name || "amiibo.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
   const rel = `cemu/nfc/${safe}`;
   await writeOpfsBytes(rel, new Uint8Array(arrayBuffer));
@@ -519,4 +523,125 @@ export async function stageNfcFile(name, arrayBuffer) {
   recent.unshift({ name: name || safe, wasmPath });
   localStorage.setItem(NFC_RECENT_KEY, JSON.stringify(recent.slice(0, 10)));
   return wasmPath;
+}
+
+// ---------- Full Backup & Restore (Settings + Input Profiles + Game Profiles + Accounts + Saves) ----------
+
+const BACKUP_LS_KEYS = [
+  "cemu.settings",
+  "cemu.titles",
+  "cemu.profiles",
+  "cemu.controllers",
+  "cemu.hotkeys",
+  "cemu.gfxpacks",
+  "cemu.gameProfiles",
+  "cemu.lang",
+];
+
+async function collectOpfsDirIntoZip(relDir, zipPrefix, entries) {
+  let dir;
+  try {
+    dir = await getOpfsDir(relDir, false);
+  } catch {
+    return 0;
+  }
+  const files = await collectOpfsFiles(dir);
+  let count = 0;
+  for (const f of files) {
+    entries.push({
+      path: `${zipPrefix}/${f.path}`,
+      bytes: new Uint8Array(await f.file.arrayBuffer()),
+    });
+    count++;
+  }
+  return count;
+}
+
+export async function exportFullBackupZip({ includeSaves = true } = {}) {
+  const lsData = {};
+  for (const k of BACKUP_LS_KEYS) {
+    const v = localStorage.getItem(k);
+    if (v !== null) lsData[k] = v;
+  }
+
+  const manifest = {
+    format: "cemu-web-backup",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    includeSaves: !!includeSaves,
+    localStorage: lsData,
+  };
+
+  const entries = [
+    {
+      path: "cemu-web-backup.json",
+      bytes: new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+    },
+  ];
+
+  let opfsFiles = 0;
+  opfsFiles += await collectOpfsDirIntoZip("cemu/gameProfiles", "opfs/cemu/gameProfiles", entries);
+  opfsFiles += await collectOpfsDirIntoZip("cemu/mlc01/usr/save/system/act", "opfs/cemu/mlc01/usr/save/system/act", entries);
+
+  let saveFiles = 0;
+  if (includeSaves) {
+    saveFiles += await collectOpfsDirIntoZip("cemu/mlc01/usr/save/00050000", "opfs/cemu/mlc01/usr/save/00050000", entries);
+    saveFiles += await collectOpfsDirIntoZip("cemu/mlc01/usr/save/00050010", "opfs/cemu/mlc01/usr/save/00050010", entries);
+  }
+
+  const blob = makeZip(entries);
+  return {
+    blob,
+    keyCount: Object.keys(lsData).length,
+    opfsFiles: opfsFiles + saveFiles,
+    saveFiles,
+    totalBytes: blob.size,
+  };
+}
+
+function isSafeBackupOpfsPath(rel) {
+  if (!rel || rel.includes("..") || rel.includes("\\") || rel.startsWith("/")) return false;
+  return (
+    rel.startsWith("cemu/gameProfiles/") ||
+    rel.startsWith("cemu/mlc01/usr/save/")
+  );
+}
+
+export async function importFullBackupZip(arrayBuffer) {
+  const entries = await unzipEntries(arrayBuffer);
+  const metaEntry = entries.find((e) => e.path.replace(/^\/+/, "") === "cemu-web-backup.json");
+  if (!metaEntry) {
+    throw new Error("invalid_backup");
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(metaEntry.bytes));
+  } catch {
+    throw new Error("invalid_backup");
+  }
+  if (!manifest || manifest.format !== "cemu-web-backup" || manifest.version !== 1) {
+    throw new Error("invalid_backup");
+  }
+
+  let restoredKeys = 0;
+  if (manifest.localStorage && typeof manifest.localStorage === "object") {
+    for (const k of BACKUP_LS_KEYS) {
+      if (typeof manifest.localStorage[k] === "string") {
+        localStorage.setItem(k, manifest.localStorage[k]);
+        restoredKeys++;
+      }
+    }
+  }
+
+  let restoredFiles = 0;
+  for (const e of entries) {
+    const clean = e.path.replace(/^\/+/, "");
+    if (!clean.startsWith("opfs/")) continue;
+    const rel = clean.slice("opfs/".length);
+    if (!isSafeBackupOpfsPath(rel)) continue;
+    await writeOpfsBytes(rel, e.bytes);
+    restoredFiles++;
+  }
+
+  return { restoredKeys, restoredFiles, exportedAt: manifest.exportedAt || "" };
 }

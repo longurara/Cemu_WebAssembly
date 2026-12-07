@@ -25,6 +25,7 @@
 #include "Common/ExceptionHandler/ExceptionHandler.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include <emscripten.h>
+#include <emscripten/threading.h>
 #include <malloc.h>
 #include <unistd.h>
 #if defined(CEMU_WEB_WASMFS)
@@ -347,6 +348,21 @@ extern "C" EMSCRIPTEN_KEEPALIVE int cemu_web_get_rumble(int playerIdx)
 		return 0;
 	auto ctrl = InputManager::instance().get_controller((size_t)playerIdx);
 	return (ctrl && ctrl->is_rumble_active()) ? 1 : 0;
+}
+
+std::atomic<uint32> g_webPaused{0};
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_paused(int paused)
+{
+	uint32 val = paused ? 1u : 0u;
+	uint32 prev = g_webPaused.exchange(val, std::memory_order_acq_rel);
+	if (prev && !val)
+		emscripten_futex_wake(&g_webPaused, 0x7FFFFFFF);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int cemu_web_is_paused()
+{
+	return g_webPaused.load(std::memory_order_acquire) ? 1 : 0;
 }
 
 // Native Cemu runtime control exports (CPU timer speed, NFC/amiibo, debug flags, video params, memory)

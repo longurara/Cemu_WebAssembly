@@ -9319,7 +9319,7 @@ index 743ab67..0dbd987 100644
  	ExitThread(0);
  	#else
 diff --git a/src/Cafe/HW/Latte/Core/LatteTiming.cpp b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
-index 60f4c52..3f33402 100644
+index 60f4c52..6c0efe9 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTiming.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteTiming.cpp
 @@ -6,6 +6,8 @@
@@ -9331,7 +9331,7 @@ index 60f4c52..3f33402 100644
  
  sint32 s_customVsyncFrequency = -1;
  
-@@ -68,15 +70,23 @@ bool LatteTiming_IsUsingHostDrivenVSync()
+@@ -68,15 +70,30 @@ bool LatteTiming_IsUsingHostDrivenVSync()
  	return s_usingHostDrivenVSync;
  }
  
@@ -9349,13 +9349,20 @@ index 60f4c52..3f33402 100644
  
 +std::atomic<uint64> g_webVsyncSignals{0};
 +std::atomic<uint64> g_webVsyncPolls{0};
++#if defined(__EMSCRIPTEN__)
++extern std::atomic<uint32> g_webPaused;
++#endif
  void LatteTiming_signalVsync()
  {
++#if defined(__EMSCRIPTEN__)
++	if (g_webPaused.load(std::memory_order_relaxed))
++		return;
++#endif
 +	g_webVsyncSignals++;
  	static uint32 s_vsyncIntervalCounter = 0;
  
  	if (!LatteGPUState.gx2InitCalled)
-@@ -152,15 +162,51 @@ void LatteTiming_NotifyHostVSync()
+@@ -152,15 +169,51 @@ void LatteTiming_NotifyHostVSync()
  	LatteTiming_signalVsync();
  }
  
@@ -10317,20 +10324,22 @@ index ca03b0e..0bf9c91 100644
 +}
 +#endif
 diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-index 08b93b1..84c8221 100644
+index 08b93b1..93fadb9 100644
 --- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
 +++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
-@@ -2,6 +2,9 @@
+@@ -2,6 +2,11 @@
  #include "Cafe/HW/Espresso/PPCCallback.h"
  #include "Cafe/OS/RPL/rpl.h"
  #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
++#include <emscripten/threading.h>
++extern std::atomic<uint32> g_webPaused;
 +#endif
  #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
  #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
  #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
-@@ -13,6 +16,11 @@
+@@ -13,6 +18,11 @@
  #include "util/helpers/Semaphore.h"
  #include "util/helpers/ConcurrentQueue.h"
  #include "util/Fiber/Fiber.h"
@@ -10342,7 +10351,7 @@ index 08b93b1..84c8221 100644
  
  #include "util/helpers/helpers.h"
  
-@@ -68,11 +76,29 @@ namespace coreinit
+@@ -68,11 +78,29 @@ namespace coreinit
  
  	CafeStaticVar<OSThreadQueue, 3> g_coreRunQueue{coreinit::g_coreinitStaticData};
  	CounterSemaphore g_coreRunQueueThreadCount[3];
@@ -10372,7 +10381,7 @@ index 08b93b1..84c8221 100644
  
  	struct OSHostThread
  	{
-@@ -88,6 +114,10 @@ namespace coreinit
+@@ -88,6 +116,10 @@ namespace coreinit
  		uint8  padding[1024 * 128];
  		PPCInterpreter_t ppcInstance;
  		uint32 selectedCore;
@@ -10383,7 +10392,7 @@ index 08b93b1..84c8221 100644
  	};
  
  	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
-@@ -631,8 +661,40 @@ namespace coreinit
+@@ -631,8 +663,42 @@ namespace coreinit
  		OSExitThread(exitCode);
  	}
  
@@ -10392,6 +10401,8 @@ index 08b93b1..84c8221 100644
  	void OSYieldThread()
  	{
 +#ifdef __EMSCRIPTEN__
++		while (::g_webPaused.load(std::memory_order_acquire))
++			emscripten_futex_wait(&::g_webPaused, 1, 50.0);
 +		// Fast path: games spin on OSYieldThread (BotW ~100k calls/s). Every guest thread is its own pthread here, so the
 +		// regular path costs two futex handoffs on the main core (to the idle loop fiber and back) just to find out that
 +		// the yielding thread is still the best candidate. Check g_coreRunQueueMinPrio[core] lock-free first so spinning
@@ -10424,7 +10435,7 @@ index 08b93b1..84c8221 100644
  		PPCCore_switchToScheduler();
  	}
  
-@@ -737,6 +799,11 @@ namespace coreinit
+@@ -737,6 +803,11 @@ namespace coreinit
  				continue;
  			g_coreRunQueue.GetPtr()[i].addThread(thread, thread->linkRun + i);
  			thread->currentRunQueue[i] = (g_coreRunQueue.GetPtr() + i);
@@ -10436,7 +10447,7 @@ index 08b93b1..84c8221 100644
  			g_coreRunQueueThreadCount[i].increment();
  		}
  	}
-@@ -750,6 +817,9 @@ namespace coreinit
+@@ -750,6 +821,9 @@ namespace coreinit
  				continue;
  			g_coreRunQueue.GetPtr()[i].removeThread(thread, thread->linkRun + i);
  			thread->currentRunQueue[i] = nullptr;
@@ -10446,7 +10457,7 @@ index 08b93b1..84c8221 100644
  			g_coreRunQueueThreadCount[i].decrement();
  		}
  	}
-@@ -926,9 +996,18 @@ namespace coreinit
+@@ -926,9 +1000,18 @@ namespace coreinit
  		{
  			// temporarily boosted threads have their priority set to 0 (maximum)
  			thread->effectivePriority = 0;
@@ -10467,7 +10478,7 @@ index 08b93b1..84c8221 100644
  	}
  
  	bool OSSetThreadPriority(OSThread_t* thread, sint32 newPriority)
-@@ -1118,6 +1197,9 @@ namespace coreinit
+@@ -1118,6 +1201,9 @@ namespace coreinit
  		else
  			executedCycles -= hCPU->skippedCycles;
  		thread->totalCycles += (uint64)executedCycles;
@@ -10477,7 +10488,7 @@ index 08b93b1..84c8221 100644
  		// store context and set current thread to null
  		__OSThreadStoreContext(hCPU, thread);
  		OSSetCurrentThread(OSGetCoreId(), nullptr);
-@@ -1134,6 +1216,11 @@ namespace coreinit
+@@ -1134,6 +1220,11 @@ namespace coreinit
  		hCPU->coreInterruptMask = 1;
  		PPCInterpreter_setCurrentInstance(hCPU);
  		OSSetCurrentThread(OSGetCoreId(), thread);
@@ -10489,7 +10500,7 @@ index 08b93b1..84c8221 100644
  		__OSThreadLoadContext(hCPU, thread);
  		thread->context.upir = coreIndex;
  		thread->quantumTicks = ppcThreadQuantum;
-@@ -1148,7 +1235,28 @@ namespace coreinit
+@@ -1148,7 +1239,28 @@ namespace coreinit
  	{
  		uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
  		// run one timeslice
@@ -10518,7 +10529,7 @@ index 08b93b1..84c8221 100644
  		hCPU->skippedCycles = 0;
  		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
  		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
-@@ -1199,6 +1307,10 @@ namespace coreinit
+@@ -1199,6 +1311,10 @@ namespace coreinit
  
  	void __OSCheckSystemEvents()
  	{
@@ -10529,7 +10540,7 @@ index 08b93b1..84c8221 100644
  		// AX update
  		snd_core::AXOut_update();
  		// alarm update
-@@ -1245,12 +1357,23 @@ namespace coreinit
+@@ -1245,12 +1361,23 @@ namespace coreinit
  		}
  	}
  
@@ -10553,7 +10564,7 @@ index 08b93b1..84c8221 100644
  
  		//if (ppcInterpreterCurrentInstance)
  		//	debug_printf("Core %d store thread %08x (t = %d)\n", hostThread->ppcInstance.sprNew.UPIR, memory_getVirtualOffsetFromPointer(hostThread->thread), t_assignedCoreIndex);
-@@ -1280,6 +1403,26 @@ namespace coreinit
+@@ -1280,6 +1407,26 @@ namespace coreinit
  		bool isMainThread = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
  
  		// find next thread to run
@@ -10580,7 +10591,7 @@ index 08b93b1..84c8221 100644
  		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
  		if(isMainThread)
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
-@@ -1292,11 +1435,17 @@ namespace coreinit
+@@ -1292,11 +1439,17 @@ namespace coreinit
  		{
  			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
  		}
@@ -10598,7 +10609,7 @@ index 08b93b1..84c8221 100644
  		__OSLoadThread(hostThread->m_thread, &hostThread->ppcInstance, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
  	}
-@@ -1316,6 +1465,9 @@ namespace coreinit
+@@ -1316,6 +1469,9 @@ namespace coreinit
  		PPCInterpreter_t* hCPU = &hostThread->ppcInstance;
  		__OSLoadThread(hostThread->m_thread, hCPU, hostThread->selectedCore);
  		__OSThreadStartTimeslice(hostThread->m_thread, &hostThread->ppcInstance);
@@ -10608,7 +10619,7 @@ index 08b93b1..84c8221 100644
  		__OSUnlockScheduler(); // lock is always held when switching to a fiber, so we need to unlock it here
  		while (true)
  		{
-@@ -1332,6 +1484,40 @@ namespace coreinit
+@@ -1332,6 +1488,40 @@ namespace coreinit
  			hCPU->reservedMemAddr = 0;
  			hCPU->reservedMemValue = 0;
  
@@ -10649,7 +10660,7 @@ index 08b93b1..84c8221 100644
  			// reschedule
  			__OSLockScheduler();
  			__OSThreadSwitchToNext();
-@@ -1339,7 +1525,7 @@ namespace coreinit
+@@ -1339,7 +1529,7 @@ namespace coreinit
  		}
  	}
  
@@ -10658,7 +10669,7 @@ index 08b93b1..84c8221 100644
  	#include <unistd.h>
  	#include <sys/prctl.h>
  
-@@ -1360,7 +1546,7 @@ namespace coreinit
+@@ -1360,7 +1550,7 @@ namespace coreinit
  
  		ConfigureHostFloatingPointEnvironment();
  
@@ -10667,7 +10678,7 @@ index 08b93b1..84c8221 100644
  		if (g_gdbstub)
  		{
  			// need to allow the GDBStub to attach to our thread
-@@ -1426,7 +1612,7 @@ namespace coreinit
+@@ -1426,7 +1616,7 @@ namespace coreinit
  			threadItr.join();
  		sSchedulerThreads.clear();
  		g_schedulerThreadHandles.clear();
@@ -10676,7 +10687,7 @@ index 08b93b1..84c8221 100644
  		{
  			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
  			g_schedulerThreadIds.clear();
-@@ -1631,6 +1817,9 @@ namespace coreinit
+@@ -1631,6 +1821,9 @@ namespace coreinit
  		{
  			g_coreRunQueueThreadCount[i].reset();
  			OSInitThreadQueue(g_coreRunQueue.GetPtr() + i);
@@ -10686,7 +10697,7 @@ index 08b93b1..84c8221 100644
  		}
  		for (sint32 i = 0; i < Espresso::CORE_COUNT; i++)
  			__currentCoreThread[i] = nullptr;
-@@ -1638,3 +1827,94 @@ namespace coreinit
+@@ -1638,3 +1831,94 @@ namespace coreinit
  		__OSInitTerminatorThreads();
  	}
  }
@@ -11093,6 +11104,67 @@ index f4933a6..a1b4b8c 100644
  		LatteAsyncCommand_queueTextureCopy(srcCopy, dstCopy, copyRect);
  		// cpu copies have to be finished by the time GX2CopySurface returns
  		// since we delegate the copy to the Latte thread, we have to wait for it to finish here
+diff --git a/src/Cafe/OS/libs/mic/mic.cpp b/src/Cafe/OS/libs/mic/mic.cpp
+index 2e7cbed..c18dd7d 100644
+--- a/src/Cafe/OS/libs/mic/mic.cpp
++++ b/src/Cafe/OS/libs/mic/mic.cpp
+@@ -3,6 +3,11 @@
+ #include "audio/IAudioInputAPI.h"
+ #include "config/CemuConfig.h"
+ 
++#if defined(__EMSCRIPTEN__)
++void WebMic_SetRequested(bool requested);
++bool WebMic_ConsumeSamples(sint16* dst, sint32 numSamples);
++#endif
++
+ enum class MIC_RESULT
+ {
+ 	SUCCESS			=  0,
+@@ -422,12 +427,18 @@ void mic_updateOnAXFrame()
+ 		{
+ 			std::shared_lock lock(g_audioInputMutex);
+ 			mic_updateDevicePlayState(false);
++#if defined(__EMSCRIPTEN__)
++			WebMic_SetRequested(false);
++#endif
+ 			return;
+ 		}
+ 	}
+ 
+ 	std::shared_lock lock(g_audioInputMutex);
+ 	mic_updateDevicePlayState(true);
++#if defined(__EMSCRIPTEN__)
++	WebMic_SetRequested(true);
++#endif
+ 	if (g_inputAudio)
+ 	{
+ 		sint16 micSampleData[MIC_SAMPLES_PER_3MS_32KHZ];
+@@ -436,11 +447,23 @@ void mic_updateOnAXFrame()
+ 	}
+ 	else
+ 	{
++		auto controller = InputManager::instance().get_vpad_controller(drcIndex);
++		bool blowActive = controller && controller->is_mic_active();
++#if defined(__EMSCRIPTEN__)
++		if (!blowActive)
++		{
++			sint16 webSamples[MIC_SAMPLES_PER_3MS_32KHZ];
++			if (WebMic_ConsumeSamples(webSamples, MIC_SAMPLES_PER_3MS_32KHZ))
++			{
++				mic_feedSamples(0, webSamples, MIC_SAMPLES_PER_3MS_32KHZ);
++				return;
++			}
++		}
++#endif
+ 		const sint32 micSampleCount = 32000 / 32;
+ 		sint16 micSampleData[micSampleCount];
+ 
+-		auto controller = InputManager::instance().get_vpad_controller(drcIndex);
+-		if( controller && controller->is_mic_active() )
++		if( blowActive )
+ 		{
+ 			for(sint32 i=0; i<micSampleCount; i++)
+ 			{
 diff --git a/src/Cafe/OS/libs/snd_core/ax_mix.cpp b/src/Cafe/OS/libs/snd_core/ax_mix.cpp
 index 487eed7..028bd47 100644
 --- a/src/Cafe/OS/libs/snd_core/ax_mix.cpp
@@ -11299,7 +11371,7 @@ index b07d61b..0023af5 100644
  {
  #if BOOST_OS_WINDOWS
 diff --git a/src/audio/IAudioAPI.cpp b/src/audio/IAudioAPI.cpp
-index dc266ee..0c181a8 100644
+index dc266ee..ca81b54 100644
 --- a/src/audio/IAudioAPI.cpp
 +++ b/src/audio/IAudioAPI.cpp
 @@ -10,6 +10,9 @@
@@ -11307,7 +11379,7 @@ index dc266ee..0c181a8 100644
  #endif
  
 +#if defined(__EMSCRIPTEN__)
-+std::unique_ptr<IAudioAPI> WebAudio_CreateDevice(sint32 samplerate, sint32 channels, sint32 samplesPerBlock, sint32 bitsPerSample);
++std::unique_ptr<IAudioAPI> WebAudio_CreateDevice(int slot, sint32 samplerate, sint32 channels, sint32 samplesPerBlock, sint32 bitsPerSample);
 +#endif
  std::shared_mutex g_audioMutex;
  AudioAPIPtr g_tvAudio;
@@ -11317,10 +11389,10 @@ index dc266ee..0c181a8 100644
  AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
  {
 +#if defined(__EMSCRIPTEN__)
-+	// web: TV output goes to WebAudio (web/src/platform/WebAudio.cpp), the GamePad speaker is not emulated
-+	if (type != TV)
++	// web: TV (slot 0) and GamePad speaker (slot 1) both route to WebAudio AudioWorklet rings
++	if (type != TV && type != Gamepad)
 +		return {};
-+	auto webDev = WebAudio_CreateDevice(rate, channels, samples_per_block, bits_per_sample);
++	auto webDev = WebAudio_CreateDevice(type == Gamepad ? 1 : 0, rate, channels, samples_per_block, bits_per_sample);
 +	if (webDev)
 +		webDev->SetVolume(GetVolumeFromType(type));
 +	return webDev;

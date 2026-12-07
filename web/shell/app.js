@@ -19,9 +19,11 @@ import {
 } from "./input.js";
 import {
   loadGameProfile, clearShaderCache, clearSpotPassCache, getRecentNfc, stageNfcFile,
+  exportFullBackupZip, importFullBackupZip,
 } from "./opfs_tools.js";
 import { buildGfxPacksEnv } from "./gfxpacks.js";
 import { initDialogs, matchHotkey } from "./dialogs.js";
+import { createVirtualGamePad } from "./vpad.js";
 
 const $ = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -59,9 +61,16 @@ const DEFAULTS = {
   padView: false,
   padLayout: "pip",
   onlyGamepad: false,
+  vpad: false,
+  vpadOpacity: 60,
   controllerType: "gamepad",
   audioDelay: 4,
   audioChannels: "stereo",
+  padAudioEnabled: true,
+  padVolume: 70,
+  padMuted: false,
+  realMic: false,
+  micVolume: 100,
   overlayPos: "off",
   overlayColor: "#ffffff",
   overlayScale: "100",
@@ -810,9 +819,11 @@ $("wuaFileInput").onchange = (e) => {
 
 let module = null;
 let running = null;
+let paused = false;
 let audio = null;
 let wakeLock = null;
 const input = new InputMapper();
+const vpad = createVirtualGamePad($("vpadOverlay"), input);
 window.cemuInput = input;
 const perf = { fps: 0, frames: 0, draws: 0, drawsPerSec: 0, mhz: 0, jit: null, shaders: 0, booted: false };
 
@@ -1253,6 +1264,9 @@ async function startEmulator(path, gameUrl, info = {}) {
   $("fpsLabel").hidden = false;
   $("cpuLabel").hidden = false;
   applyLiveVideoSettings();
+  paused = false;
+  updatePauseUi();
+  applyVpadUi();
   updateMenus();
   syncWakeLock();
   setStatus("status.running");
@@ -1340,9 +1354,59 @@ async function startEmulator(path, gameUrl, info = {}) {
   module.callMain([path]);
 }
 
+function setPaused(on) {
+  if (!running) return;
+  paused = !!on;
+  module?._cemu_web_set_paused?.(paused ? 1 : 0);
+  audio?.setPaused(paused);
+  updatePauseUi();
+  setStatus(paused ? "status.paused" : "status.running");
+}
+
+function togglePause() {
+  if (!running) return;
+  setPaused(!paused);
+}
+
+function updatePauseUi() {
+  const badge = $("pauseBadge");
+  if (badge) {
+    badge.textContent = t("pause.badge");
+    badge.hidden = !running || !paused;
+  }
+  const btn = $("pauseBtn");
+  if (btn) {
+    btn.hidden = !running;
+    btn.textContent = paused ? t("file.resume") : t("file.pause");
+    btn.classList.toggle("active", paused);
+  }
+  const mtxt = $("pauseMenuText");
+  if (mtxt) mtxt.textContent = paused ? t("file.resume") : t("file.pause");
+}
+
+function applyVpadUi() {
+  vpad.setOpacity(+settings.vpadOpacity || 60);
+  vpad.setEnabled(!!running && !!settings.vpad);
+  const btn = $("vpadBtn");
+  if (btn) {
+    btn.hidden = !running;
+    btn.classList.toggle("active", !!settings.vpad);
+  }
+  const out = $("vpadOpacityOut");
+  if (out) out.textContent = `${+settings.vpadOpacity || 60}%`;
+}
+
+function toggleVpad() {
+  settings.vpad = !settings.vpad;
+  saveSettings();
+  applyVpadUi();
+  updateMenus();
+}
+
 function stopEmulator() {
   if (!running) return;
   if (settings.confirmStop && !confirm(t("stop.confirm"))) return;
+  audio?.setRealMic(false);
   location.assign(location.pathname);
 }
 
@@ -1394,6 +1458,7 @@ window.addEventListener("keydown", (e) => {
   if (!isTyping(e) && !e.repeat) {
     const hks = dialogs.getHotkeys();
     if ((e.key === "F11" || matchHotkey(e, hks.fullscreen)) && running) return e.preventDefault(), toggleFullscreen();
+    if (matchHotkey(e, hks.pause) && running) return e.preventDefault(), togglePause();
     if (matchHotkey(e, hks.screenshot) && running) return e.preventDefault(), takeScreenshot(false);
     if (matchHotkey(e, hks.fastForward) && running) return e.preventDefault(), setTimerShift(settings.timerShift < 3 ? 3 : 1);
     if (matchHotkey(e, hks.onlyGamepad) || (e.code === "Tab" && e.ctrlKey)) return e.preventDefault(), toggleOnlyGamepad();
@@ -1425,14 +1490,43 @@ window.addEventListener("keyup", (e) => {
 
 // ---------- audio ----------
 
+async function applyRealMicSetting(on) {
+  const txt = $("micStatusText");
+  if (!on) {
+    await audio?.setRealMic(false);
+    if (txt) txt.textContent = t("set.realMicNote");
+    return;
+  }
+  if (!running || !audio) {
+    if (txt) txt.textContent = t("set.realMicNote");
+    return;
+  }
+  const res = await audio.setRealMic(true);
+  if (res.active) {
+    if (txt) txt.textContent = t("set.micActive");
+  } else {
+    settings.realMic = false;
+    saveSettings();
+    const cb = document.querySelector('[data-set="realMic"]');
+    if (cb) cb.checked = false;
+    if (txt) txt.textContent = t("set.micDenied", { err: res.error || "denied" });
+  }
+}
+
 function ensureAudio() {
   if (!running) return;
   if (!audio) {
     audio = new CemuAudioOutput(module);
     audio.setMono(settings.audioChannels === "mono");
     audio.setDelayBlocks(+settings.audioDelay || 4);
+    audio.setPadEnabled(settings.padAudioEnabled !== false);
+    audio.setPadVolume(+settings.padVolume ?? 70);
+    audio.setPadMuted(!!settings.padMuted);
+    audio.setMicVolume(+settings.micVolume || 100);
+    audio.setPaused(paused);
     window.cemuAudio = audio;
     syncVolumeUi();
+    if (settings.realMic) applyRealMicSetting(true);
   }
   audio.resume().catch((e) => log("audio: " + e));
 }
@@ -1479,6 +1573,9 @@ function syncVolumeUi() {
   document.querySelector('[data-set="muted"]').checked = muted;
   const delay = +settings.audioDelay || 4;
   $("audioDelayOut").textContent = `${delay * 12} ms`;
+  if ($("padVolOut")) $("padVolOut").textContent = `${+settings.padVolume ?? 70}%`;
+  if ($("micVolOut")) $("micVolOut").textContent = `${+settings.micVolume || 100}%`;
+  if ($("vpadOpacityOut")) $("vpadOpacityOut").textContent = `${+settings.vpadOpacity || 60}%`;
 }
 
 $("volume").addEventListener("input", (e) => setVolume(+e.target.value));
@@ -1602,11 +1699,14 @@ function renderDebugLogMenu() {
 
 function updateMenus() {
   document.querySelectorAll(".needs-run").forEach((b) => (b.disabled = !running));
-  document.querySelectorAll('[data-action="import"], [data-action="importWua"], [data-action="refresh"]').forEach((b) => (b.disabled = !!running));
+  document.querySelectorAll('[data-action="import"], [data-action="importWua"], [data-action="refresh"], [data-action="backupImport"]').forEach((b) => (b.disabled = !!running));
   $("jitCheck").innerHTML = check(settings.jit);
   $("statsCheck").innerHTML = check(settings.overlayPos !== "off");
   $("onlyGamepadCheck").innerHTML = check(settings.onlyGamepad);
   $("padViewCheck").innerHTML = check(settings.padView);
+  if ($("vpadCheck")) $("vpadCheck").innerHTML = check(settings.vpad);
+  updatePauseUi();
+  applyVpadUi();
   $("upsideDownCheck").innerHTML = check(settings.upsideDown);
   $("themeCheck").innerHTML = check(document.documentElement.dataset.theme === "dark");
   $("viewListCheck").innerHTML = check(settings.view === "list");
@@ -1652,6 +1752,7 @@ $("canvas").addEventListener("dblclick", () => {
 function changeLanguage(code) {
   setLang(code);
   applyI18n();
+  updateCompatBanner();
   updateMenus();
   if (!running) renderLibrary();
   else {
@@ -1679,15 +1780,87 @@ document.querySelectorAll("dialog").forEach((d) =>
 
 function showAbout() {
   const yn = (b) => t(b ? "about.yes" : "about.no");
+  const hasJspi = typeof WebAssembly !== "undefined" && typeof WebAssembly.Suspending === "function";
   showDialog(
     t("about.title"),
     `<div class="about-head"><div class="about-logo"></div>
        <div><b style="font-size:15px">Cemu Web</b><br><span class="muted">${esc(t("about.subtitle"))}</span></div></div>
      <p>${esc(t("about.tech"))}</p>
      <p class="muted">${esc(t("about.legal"))}</p>
-     <p class="muted">${esc(t("about.env", { gpu: yn(navigator.gpu), coi: yn(crossOriginIsolated), cpu: navigator.hardwareConcurrency }))}</p>`
+     <p class="muted">${esc(t("about.env", { gpu: yn(navigator.gpu), coi: yn(crossOriginIsolated), jspi: yn(hasJspi), cpu: navigator.hardwareConcurrency }))}</p>`
   );
 }
+
+let compatDismissed = false;
+function updateCompatBanner() {
+  const banner = $("compatBanner");
+  if (!banner || compatDismissed) return;
+  const missing = [];
+  if (!window.crossOriginIsolated || typeof SharedArrayBuffer === "undefined") {
+    missing.push("SharedArrayBuffer / COOP-COEP");
+  }
+  if (typeof WebAssembly === "undefined" || typeof WebAssembly.Suspending !== "function") {
+    missing.push("WebAssembly JSPI");
+  }
+  if (!("gpu" in navigator)) {
+    missing.push("WebGPU");
+  }
+  if (!missing.length) {
+    banner.hidden = true;
+    return;
+  }
+  const pills = missing.map((m) => `<span class="compat-pill">${esc(m)}</span>`).join(" ");
+  $("compatText").innerHTML = t("compat.missing", { items: pills });
+  banner.hidden = false;
+}
+$("compatClose")?.addEventListener("click", () => {
+  compatDismissed = true;
+  if ($("compatBanner")) $("compatBanner").hidden = true;
+});
+
+// ---------- Full Backup & Restore ----------
+
+function openBackupDialog() {
+  $("backupIncludeSaves").checked = true;
+  $("backupDlg").showModal();
+}
+
+$("backupExportConfirm")?.addEventListener("click", async () => {
+  const includeSaves = !!$("backupIncludeSaves").checked;
+  $("backupDlg").close();
+  try {
+    setStatus("status.scanning");
+    const res = await exportFullBackupZip({ includeSaves });
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `cemu-web-backup-${stamp}.zip`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setStatus("backup.exported", { mb: (res.totalBytes / 1e6).toFixed(2), n: res.opfsFiles });
+    log(`backup exported: ${res.keyCount} settings keys, ${res.opfsFiles} OPFS files (${(res.totalBytes / 1e3).toFixed(1)} KB)`);
+  } catch (err) {
+    showDialog(t("backup.errTitle"), `<p>${esc(String(err?.message || err))}</p>`);
+  }
+});
+
+$("backupZipInput")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file || running) return;
+  try {
+    const res = await importFullBackupZip(await file.arrayBuffer());
+    showDialog(
+      t("backup.restoredTitle"),
+      `<p>${esc(t("backup.restoredBody", { keys: res.restoredKeys, files: res.restoredFiles }))}</p>
+       <p style="margin-top:10px"><button class="win-btn primary" onclick="location.reload()">${esc(t("backup.reloadBtn"))}</button></p>`
+    );
+  } catch (err) {
+    const msg = err?.message === "invalid_backup" ? t("backup.invalid") : String(err?.message || err);
+    showDialog(t("backup.errTitle"), `<p>${esc(msg)}</p>`);
+  }
+});
 
 // ---------- settings window (6 native Cemu tabs) ----------
 
@@ -1745,6 +1918,18 @@ $("settingsDlg").addEventListener("input", (e) => {
     audio?.setDelayBlocks(+settings.audioDelay);
   }
   if (k === "audioChannels") audio?.setMono(settings.audioChannels === "mono");
+  if (k === "padAudioEnabled") audio?.setPadEnabled(settings.padAudioEnabled);
+  if (k === "padVolume") {
+    if ($("padVolOut")) $("padVolOut").textContent = `${+settings.padVolume}%`;
+    audio?.setPadVolume(+settings.padVolume);
+  }
+  if (k === "padMuted") audio?.setPadMuted(settings.padMuted);
+  if (k === "micVolume") {
+    if ($("micVolOut")) $("micVolOut").textContent = `${+settings.micVolume}%`;
+    audio?.setMicVolume(+settings.micVolume);
+  }
+  if (k === "realMic") applyRealMicSetting(settings.realMic);
+  if (k === "vpad" || k === "vpadOpacity") applyVpadUi();
   if (k === "keepAwake") syncWakeLock();
 
   saveSettings();
@@ -2042,10 +2227,12 @@ const actions = {
   importWua,
   import: importFolder,
   refresh: refreshGames,
+  pause: togglePause,
   stop: stopEmulator,
   fullscreen: toggleFullscreen,
   padView: togglePadView,
   onlyGamepad: toggleOnlyGamepad,
+  vpad: toggleVpad,
   gfxPacks: () => dialogs.openGfxPacks(running?.titleId || ""),
   titleMgr: () => dialogs.openTitleMgr("titles"),
   hotkeys: () => dialogs.openHotkeys(),
@@ -2059,6 +2246,8 @@ const actions = {
     await clearSpotPassCache();
     setStatus("status.spotPassCleared");
   },
+  backupExport: () => openBackupDialog(),
+  backupImport: () => { if (!running) $("backupZipInput")?.click(); },
   upsideDown: () => {
     settings.upsideDown = !settings.upsideDown;
     saveSettings();
@@ -2115,6 +2304,7 @@ document.addEventListener("click", (e) => {
   input.setControllers(controllers, profiles);
   applyIcons();
   applyI18n();
+  updateCompatBanner();
   applyTheme();
   applyScreenMode();
   ensureLocalSwReady();

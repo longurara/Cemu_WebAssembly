@@ -26,6 +26,7 @@ const HK_KEY = "cemu.hotkeys";
 
 export const DEFAULT_HOTKEYS = {
   fullscreen: { code: "Enter", alt: true, ctrl: false, shift: false },
+  pause: { code: "KeyP", alt: true, ctrl: false, shift: false },
   screenshot: { code: "F12", alt: false, ctrl: false, shift: false },
   fastForward: { code: "F4", alt: false, ctrl: false, shift: false },
   onlyGamepad: { code: "Tab", alt: false, ctrl: false, shift: true },
@@ -36,6 +37,7 @@ export const DEFAULT_HOTKEYS = {
 
 const HK_ROWS = [
   ["fullscreen", "hk.fullscreen"],
+  ["pause", "hk.pause"],
   ["screenshot", "hk.screenshot"],
   ["fastForward", "hk.fastForward"],
   ["onlyGamepad", "hk.onlyGamepad"],

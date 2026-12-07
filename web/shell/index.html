@@ -24,9 +24,12 @@
       <hr>
       <button data-action="refresh"><i data-icon="refresh"></i><span data-i18n="file.refresh"></span><kbd>F5</kbd></button>
       <button data-action="titleMgr"><i data-icon="database"></i><span data-i18n="file.titleMgr"></span></button>
+      <button data-action="backupExport"><i data-icon="download"></i><span data-i18n="backup.exportMenu"></span></button>
+      <button data-action="backupImport"><i data-icon="upload"></i><span data-i18n="backup.importMenu"></span></button>
       <button data-action="clearCache"><i data-icon="trash"></i><span data-i18n="file.clearCache"></span></button>
       <button data-action="clearSpotPass"><i data-icon="trash"></i><span data-i18n="file.clearSpotPass"></span></button>
       <hr>
+      <button data-action="pause" id="pauseMenuBtn" class="needs-run"><i data-icon="play"></i><span id="pauseMenuText" data-i18n="file.pause"></span><kbd>Alt+P</kbd></button>
       <button data-action="stop" class="needs-run"><i data-icon="stop"></i><span data-i18n="file.stop"></span></button>
     </div>
   </div>
@@ -38,6 +41,7 @@
       <button data-action="gfxPacks"><i data-icon="layers"></i><span data-i18n="opt.gfxPacks"></span></button>
       <button data-action="padView"><i data-icon="dualScreen"></i><span data-i18n="opt.padView"></span><span class="check" id="padViewCheck"></span></button>
       <button data-action="onlyGamepad"><i data-icon="gamepad"></i><span data-i18n="opt.onlyGamepad"></span><kbd>Shift+Tab</kbd><span class="check" id="onlyGamepadCheck"></span></button>
+      <button data-action="vpad"><i data-icon="gamepad"></i><span data-i18n="opt.vpad"></span><span class="check" id="vpadCheck"></span></button>
       <hr>
       <button data-action="settings" data-tab="general"><i data-icon="settings"></i><span data-i18n="opt.general"></span></button>
       <button data-action="settings" data-tab="graphics"><i data-icon="monitor"></i><span data-i18n="opt.graphics"></span></button>
@@ -134,6 +138,10 @@
 
 <main id="libraryView">
   <div class="lib-banners">
+    <div class="compat-banner" id="compatBanner" hidden>
+      <div class="compat-text" id="compatText"></div>
+      <button class="icon-btn compat-close" id="compatClose" aria-label="Close"><i data-icon="close"></i></button>
+    </div>
     <div class="perm-banner" id="localPermBanner" hidden>
       <div class="perm-text" id="localPermText"></div>
       <div class="perm-actions">
@@ -203,6 +211,8 @@
     <div class="perf-overlay" id="perfOverlay" hidden></div>
     <div class="notify-overlay" id="notifyOverlay"></div>
     <div class="lock-hint" id="lockHint" hidden></div>
+    <button type="button" class="pause-badge" id="pauseBadge" data-action="pause" hidden></button>
+    <div class="vpad-overlay" id="vpadOverlay" hidden></div>
   </div>
 </main>
 
@@ -219,6 +229,8 @@
 <footer class="statusbar">
   <span id="status"></span>
   <span class="spacer"></span>
+  <button id="pauseBtn" class="sb-field sb-btn" data-action="pause" hidden></button>
+  <button id="vpadBtn" class="sb-field sb-btn" data-action="vpad" hidden><i data-icon="gamepad"></i><span data-i18n="sb.vpadBtn"></span></button>
   <button id="padViewBtn" class="sb-field sb-btn" data-action="padView" hidden><i data-icon="dualScreen"></i><span data-i18n="sb.padBtn"></span></button>
   <button id="screenBtn" class="sb-field sb-btn" data-action="onlyGamepad" hidden></button>
   <span id="fpsLabel" class="sb-field" hidden></span>
@@ -305,9 +317,11 @@
       <fieldset>
         <legend data-i18n="set.storage"></legend>
         <div class="muted" id="storageInfo">…</div>
-        <div class="btn-row" style="margin-top:4px">
+        <div class="btn-row" style="margin-top:4px;flex-wrap:wrap">
           <button class="win-btn sm" data-action="titleMgr"><i data-icon="database"></i><span data-i18n="tools.titleMgr"></span></button>
           <button class="win-btn sm" data-action="clearCache"><i data-icon="trash"></i><span data-i18n="file.clearCache"></span></button>
+          <button class="win-btn sm" data-action="backupExport"><i data-icon="download"></i><span data-i18n="backup.exportBtn"></span></button>
+          <button class="win-btn sm" data-action="backupImport"><i data-icon="upload"></i><span data-i18n="backup.importBtn"></span></button>
         </div>
       </fieldset>
     </section>
@@ -339,6 +353,8 @@
         <label class="row"><span data-i18n="set.padLayout"></span> <select data-set="padLayout"><option value="pip" data-i18n="set.padLayout.pip"></option><option value="side" data-i18n="set.padLayout.side"></option></select></label>
         <label class="chk"><input type="checkbox" data-set="onlyGamepad"> <span data-i18n="set.onlyGamepad"></span></label>
         <p class="muted note" data-i18n="set.onlyGamepadNote"></p>
+        <label class="chk"><input type="checkbox" data-set="vpad"> <span data-i18n="set.vpad"></span></label>
+        <label class="row"><span data-i18n="set.vpadOpacity"></span> <span class="slider"><input type="range" min="20" max="100" data-set="vpadOpacity"><output id="vpadOpacityOut"></output></span></label>
       </fieldset>
       <p class="muted note" data-i18n="set.nextRunNote"></p>
     </section>
@@ -358,7 +374,13 @@
       </fieldset>
       <fieldset>
         <legend data-i18n="set.gamepad"></legend>
-        <p class="muted note" data-i18n="set.gamepadNone"></p>
+        <label class="chk"><input type="checkbox" data-set="padAudioEnabled"> <span data-i18n="set.padAudioEnabled"></span></label>
+        <label class="row"><span data-i18n="set.padVolume"></span> <span class="slider"><input type="range" min="0" max="100" data-set="padVolume"><output id="padVolOut"></output></span></label>
+        <label class="chk"><input type="checkbox" data-set="padMuted"> <span data-i18n="set.padMute"></span></label>
+        <hr style="border:0;border-top:1px solid var(--menu-line);margin:8px 0">
+        <label class="chk"><input type="checkbox" data-set="realMic"> <span data-i18n="set.realMic"></span></label>
+        <label class="row"><span data-i18n="set.micVolume"></span> <span class="slider"><input type="range" min="0" max="200" data-set="micVolume"><output id="micVolOut"></output></span></label>
+        <p class="muted note" id="micStatusText" data-i18n="set.realMicNote"></p>
       </fieldset>
     </section>
 
@@ -716,12 +738,28 @@
   </div>
 </dialog>
 
+<!-- Backup dialog -->
+<dialog id="backupDlg" class="settings">
+  <div class="dlg-title"><i data-icon="download"></i><span data-i18n="backup.title"></span><button class="dlg-x" data-close data-icon="close"></button></div>
+  <div class="dlg-body">
+    <p class="muted" data-i18n="backup.desc"></p>
+    <label class="chk" style="margin-top:8px"><input type="checkbox" id="backupIncludeSaves" checked> <span data-i18n="backup.includeSaves"></span></label>
+    <p class="muted note" style="margin-top:6px" data-i18n="backup.note"></p>
+  </div>
+  <div class="dialog-actions">
+    <span class="spacer"></span>
+    <button class="win-btn" data-close data-i18n="dlg.cancel"></button>
+    <button class="win-btn primary" id="backupExportConfirm"><i data-icon="download"></i><span data-i18n="backup.downloadBtn"></span></button>
+  </div>
+</dialog>
+
 <!-- Hidden file pickers for WUA/ZIP/NFC/Folder imports -->
 <input type="file" id="wuaFileInput" accept=".wua" multiple hidden>
 <input type="file" id="nfcFileInput" accept=".bin,.nfc" hidden>
 <input type="file" id="gfxZipInput" accept=".zip" hidden>
 <input type="file" id="gfxFolderInput" webkitdirectory multiple hidden>
 <input type="file" id="saveZipInput" accept=".zip" hidden>
+<input type="file" id="backupZipInput" accept=".zip" hidden>
 
 <script src="/build/cemu_web.js"></script>
 <script type="module" src="app.js"></script>

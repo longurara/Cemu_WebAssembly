@@ -324,6 +324,32 @@ export class InputMapper {
     this.module?._cemu_web_set_analog(vk, val);
   }
 
+  setVirtualButton(id, down) {
+    if (!this.module) return;
+    if (id === BTN.Screen) {
+      if (down) {
+        this.screenToggled = !this.screenToggled;
+        this._syncScreen();
+      }
+      return;
+    }
+    this._sendVk(this._vk(0, id), !!down);
+  }
+
+  setVirtualStick(side, dx, dy) {
+    if (!this.module) return;
+    const dz = 0.12;
+    const apply = (v) => (v > dz ? Math.min(1, (v - dz) / (1 - dz)) : 0);
+    const up = side === "L" ? BTN.LUp : BTN.RUp;
+    const dn = side === "L" ? BTN.LDown : BTN.RDown;
+    const lt = side === "L" ? BTN.LLeft : BTN.RLeft;
+    const rt = side === "L" ? BTN.LRight : BTN.RRight;
+    this._sendAnalogVk(this._vk(0, up), apply(-dy));
+    this._sendAnalogVk(this._vk(0, dn), apply(dy));
+    this._sendAnalogVk(this._vk(0, lt), apply(-dx));
+    this._sendAnalogVk(this._vk(0, rt), apply(dx));
+  }
+
   _updateKbm(code) {
     for (const slotIdx of this._kbmSlotIndices()) {
       const p = this._profileFor(slotIdx);

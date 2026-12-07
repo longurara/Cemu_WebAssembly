@@ -29,6 +29,7 @@
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
+#include "Cafe/CafeSystem.h"
 #include "interface/WindowSystem.h"
 #include "config/ActiveSettings.h"
 
@@ -1258,16 +1259,37 @@ class WebGPUShader : public RendererShader
 	WGPUBindGroupLayout cachedBGLDepth = nullptr; // fast path for non-zero depthMask
 };
 
+struct WebGPUOccBatch
+{
+	WGPUQuerySet querySet = nullptr;
+	WGPUBuffer resolveBuf = nullptr;
+	WGPUBuffer readBuf = nullptr;
+	WGPUFuture future{};
+	uint32 used = 0;
+	uint32 refCount = 0;
+	bool submitted = false;
+	bool mapping = false;
+	bool mapOk = false;
+	bool ready = false;
+	bool failed = false;
+	std::vector<uint64> results;
+};
+
 class WebGPUQuery : public LatteQueryObject
 {
   public:
-	bool getResult(uint64& numSamplesPassed) override
+	struct SpanRef
 	{
-		numSamplesPassed = 1;
-		return true;
-	}
-	void begin() override {}
-	void end() override {}
+		WebGPUOccBatch* batch = nullptr;
+		uint32 slot = 0;
+	};
+	std::vector<SpanRef> spans;
+	bool active = false;
+
+	~WebGPUQuery();
+	bool getResult(uint64& numSamplesPassed) override;
+	void begin() override;
+	void end() override;
 };
 
 class WebGPUReadback : public LatteTextureReadbackInfo
@@ -1320,6 +1342,8 @@ class WebGPURenderer final : public Renderer
 	WebGPURenderer() : Renderer(RendererAPI::Vulkan) { m_selectedDeviceName = "WebGPU"; s_wgr = this; }
 	~WebGPURenderer() override
 	{
+		CloseWgslCache();
+		ReleaseOccBatches();
 		if (m_encoder)
 		{
 			wgpuCommandEncoderRelease(m_encoder);
@@ -1790,6 +1814,7 @@ class WebGPURenderer final : public Renderer
 
 	void Shutdown() override
 	{
+		CloseWgslCache();
 		Submit();
 		Renderer::Shutdown();
 	}
@@ -2018,12 +2043,18 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		if (m_pass)
 		{
 			FlushPassCmds();
+			if (m_occOpenInPass)
+			{
+				wgpuRenderPassEncoderEndOcclusionQuery(m_pass);
+				m_occOpenInPass = false;
+			}
 			if (s_wgrProf) [[unlikely]]
 				m_endPassSites[site]++;
 			wgpuRenderPassEncoderEnd(m_pass);
 			wgpuRenderPassEncoderRelease(m_pass);
 			m_pass = nullptr;
 			m_passFBO = nullptr;
+			m_passOccBatch = nullptr;
 			// write proxy attachments back into the real color buffers
 			for (auto& cb : m_passCopyBacks)
 			{
@@ -2377,12 +2408,14 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			FlushPendingDestroys();
 			return;
 		}
+		ResolveCurOccBatch();
 		WGPUCommandBuffer cb = wgpuCommandEncoderFinish(m_encoder, nullptr);
 		FlushUniforms();
 		m_indexMirror.Flush(m_queue, m_indexRing);
 		m_vertexMirror.Flush(m_queue, m_vertexRing);
 		wgpuQueueSubmit(m_queue, 1, &cb);
 		m_submitSerial++;
+		MapSubmittedOccBatches();
 		if (!g_rbPendingMap.empty())
 			WebGPUReadback_MapSubmitted(m_submitSerial);
 		ClearBufferCacheUse();
@@ -3074,6 +3107,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			m_uploadBytes = 0;
 			m_reportDraws = 0;
 			m_tLastReport = now;
+			FlushWgslCache();
 			if (m_xfbDraws || m_xfbSkipped)
 				printf("[WebGPU] streamout draws %u skipped %u\n", m_xfbDraws, m_xfbSkipped);
 			m_xfbDraws = 0;
@@ -3288,10 +3322,16 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			}
 			rpd.depthStencilAttachment = &da;
 		}
+		WebGPUOccBatch* occBatch = AcquireCurOccBatch();
+		if (occBatch)
+			rpd.occlusionQuerySet = occBatch->querySet;
 		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
 		m_passSerial++;
 		m_statFboPasses++;
 		m_passFBO = fbo;
+		m_passOccBatch = occBatch;
+		if (m_activeOccQuery)
+			OccBeginInCurrentPass(m_activeOccQuery);
 	}
 
 	// ---------------------------------------------------------------- textures
@@ -4117,6 +4157,239 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		m_dbgReadPending = false;
 	}
 
+	// ---------------------------------------------------------------- persistent WGSL shader cache (OPFS)
+	struct WgslCacheKey
+	{
+		uint64 h1 = 0;
+		uint64 h2 = 0;
+		uint32 srcLen = 0;
+		uint32 stage = 0;
+		bool operator==(const WgslCacheKey& o) const = default;
+	};
+	struct WgslCacheKeyHash
+	{
+		size_t operator()(const WgslCacheKey& k) const noexcept
+		{
+			return (size_t)(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ull) ^ ((uint64)k.srcLen << 1) ^ k.stage);
+		}
+	};
+	static constexpr char WGSL_CACHE_MAGIC[8] = {'W', 'G', 'S', 'L', 'C', '0', '0', '1'};
+	static constexpr uint32 WGSL_CACHE_VERSION = 1;
+	struct WgslCacheFileHeader
+	{
+		char magic[8];
+		uint32 version;
+		uint32 reserved;
+	};
+	struct WgslCacheRecHeader
+	{
+		uint64 h1;
+		uint64 h2;
+		uint32 srcLen;
+		uint32 stage;
+		uint32 wgslLen;
+		uint32 payloadCrc;
+	};
+	std::unordered_map<WgslCacheKey, std::string, WgslCacheKeyHash> m_wgslCache;
+	FILE* m_wgslCacheFp = nullptr;
+	uint64 m_wgslCacheTitleId = 0xFFFFFFFFFFFFFFFFull;
+	bool m_wgslCacheDisabled = false;
+	uint32 m_wgslCacheDirty = 0;
+	uint32 m_wgslCacheHits = 0;
+	uint32 m_wgslCacheMisses = 0;
+
+	static WgslCacheKey MakeWgslCacheKey(int stage, const std::string& src)
+	{
+		uint64 h1 = 0xcbf29ce484222325ull;
+		uint64 h2 = 0x84222325cbf29ce4ull ^ ((uint64)(uint32)stage * 0x9e3779b97f4a7c15ull);
+		const unsigned char* p = (const unsigned char*)src.data();
+		size_t n = src.size();
+		for (size_t i = 0; i < n; i++)
+		{
+			uint64 b = p[i];
+			h1 = (h1 ^ b) * 0x100000001b3ull;
+			h2 = ((h2 << 7) | (h2 >> 57)) ^ (b + 0x9e3779b97f4a7c15ull + (i * 131ull));
+			h2 *= 0xbf58476d1ce4e5b9ull;
+		}
+		return WgslCacheKey{h1, h2, (uint32)n, (uint32)stage};
+	}
+
+	void FlushWgslCache()
+	{
+		if (m_wgslCacheFp && m_wgslCacheDirty > 0)
+		{
+			fflush(m_wgslCacheFp);
+			m_wgslCacheDirty = 0;
+		}
+	}
+
+	void CloseWgslCache()
+	{
+		if (m_wgslCacheFp)
+		{
+			fflush(m_wgslCacheFp);
+			fclose(m_wgslCacheFp);
+			m_wgslCacheFp = nullptr;
+		}
+		if (m_wgslCacheHits || m_wgslCacheMisses)
+		{
+			printf("[WebGPU] shader cache summary: %u hits, %u translated (%zu entries)\n",
+				m_wgslCacheHits, m_wgslCacheMisses, m_wgslCache.size());
+		}
+		m_wgslCache.clear();
+		m_wgslCacheTitleId = 0xFFFFFFFFFFFFFFFFull;
+		m_wgslCacheDirty = 0;
+		m_wgslCacheHits = 0;
+		m_wgslCacheMisses = 0;
+	}
+
+	void EnsureWgslCacheOpen()
+	{
+		if (m_wgslCacheDisabled)
+			return;
+		if (getenv("CEMU_WEB_NO_SHADER_CACHE"))
+		{
+			m_wgslCacheDisabled = true;
+			return;
+		}
+		uint64 tid = CafeSystem::GetForegroundTitleId();
+		if (m_wgslCacheTitleId == tid)
+			return;
+		if (m_wgslCacheTitleId != 0xFFFFFFFFFFFFFFFFull)
+			CloseWgslCache();
+		m_wgslCacheTitleId = tid;
+
+		fs::path dir = ActiveSettings::GetUserDataPath("shaderCache/webgpu");
+		std::error_code ec;
+		fs::create_directories(dir, ec);
+		std::string fname = tid ? fmt::format("{:016x}.wgslcache", tid) : std::string("common.wgslcache");
+		fs::path path = dir / fname;
+		std::string pathStr = path.string();
+
+		bool needRewrite = false;
+		size_t validEnd = 0;
+		if (FILE* rf = fopen(pathStr.c_str(), "rb"))
+		{
+			WgslCacheFileHeader hdr{};
+			if (fread(&hdr, sizeof(hdr), 1, rf) == 1 &&
+				memcmp(hdr.magic, WGSL_CACHE_MAGIC, sizeof(WGSL_CACHE_MAGIC)) == 0 &&
+				hdr.version == WGSL_CACHE_VERSION)
+			{
+				validEnd = sizeof(hdr);
+				WgslCacheRecHeader rec{};
+				while (fread(&rec, sizeof(rec), 1, rf) == 1)
+				{
+					if (rec.wgslLen == 0 || rec.wgslLen > 4u * 1024u * 1024u)
+					{
+						needRewrite = true;
+						break;
+					}
+					std::string wgsl(rec.wgslLen, '\0');
+					if (fread(wgsl.data(), 1, rec.wgslLen, rf) != rec.wgslLen)
+					{
+						needRewrite = true;
+						break;
+					}
+					uint32 calcCrc = (uint32)crc32(0, (const Bytef*)wgsl.data(), rec.wgslLen);
+					if (calcCrc != rec.payloadCrc)
+					{
+						needRewrite = true;
+						break;
+					}
+					WgslCacheKey key{rec.h1, rec.h2, rec.srcLen, rec.stage};
+					m_wgslCache.emplace(key, std::move(wgsl));
+					validEnd += sizeof(rec) + rec.wgslLen;
+				}
+			}
+			else
+			{
+				needRewrite = true;
+				validEnd = 0;
+			}
+			fclose(rf);
+		}
+		else
+		{
+			needRewrite = true;
+		}
+
+		if (needRewrite)
+		{
+			if (validEnd > 0)
+			{
+				// Truncate cleanly to the last verified record
+				truncate(pathStr.c_str(), (off_t)validEnd);
+				m_wgslCacheFp = fopen(pathStr.c_str(), "ab");
+			}
+			else
+			{
+				m_wgslCacheFp = fopen(pathStr.c_str(), "wb");
+				if (m_wgslCacheFp)
+				{
+					WgslCacheFileHeader hdr{};
+					memcpy(hdr.magic, WGSL_CACHE_MAGIC, sizeof(WGSL_CACHE_MAGIC));
+					hdr.version = WGSL_CACHE_VERSION;
+					hdr.reserved = 0;
+					fwrite(&hdr, sizeof(hdr), 1, m_wgslCacheFp);
+					fflush(m_wgslCacheFp);
+				}
+			}
+		}
+		else
+		{
+			m_wgslCacheFp = fopen(pathStr.c_str(), "ab");
+		}
+
+		if (!m_wgslCache.empty())
+			printf("[WebGPU] shader cache: loaded %zu cached WGSL shaders (%s)\n", m_wgslCache.size(), fname.c_str());
+	}
+
+	bool WgslCacheLookup(int stage, const std::string& src, std::string& outWgsl)
+	{
+		EnsureWgslCacheOpen();
+		if (m_wgslCacheDisabled || m_wgslCache.empty())
+		{
+			m_wgslCacheMisses++;
+			return false;
+		}
+		auto it = m_wgslCache.find(MakeWgslCacheKey(stage, src));
+		if (it != m_wgslCache.end())
+		{
+			outWgsl = it->second;
+			m_wgslCacheHits++;
+			return true;
+		}
+		m_wgslCacheMisses++;
+		return false;
+	}
+
+	void WgslCacheStore(int stage, const std::string& src, const std::string& wgsl)
+	{
+		if (m_wgslCacheDisabled || wgsl.empty() || wgsl.size() > 4u * 1024u * 1024u)
+			return;
+		WgslCacheKey key = MakeWgslCacheKey(stage, src);
+		auto [it, inserted] = m_wgslCache.emplace(key, wgsl);
+		if (!inserted)
+			return;
+		if (m_wgslCacheFp)
+		{
+			WgslCacheRecHeader rec{};
+			rec.h1 = key.h1;
+			rec.h2 = key.h2;
+			rec.srcLen = key.srcLen;
+			rec.stage = key.stage;
+			rec.wgslLen = (uint32)wgsl.size();
+			rec.payloadCrc = (uint32)crc32(0, (const Bytef*)wgsl.data(), rec.wgslLen);
+			if (fwrite(&rec, sizeof(rec), 1, m_wgslCacheFp) == 1 &&
+				fwrite(wgsl.data(), 1, rec.wgslLen, m_wgslCacheFp) == rec.wgslLen)
+			{
+				m_wgslCacheDirty++;
+				if (m_wgslCacheDirty >= 32)
+					FlushWgslCache();
+			}
+		}
+	}
+
 	RendererShader* shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool compileAsync, bool isGfxPackSource) override
 	{
 		WgrScopedTimer _t(m_tShader);
@@ -4145,9 +4418,15 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			return sh; // VS feeding a GS: only used through the fused VS+GS shader (GetFusedGS)
 		int isError = 0;
 		int stage = type == RendererShader::ShaderType::kVertex ? 0 : 1;
-		char* out = wgr_naga_translate(source.data(), (int)source.size(), stage, &isError);
-		std::string wgsl = out ? out : "";
-		free(out);
+		std::string wgsl;
+		if (!WgslCacheLookup(stage, source, wgsl))
+		{
+			char* out = wgr_naga_translate(source.data(), (int)source.size(), stage, &isError);
+			wgsl = out ? out : "";
+			free(out);
+			if (!isError && !wgsl.empty())
+				WgslCacheStore(stage, source, wgsl);
+		}
 		if (isError)
 		{
 			LogErr(fmt::format("shader {:016x}_{:016x} translation failed: {}", baseHash, auxHash, wgsl.substr(0, 300)));
@@ -6697,11 +6976,246 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		return (uint32)(uintptr_t)allocation.rendererInternal;
 	}
 
+	// ---------------------------------------------------------------- WebGPU Occlusion Queries
+	static constexpr uint32 OCC_BATCH_CAP = 128;
+	std::vector<WebGPUOccBatch*> m_occAllBatches;
+	std::vector<WebGPUOccBatch*> m_occFreeBatches;
+	std::vector<WebGPUOccBatch*> m_occSubmittedBatches;
+	WebGPUOccBatch* m_curOccBatch = nullptr;
+	WebGPUOccBatch* m_passOccBatch = nullptr;
+	WebGPUQuery* m_activeOccQuery = nullptr;
+	bool m_occOpenInPass = false;
+
+	WebGPUOccBatch* AcquireCurOccBatch()
+	{
+		if (!m_device)
+			return nullptr;
+		if (m_curOccBatch && m_curOccBatch->used < OCC_BATCH_CAP)
+			return m_curOccBatch;
+		if (m_curOccBatch && m_curOccBatch->used >= OCC_BATCH_CAP)
+			Submit(); // resolves m_curOccBatch and sets m_curOccBatch = nullptr
+		if (!m_occFreeBatches.empty())
+		{
+			m_curOccBatch = m_occFreeBatches.back();
+			m_occFreeBatches.pop_back();
+			m_curOccBatch->used = 0;
+			m_curOccBatch->submitted = false;
+			m_curOccBatch->mapping = false;
+			m_curOccBatch->mapOk = false;
+			m_curOccBatch->ready = false;
+			m_curOccBatch->failed = false;
+			m_curOccBatch->results.clear();
+			return m_curOccBatch;
+		}
+		auto* b = new WebGPUOccBatch();
+		WGPUQuerySetDescriptor qsd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+		qsd.type = WGPUQueryType_Occlusion;
+		qsd.count = OCC_BATCH_CAP;
+		b->querySet = wgpuDeviceCreateQuerySet(m_device, &qsd);
+		b->resolveBuf = CreateBuffer(OCC_BATCH_CAP * sizeof(uint64), WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc, "occResolve");
+		b->readBuf = CreateBuffer(OCC_BATCH_CAP * sizeof(uint64), WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, "occRead");
+		m_occAllBatches.push_back(b);
+		m_curOccBatch = b;
+		return b;
+	}
+
+	void OccBeginInCurrentPass(WebGPUQuery* q)
+	{
+		if (!q || !m_pass || !m_passOccBatch || m_occOpenInPass)
+			return;
+		if (m_passOccBatch->used >= OCC_BATCH_CAP)
+		{
+			// Batch filled mid-pass: close pass & submit so next draw starts a fresh batch
+			EndPass();
+			Submit();
+			return;
+		}
+		FlushPassCmds();
+		uint32 slot = m_passOccBatch->used++;
+		wgpuRenderPassEncoderBeginOcclusionQuery(m_pass, slot);
+		m_occOpenInPass = true;
+		m_passOccBatch->refCount++;
+		q->spans.push_back({m_passOccBatch, slot});
+	}
+
+	void OccEndInCurrentPass()
+	{
+		if (!m_pass || !m_occOpenInPass)
+			return;
+		FlushPassCmds();
+		wgpuRenderPassEncoderEndOcclusionQuery(m_pass);
+		m_occOpenInPass = false;
+	}
+
+	void ResolveCurOccBatch()
+	{
+		if (!m_curOccBatch || m_curOccBatch->used == 0 || !m_encoder)
+			return;
+		WebGPUOccBatch* b = m_curOccBatch;
+		m_curOccBatch = nullptr;
+		wgpuCommandEncoderResolveQuerySet(m_encoder, b->querySet, 0, b->used, b->resolveBuf, 0);
+		wgpuCommandEncoderCopyBufferToBuffer(m_encoder, b->resolveBuf, 0, b->readBuf, 0, (uint64)b->used * sizeof(uint64));
+		b->submitted = true;
+		m_occSubmittedBatches.push_back(b);
+	}
+
+	void MapSubmittedOccBatches()
+	{
+		for (WebGPUOccBatch* b : m_occSubmittedBatches)
+		{
+			if (b->mapping || b->ready)
+				continue;
+			b->mapOk = false;
+			WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+			cb.mode = WGPUCallbackMode_WaitAnyOnly;
+			cb.callback = [](WGPUMapAsyncStatus st, WGPUStringView, void* ud, void*) {
+				*(bool*)ud = (st == WGPUMapAsyncStatus_Success);
+			};
+			cb.userdata1 = &b->mapOk;
+			b->future = wgpuBufferMapAsync(b->readBuf, WGPUMapMode_Read, 0, (size_t)b->used * sizeof(uint64), cb);
+			b->mapping = true;
+		}
+	}
+
+	void PollOccBatches(uint64 timeoutNs)
+	{
+		if (!m_instance)
+			return;
+		for (size_t i = 0; i < m_occSubmittedBatches.size();)
+		{
+			WebGPUOccBatch* b = m_occSubmittedBatches[i];
+			if (b->mapping)
+			{
+				WGPUFutureWaitInfo wi = {b->future, false};
+				wgpuInstanceWaitAny(m_instance, 1, &wi, timeoutNs);
+				if (wi.completed)
+				{
+					b->mapping = false;
+					if (b->mapOk)
+					{
+						const uint64* p = (const uint64*)wgpuBufferGetConstMappedRange(b->readBuf, 0, (size_t)b->used * sizeof(uint64));
+						if (p)
+							b->results.assign(p, p + b->used);
+						else
+							b->failed = true;
+						wgpuBufferUnmap(b->readBuf);
+					}
+					else
+						b->failed = true;
+					b->ready = true;
+				}
+			}
+			if (b->ready && b->refCount == 0)
+			{
+				m_occSubmittedBatches.erase(m_occSubmittedBatches.begin() + i);
+				m_occFreeBatches.push_back(b);
+				continue;
+			}
+			i++;
+		}
+	}
+
+	void ReleaseOccBatches()
+	{
+		m_activeOccQuery = nullptr;
+		m_occOpenInPass = false;
+		m_curOccBatch = nullptr;
+		m_passOccBatch = nullptr;
+		m_occFreeBatches.clear();
+		m_occSubmittedBatches.clear();
+		for (WebGPUOccBatch* b : m_occAllBatches)
+		{
+			if (b->querySet)
+				wgpuQuerySetRelease(b->querySet);
+			if (b->resolveBuf)
+			{
+				wgpuBufferDestroy(b->resolveBuf);
+				wgpuBufferRelease(b->resolveBuf);
+			}
+			if (b->readBuf)
+			{
+				wgpuBufferDestroy(b->readBuf);
+				wgpuBufferRelease(b->readBuf);
+			}
+			delete b;
+		}
+		m_occAllBatches.clear();
+	}
+
 	LatteQueryObject* occlusionQuery_create() override { return new WebGPUQuery(); }
-	void occlusionQuery_destroy(LatteQueryObject* queryObj) override { delete queryObj; }
-	void occlusionQuery_flush() override {}
-	void occlusionQuery_updateState() override {}
+	void occlusionQuery_destroy(LatteQueryObject* queryObj) override { delete static_cast<WebGPUQuery*>(queryObj); }
+	void occlusionQuery_flush() override
+	{
+		Submit();
+		PollOccBatches(UINT64_MAX);
+	}
+	void occlusionQuery_updateState() override
+	{
+		PollOccBatches(0);
+	}
 };
+
+// ------------------------------------------------------------------------------------ occlusion query impl
+
+WebGPUQuery::~WebGPUQuery()
+{
+	if (s_wgr && s_wgr->m_activeOccQuery == this)
+	{
+		s_wgr->OccEndInCurrentPass();
+		s_wgr->m_activeOccQuery = nullptr;
+	}
+	for (auto& sp : spans)
+	{
+		if (sp.batch && sp.batch->refCount > 0)
+			sp.batch->refCount--;
+	}
+	spans.clear();
+}
+
+void WebGPUQuery::begin()
+{
+	if (!s_wgr)
+		return;
+	active = true;
+	s_wgr->m_activeOccQuery = this;
+	if (s_wgr->m_pass && s_wgr->m_passOccBatch)
+		s_wgr->OccBeginInCurrentPass(this);
+}
+
+void WebGPUQuery::end()
+{
+	active = false;
+	if (!s_wgr)
+		return;
+	if (s_wgr->m_activeOccQuery == this)
+	{
+		s_wgr->OccEndInCurrentPass();
+		s_wgr->m_activeOccQuery = nullptr;
+	}
+}
+
+bool WebGPUQuery::getResult(uint64& numSamplesPassed)
+{
+	if (spans.empty())
+	{
+		numSamplesPassed = 0;
+		return true;
+	}
+	uint64 sum = 0;
+	for (auto& sp : spans)
+	{
+		if (!sp.batch)
+			continue;
+		if (!sp.batch->ready)
+			return false;
+		if (sp.batch->failed || sp.slot >= sp.batch->results.size())
+			sum += 1;
+		else
+			sum += sp.batch->results[sp.slot];
+	}
+	numSamplesPassed = sum;
+	return true;
+}
 
 // ------------------------------------------------------------------------------------ texture impl
 
