@@ -50,8 +50,10 @@ namespace
 		}
 		void acquire()
 		{
-			// fast check without JS FFI call to emscripten_get_now()
-			for (uint32 i = 0; i < 64; i++)
+			// Fiber switches are often short ping-pongs between two threads on the same core:
+			// spin briefly in pure Wasm (~10-20 us with zero JS FFI emscripten_get_now() crossings)
+			// before parking in the futex.
+			for (uint32 i = 0; i < 4096; i++)
 			{
 				if (state.load(std::memory_order_relaxed) == 1)
 				{
@@ -59,20 +61,6 @@ namespace
 					if (state.compare_exchange_strong(expected, 0, std::memory_order_acquire))
 						return;
 				}
-			}
-			// fiber switches are often short ping-pongs between two threads: spin briefly (20us)
-			// before sleeping, without burning P-cores or starving WebGPU / Chrome GPU process
-			const double t0 = emscripten_get_now();
-			for (uint32 i = 0; i < (1u << 20); i++)
-			{
-				if (state.load(std::memory_order_relaxed) == 1)
-				{
-					uint32 expected = 1;
-					if (state.compare_exchange_strong(expected, 0, std::memory_order_acquire))
-						return;
-				}
-				if ((i & 511) == 511 && emscripten_get_now() - t0 > 0.02)
-					break;
 			}
 			while (true)
 			{

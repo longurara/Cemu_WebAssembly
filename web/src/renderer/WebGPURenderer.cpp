@@ -1658,6 +1658,9 @@ class WebGPURenderer final : public Renderer
 	uint32 m_uniformRingPos = 0;
 	WGPUBuffer m_stagingRing = nullptr;
 	uint32 m_stagingRingPos = 0;
+	static constexpr uint32 BC_UPLOAD_RING_SIZE = 4 * 1024 * 1024;
+	WGPUBuffer m_bcUploadRing = nullptr;
+	uint32 m_bcUploadRingPos = 0;
 	WGPUBuffer m_indexRing = nullptr;
 	uint32 m_indexRingPos = 0;
 	uint32 m_uniformAlign = 256;
@@ -1859,6 +1862,7 @@ class WebGPURenderer final : public Renderer
 		// buffers
 		m_uniformRing = CreateBuffer(UNIFORM_RING_SIZE + UBO_BINDING_SIZE, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "uniformRing");
 		m_stagingRing = CreateBuffer(STAGING_RING_SIZE, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "stagingRing");
+		m_bcUploadRing = CreateBuffer(BC_UPLOAD_RING_SIZE, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "bcUploadRing");
 		m_indexRing = CreateBuffer(INDEX_RING_SIZE, WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst, "indexRing");
 		m_vertexRing = CreateBuffer(VERTEX_RING_SIZE, WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst, "vertexRing");
 		m_zeroVB = CreateBuffer(64, WGPUBufferUsage_Vertex, "zeroVB");
@@ -2469,6 +2473,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		ResolveCurOccBatch();
 		WGPUCommandBuffer cb = wgpuCommandEncoderFinish(m_encoder, nullptr);
 		FlushUniforms();
+		m_bcUploadMirror.Flush(m_queue, m_bcUploadRing);
 		m_indexMirror.Flush(m_queue, m_indexRing);
 		m_vertexMirror.Flush(m_queue, m_vertexRing);
 		wgpuQueueSubmit(m_queue, 1, &cb);
@@ -2521,7 +2526,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			dirtyEnd = 0;
 		}
 	};
-	MirroredRing m_indexMirror, m_vertexMirror;
+	MirroredRing m_indexMirror, m_vertexMirror, m_bcUploadMirror;
 
 	void FlushUniforms()
 	{
@@ -2634,23 +2639,33 @@ fn sampleTex(uv: vec2f) -> vec3f {
 	{
 		uint32 sizeAligned = AlignUp(size, 4);
 		m_uploadBytes += sizeAligned;
-		WGPUBuffer srcBuf = m_stagingRing;
+		WGPUBuffer srcBuf = m_bcUploadRing;
 		uint32 off = 0;
-		bool oneShot = sizeAligned > STAGING_RING_SIZE / 2;
+		bool oneShot = sizeAligned > BC_UPLOAD_RING_SIZE / 2;
 		if (oneShot)
+		{
 			srcBuf = CreateBuffer(sizeAligned, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "stagingTmp");
-		else
-			off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, sizeAligned, 4);
-		if (size == sizeAligned)
-			wgpuQueueWriteBuffer(m_queue, srcBuf, off, data, size);
+			if (size == sizeAligned)
+				wgpuQueueWriteBuffer(m_queue, srcBuf, 0, data, size);
+			else
+			{
+				m_uploadBuffer.resize(sizeAligned);
+				memcpy(m_uploadBuffer.data(), data, size);
+				memset(m_uploadBuffer.data() + size, 0, sizeAligned - size);
+				wgpuQueueWriteBuffer(m_queue, srcBuf, 0, m_uploadBuffer.data(), sizeAligned);
+				if (m_uploadBuffer.capacity() > SCRATCH_SHRINK_THRESHOLD)
+					std::vector<uint8>().swap(m_uploadBuffer);
+			}
+		}
 		else
 		{
-			m_uploadBuffer.resize(sizeAligned);
-			memcpy(m_uploadBuffer.data(), data, size);
-			memset(m_uploadBuffer.data() + size, 0, sizeAligned - size);
-			wgpuQueueWriteBuffer(m_queue, srcBuf, off, m_uploadBuffer.data(), sizeAligned);
-			if (m_uploadBuffer.capacity() > SCRATCH_SHRINK_THRESHOLD)
-				std::vector<uint8>().swap(m_uploadBuffer);
+			off = RingAlloc(m_bcUploadRingPos, BC_UPLOAD_RING_SIZE, sizeAligned, 4);
+			m_bcUploadMirror.Write(off, data, size, BC_UPLOAD_RING_SIZE);
+			if (sizeAligned > size)
+			{
+				static const uint32 kZero = 0;
+				m_bcUploadMirror.Write(off + size, &kZero, sizeAligned - size, BC_UPLOAD_RING_SIZE);
+			}
 		}
 		EndPass();
 		wgpuCommandEncoderCopyBufferToBuffer(Encoder(), srcBuf, off, dst, dstOffset, sizeAligned);
@@ -3502,9 +3517,13 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			}
 			rpd.depthStencilAttachment = &da;
 		}
-		WebGPUOccBatch* occBatch = AcquireCurOccBatch();
-		if (occBatch)
-			rpd.occlusionQuerySet = occBatch->querySet;
+		WebGPUOccBatch* occBatch = nullptr;
+		if (m_activeOccQuery)
+		{
+			occBatch = AcquireCurOccBatch();
+			if (occBatch)
+				rpd.occlusionQuerySet = occBatch->querySet;
+		}
 		m_pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &rpd);
 		m_passSerial++;
 		m_statFboPasses++;
@@ -6312,6 +6331,12 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			fs.targets = targets;
 			rpd.fragment = &fs;
 		}
+		if (!m_xfbActive && targetCount == 0 && !hasDepth)
+		{
+			// WebGPU rejects render pipelines with neither color targets nor a depth/stencil attachment
+			wgpuPipelineLayoutRelease(pl);
+			return nullptr;
+		}
 		// compile asynchronously: draws using this pipeline are skipped until it is ready (like Cemu's async
 		// shader compilation). Errors arrive through the callback, so invalid pipelines never reach a command buffer.
 		struct PendingCtx
@@ -7206,7 +7231,7 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 	}
 
 	// ---------------------------------------------------------------- WebGPU Occlusion Queries
-	static constexpr uint32 OCC_BATCH_CAP = 128;
+	static constexpr uint32 OCC_BATCH_CAP = 512;
 	std::vector<WebGPUOccBatch*> m_occAllBatches;
 	std::vector<WebGPUOccBatch*> m_occFreeBatches;
 	std::vector<WebGPUOccBatch*> m_occSubmittedBatches;
@@ -7407,8 +7432,13 @@ void WebGPUQuery::begin()
 		return;
 	active = true;
 	s_wgr->m_activeOccQuery = this;
-	if (s_wgr->m_pass && s_wgr->m_passOccBatch)
-		s_wgr->OccBeginInCurrentPass(this);
+	if (s_wgr->m_pass)
+	{
+		if (s_wgr->m_passOccBatch)
+			s_wgr->OccBeginInCurrentPass(this);
+		else
+			s_wgr->EndPass(); // reopen pass on next draw with occlusionQuerySet attached
+	}
 }
 
 void WebGPUQuery::end()

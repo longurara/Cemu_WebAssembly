@@ -79,78 +79,157 @@ namespace
 		std::unordered_map<std::string, uint64_t> sizes; // relative path -> size
 	};
 
-	class HttpFile : public DataFile
+	// Shared 24 MB LRU block cache across all HttpFiles: prevents thrashing on large .wua archives
+	// and survives close()/reopen() of open-world assets (e.g. BotW's 53k+ files over /local/).
+	struct SharedBlockCache
 	{
 		static constexpr uint32_t BLOCK_SIZE = 256 * 1024;
-		static constexpr int CACHE_BLOCKS = 4;
+		static constexpr size_t MAX_SLOTS = 96; // 24 MiB cap
+
+		struct Key
+		{
+			uint64_t urlHash = 0;
+			int64_t index = -1;
+			std::string url;
+			bool operator==(const Key& o) const { return urlHash == o.urlHash && index == o.index && url == o.url; }
+		};
+		struct KeyHash
+		{
+			size_t operator()(const Key& k) const noexcept
+			{
+				return (size_t)(k.urlHash ^ ((uint64_t)k.index * 0x9e3779b97f4a7c15ull));
+			}
+		};
+		struct Slot
+		{
+			Key key;
+			bool valid = false;
+			uint32_t len = 0;
+			uint64_t lastUse = 0;
+			std::vector<uint8_t> data;
+		};
+
+		std::mutex mtx;
+		Slot slots[MAX_SLOTS];
+		std::unordered_map<Key, size_t, KeyHash> indexMap;
+		uint64_t useCounter = 0;
+
+		static uint64_t HashUrl(const std::string& s)
+		{
+			uint64_t h = 0xcbf29ce484222325ull;
+			for (unsigned char c : s)
+				h = (h ^ c) * 0x100000001b3ull;
+			return h;
+		}
+
+		// Returns bytes copied into dst (0..wantCopy), or -1 on read error.
+		int ReadFromBlock(const std::string& url, uint64_t urlHash, off_t fileSize, int64_t blockIdx, uint32_t inBlock, uint8_t* dst, uint32_t maxCopy)
+		{
+			Key key{urlHash, blockIdx, url};
+			{
+				std::lock_guard<std::mutex> lk(mtx);
+				auto it = indexMap.find(key);
+				if (it != indexMap.end())
+				{
+					Slot& s = slots[it->second];
+					s.lastUse = ++useCounter;
+					if (inBlock >= s.len)
+						return 0;
+					uint32_t n = std::min<uint32_t>(maxCopy, s.len - inBlock);
+					memcpy(dst, s.data.data() + inBlock, n);
+					return (int)n;
+				}
+			}
+
+			// Cache miss: perform synchronous XHR outside the mutex so parallel pthreads do not block each other
+			uint64_t off = (uint64_t)blockIdx * BLOCK_SIZE;
+			uint32_t want = (uint32_t)std::min<uint64_t>(BLOCK_SIZE, (uint64_t)fileSize - off);
+			std::vector<uint8_t> tmp(want);
+			int r = httpfs_js_read(url.c_str(), tmp.data(), want, (double)off);
+			if (r < 0)
+				return -1;
+			uint32_t got = (uint32_t)r;
+
+			int copied = 0;
+			if (inBlock < got)
+			{
+				uint32_t n = std::min<uint32_t>(maxCopy, got - inBlock);
+				memcpy(dst, tmp.data() + inBlock, n);
+				copied = (int)n;
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(mtx);
+				auto it = indexMap.find(key);
+				size_t slotIdx = 0;
+				if (it != indexMap.end())
+				{
+					slotIdx = it->second;
+				}
+				else
+				{
+					uint64_t bestUse = UINT64_MAX;
+					for (size_t i = 0; i < MAX_SLOTS; i++)
+					{
+						if (!slots[i].valid)
+						{
+							slotIdx = i;
+							break;
+						}
+						if (slots[i].lastUse < bestUse)
+						{
+							bestUse = slots[i].lastUse;
+							slotIdx = i;
+						}
+					}
+					if (slots[slotIdx].valid)
+						indexMap.erase(slots[slotIdx].key);
+					slots[slotIdx].key = key;
+					slots[slotIdx].valid = true;
+					indexMap.emplace(std::move(key), slotIdx);
+				}
+				Slot& s = slots[slotIdx];
+				s.data.swap(tmp);
+				s.len = got;
+				s.lastUse = ++useCounter;
+			}
+			return copied;
+		}
+	};
+
+	SharedBlockCache& GetBlockCache()
+	{
+		static SharedBlockCache s_cache;
+		return s_cache;
+	}
+
+	class HttpFile : public DataFile
+	{
+		static constexpr uint32_t BLOCK_SIZE = SharedBlockCache::BLOCK_SIZE;
 
 		std::string m_url;
+		uint64_t m_urlHash;
 		off_t m_size;
-		struct Block
-		{
-			int64_t index = -1;
-			uint32_t len = 0;
-			std::vector<uint8_t> data;
-			uint64_t lastUse = 0;
-		};
-		Block m_cache[CACHE_BLOCKS];
-		uint64_t m_useCounter = 0;
-
-		Block* GetBlock(int64_t index)
-		{
-			Block* victim = &m_cache[0];
-			for (auto& b : m_cache)
-			{
-				if (b.index == index)
-				{
-					b.lastUse = ++m_useCounter;
-					return &b;
-				}
-				if (b.lastUse < victim->lastUse)
-					victim = &b;
-			}
-			victim->data.resize(BLOCK_SIZE);
-			uint64_t off = (uint64_t)index * BLOCK_SIZE;
-			uint32_t want = (uint32_t)std::min<uint64_t>(BLOCK_SIZE, (uint64_t)m_size - off);
-			int r = httpfs_js_read(m_url.c_str(), victim->data.data(), want, (double)off);
-			if (r < 0)
-			{
-				victim->index = -1;
-				return nullptr;
-			}
-			victim->index = index;
-			victim->len = (uint32_t)r;
-			victim->lastUse = ++m_useCounter;
-			return victim;
-		}
 
 	  public:
 		HttpFile(mode_t mode, backend_t backend, std::string url, off_t size)
-			: DataFile(mode, backend), m_url(std::move(url)), m_size(size)
+			: DataFile(mode, backend), m_url(std::move(url)), m_urlHash(SharedBlockCache::HashUrl(m_url)), m_size(size)
 		{
 		}
 
 		off_t getSize() override { return m_size; }
 
 		int open(oflags_t) override { return 0; }
-		int close() override
-		{
-			for (auto& b : m_cache)
-			{
-				b.index = -1;
-				std::vector<uint8_t>().swap(b.data);
-			}
-			return 0;
-		}
+		int close() override { return 0; }
 
 		ssize_t read(uint8_t* buf, size_t len, off_t offset) override
 		{
 			if (offset >= m_size || len == 0)
 				return 0;
 			len = (size_t)std::min<uint64_t>(len, (uint64_t)(m_size - offset));
-			if (len >= BLOCK_SIZE)
+			if (len >= BLOCK_SIZE * 2)
 			{
-				// large read: fetch directly
+				// very large sequential read (>= 512 KB): fetch directly without evicting hot random-access blocks
 				size_t done = 0;
 				while (done < len)
 				{
@@ -162,19 +241,20 @@ namespace
 				}
 				return (ssize_t)done;
 			}
+			auto& cache = GetBlockCache();
 			size_t done = 0;
 			while (done < len)
 			{
 				uint64_t pos = (uint64_t)offset + done;
-				Block* b = GetBlock((int64_t)(pos / BLOCK_SIZE));
-				if (!b)
-					return done ? (ssize_t)done : -EIO;
+				int64_t blockIdx = (int64_t)(pos / BLOCK_SIZE);
 				uint32_t inBlock = (uint32_t)(pos % BLOCK_SIZE);
-				if (inBlock >= b->len)
+				uint32_t maxCopy = (uint32_t)std::min<size_t>(len - done, BLOCK_SIZE - inBlock);
+				int n = cache.ReadFromBlock(m_url, m_urlHash, m_size, blockIdx, inBlock, buf + done, maxCopy);
+				if (n < 0)
+					return done ? (ssize_t)done : -EIO;
+				if (n == 0)
 					break;
-				size_t n = std::min<size_t>(len - done, b->len - inBlock);
-				memcpy(buf + done, b->data.data() + inBlock, n);
-				done += n;
+				done += (size_t)n;
 			}
 			return (ssize_t)done;
 		}

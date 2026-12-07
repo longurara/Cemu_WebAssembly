@@ -8,16 +8,19 @@ const DB_VERSION = 1;
 const STORE_MOUNTS = "mounts";
 const STORE_CACHE = "cache";
 const LOCAL_PREFIX = "/local/";
-const MAX_OPEN_FILES = 64;
+const MAX_OPEN_FILES = 512;
+const MAX_OPEN_DIRS = 256;
 
 let mountsCache = null;
 let listingCache = null;
 const fileCache = new Map(); // relPath -> File (LRU via Map insertion order)
+const dirCache = new Map();  // mountId + "/" + dirPath -> FileSystemDirectoryHandle (LRU)
 
 function resetCaches() {
   mountsCache = null;
   listingCache = null;
   fileCache.clear();
+  dirCache.clear();
 }
 
 self.addEventListener("install", () => {
@@ -115,6 +118,44 @@ async function getListing() {
   return { files: [], dirs: [] };
 }
 
+function dirLruGet(key) {
+  const val = dirCache.get(key);
+  if (!val) return null;
+  dirCache.delete(key);
+  dirCache.set(key, val);
+  return val;
+}
+
+function dirLruSet(key, val) {
+  if (dirCache.has(key)) dirCache.delete(key);
+  dirCache.set(key, val);
+  if (dirCache.size > MAX_OPEN_DIRS) {
+    const oldest = dirCache.keys().next().value;
+    dirCache.delete(oldest);
+  }
+}
+
+async function resolveDir(mount, dirParts) {
+  let dir = mount.handle;
+  let curKey = String(mount.id || mount.prefix || "");
+  let startIdx = 0;
+  // Walk backwards from deepest parent directory to hit dirCache in 1 step
+  for (let i = dirParts.length; i > 0; i--) {
+    const key = curKey + "/" + dirParts.slice(0, i).join("/");
+    const hit = dirLruGet(key);
+    if (hit) {
+      dir = hit;
+      startIdx = i;
+      break;
+    }
+  }
+  for (let i = startIdx; i < dirParts.length; i++) {
+    dir = await dir.getDirectoryHandle(dirParts[i]);
+    dirLruSet(curKey + "/" + dirParts.slice(0, i + 1).join("/"), dir);
+  }
+  return dir;
+}
+
 async function resolveFile(relPath) {
   const cached = lruGet(relPath);
   if (cached) return cached;
@@ -143,10 +184,7 @@ async function resolveFile(relPath) {
     const parts = sub.split("/").filter(Boolean);
     if (!parts.length) continue;
     try {
-      let dir = m.handle;
-      for (let i = 0; i < parts.length - 1; i++) {
-        dir = await dir.getDirectoryHandle(parts[i]);
-      }
+      const dir = parts.length > 1 ? await resolveDir(m, parts.slice(0, -1)) : m.handle;
       const fh = await dir.getFileHandle(parts[parts.length - 1]);
       const f = await fh.getFile();
       lruSet(relPath, f);
