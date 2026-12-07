@@ -168,6 +168,39 @@ export async function importGraphicPackFiles(files, onProgress) {
 }
 
 export async function downloadCommunityGraphicPacks(onProgress) {
+  // 1. Prefer same-origin bundled/proxied ZIP (zero CORS issues on Cloudflare Workers, Netlify, and local serve.mjs)
+  const sameOriginSources = [
+    { meta: "/graphicPacks-community.json", zip: "/graphicPacks-community.zip", label: "graphicPacks-community.zip" },
+    { meta: "/api/graphic-packs-latest.json", zip: "/api/graphic-packs-latest.zip", label: "cemu_graphic_packs.zip" },
+  ];
+  for (const src of sameOriginSources) {
+    try {
+      let label = src.label;
+      let zipUrl = src.zip;
+      const metaRes = await fetch(src.meta, { cache: "no-cache" });
+      if (metaRes.ok) {
+        const ct = metaRes.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const meta = await metaRes.json();
+          if (meta?.name) label = meta.name;
+          if (meta?.url) zipUrl = meta.url;
+        }
+      }
+      onProgress?.(0, 1, label);
+      const zipRes = await fetch(zipUrl);
+      if (zipRes.ok) {
+        const ct = (zipRes.headers.get("content-type") || "").toLowerCase();
+        if (!ct.includes("text/html")) {
+          const buf = await zipRes.arrayBuffer();
+          if (buf.byteLength > 1024) {
+            return importGraphicPackZip(buf, (done, total) => onProgress?.(done, total, label));
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Fallback: GitHub Releases API (may be blocked by GitHub CORS on browser fetch; users can also import the ZIP manually)
   const relResp = await fetch("https://api.github.com/repos/cemu-project/cemu_graphic_packs/releases/latest");
   if (!relResp.ok) throw new Error(`HTTP ${relResp.status}`);
   const rel = await relResp.json();

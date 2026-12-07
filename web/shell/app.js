@@ -1354,11 +1354,13 @@ async function startEmulator(path, gameUrl, info = {}) {
   if (audio) audio.module = module;
   input.attach(module, $("canvas"), $("padCanvas"));
   applyLiveVideoSettings();
-  if (!query.has("nonet")) {
-    const netBridge = new CemuNetBridge();
+  const netBridge = new CemuNetBridge();
+  if (!query.has("nonet") && (isLocalDevHost || query.has("wsnet"))) {
     netBridge.attach(module);
-    window.__cemuNetBridge = netBridge;
+  } else {
+    netBridge.markOffline(module);
   }
+  window.__cemuNetBridge = netBridge;
   module.callMain([path]);
 }
 

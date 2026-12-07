@@ -39,6 +39,16 @@ export class CemuNetBridge {
     this._connect();
   }
 
+  markOffline(module) {
+    this.module = module;
+    if (!module || typeof module._cemu_web_net_shm !== "function") return;
+    const shmPtr = module._cemu_web_net_shm();
+    if (!shmPtr) return;
+    this.shmIdx = shmPtr >> 2;
+    this.closed = true;
+    this._setBridgeState(2);
+  }
+
   _views() {
     const u8 = this.module.HEAPU8;
     const i32 = new Int32Array(u8.buffer);

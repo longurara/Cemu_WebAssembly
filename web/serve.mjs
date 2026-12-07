@@ -168,6 +168,34 @@ function sendRomListing(res) {
   res.end(body);
 }
 
+let cachedCommunityPacks = null;
+let cachedCommunityPacksAt = 0;
+
+async function fetchCommunityGraphicPacks() {
+  if (cachedCommunityPacks && Date.now() - cachedCommunityPacksAt < 3600_000) {
+    return cachedCommunityPacks;
+  }
+  const relRes = await fetch("https://api.github.com/repos/cemu-project/cemu_graphic_packs/releases/latest", {
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "cemu-web-dev-server" },
+  });
+  if (!relRes.ok) throw new Error(`GitHub API HTTP ${relRes.status}`);
+  const rel = await relRes.json();
+  const asset = (rel.assets || []).find((a) => /\.zip$/i.test(a.name));
+  if (!asset?.browser_download_url) throw new Error("No ZIP asset in release");
+  const zipRes = await fetch(asset.browser_download_url, {
+    redirect: "follow",
+    headers: { "User-Agent": "cemu-web-dev-server" },
+  });
+  if (!zipRes.ok) throw new Error(`Download HTTP ${zipRes.status}`);
+  const buf = Buffer.from(await zipRes.arrayBuffer());
+  cachedCommunityPacks = {
+    meta: { tag: rel.tag_name || "", name: asset.name, size: buf.length, url: "/api/graphic-packs-latest.zip" },
+    buf,
+  };
+  cachedCommunityPacksAt = Date.now();
+  return cachedCommunityPacks;
+}
+
 function handleHttp(req, res) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405, commonHeaders());
@@ -186,6 +214,25 @@ function handleHttp(req, res) {
 
   if (u.pathname === "/rom/" && u.search === "?list") {
     return sendRomListing(res);
+  }
+  if (u.pathname === "/api/graphic-packs-latest.json" || u.pathname === "/api/graphic-packs-latest.zip") {
+    const wantZip = u.pathname.endsWith(".zip");
+    fetchCommunityGraphicPacks()
+      .then(({ meta, buf }) => {
+        if (wantZip) {
+          res.writeHead(200, commonHeaders({ "Content-Type": "application/zip", "Content-Length": buf.length }));
+          res.end(req.method === "HEAD" ? undefined : buf);
+        } else {
+          const body = Buffer.from(JSON.stringify(meta), "utf8");
+          res.writeHead(200, commonHeaders({ "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length }));
+          res.end(req.method === "HEAD" ? undefined : body);
+        }
+      })
+      .catch((err) => {
+        res.writeHead(502, commonHeaders({ "Content-Type": "text/plain; charset=utf-8" }));
+        res.end(`Failed to fetch community graphic packs: ${err.message}`);
+      });
+    return;
   }
 
   let filePath = translateUrlPath(u.pathname);

@@ -132,6 +132,33 @@ async function main() {
     );
   }
 
+  try {
+    console.log(`[build_netlify] Fetching latest community graphic packs...`);
+    const gpHeaders = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "cemu-web-netlify-builder",
+    };
+    const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
+    if (token) gpHeaders.Authorization = `Bearer ${token}`;
+    const relRes = await fetch("https://api.github.com/repos/cemu-project/cemu_graphic_packs/releases/latest", { headers: gpHeaders });
+    if (!relRes.ok) throw new Error(`HTTP ${relRes.status}`);
+    const rel = await relRes.json();
+    const asset = (rel.assets || []).find((a) => /\.zip$/i.test(a.name));
+    if (!asset?.browser_download_url) throw new Error("No ZIP asset in release");
+    const zipDst = path.join(DIST_DIR, "graphicPacks-community.zip");
+    const size = await downloadFile(asset.browser_download_url, zipDst);
+    const meta = {
+      tag: rel.tag_name || "",
+      name: asset.name,
+      size,
+      url: "/graphicPacks-community.zip",
+    };
+    fs.writeFileSync(path.join(DIST_DIR, "graphicPacks-community.json"), JSON.stringify(meta), "utf8");
+    console.log(`  + graphicPacks-community.zip (${asset.name}, ${(size / 1024).toFixed(1)} KiB)`);
+  } catch (err) {
+    console.warn(`[build_netlify] WARN: skipped bundling community graphic packs (${err.message})`);
+  }
+
   const headersContent = `/*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
@@ -140,6 +167,10 @@ async function main() {
 
 /sw.js
   Cache-Control: no-cache
+
+/graphicPacks-community.zip
+  Content-Type: application/zip
+  Cache-Control: public, max-age=3600
 
 /build/*
   Cache-Control: public, max-age=0, must-revalidate
