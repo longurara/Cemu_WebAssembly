@@ -1,109 +1,111 @@
-# Ước lượng port Cemu lên Web (WebAssembly + WebGPU)
+# Cemu Web Porting Estimate (WebAssembly + WebGPU)
 
-Phân tích trên commit `a2c58d6` (03/12/2026) của `cemu-project/Cemu`, clone tại `./Cemu`.
+Analysis based on commit `a2c58d6` (2026-12-03) of `cemu-project/Cemu`, cloned at `./Cemu`.
 
-## 1. Quy mô code hiện tại (C/C++, đếm dòng)
+## 1. Current Codebase Size (C/C++, Line Count)
 
-| Thư mục | Dòng | Ghi chú |
+| Directory | Lines | Notes |
 |---|---:|---|
-| `src/Cafe` | ~211.500 | Lõi giả lập: CPU, GPU Latte, HLE hệ điều hành Wii U |
-| `src/Common` | ~32.500 | Tiện ích, exception handler, precompiled |
-| `src/gui` | ~32.100 | Giao diện wxWidgets, **bỏ hẳn trên web** |
-| `src/util` | ~19.500 | Fiber, MemMapper, crypto… |
-| `src/Cemu` | ~16.800 | |
-| `src/input` | ~10.300 | SDL, XInput, DirectInput, Wiimote, DSU… |
-| còn lại | ~13.000 | audio, config, imgui, resource |
+| `src/Cafe` | ~211,500 | Emulator core: CPU, Latte GPU, Wii U OS HLE |
+| `src/Common` | ~32,500 | Utilities, exception handler, precompiled headers |
+| `src/gui` | ~32,100 | wxWidgets UI, **dropped entirely on web** |
+| `src/util` | ~19,500 | Fibers, MemMapper, crypto, etc. |
+| `src/Cemu` | ~16,800 | Core emulator services |
+| `src/input` | ~10,300 | SDL, XInput, DirectInput, Wiimote, DSU, etc. |
+| Remaining | ~13,000 | Audio, config, ImGui, resources |
 
-**Tin tốt:** khoảng 80% code (HLE coreinit/gx2/snd_core/…, filesystem, RPL loader, Latte core, interpreter) là C++ thuần, biên dịch được bằng Emscripten mà gần như không phải sửa.
-**Tin xấu:** 20% còn lại là phần quyết định có chơi được hay không.
+**Good news:** Roughly 80% of the codebase (HLE `coreinit`/`gx2`/`snd_core`/etc., filesystem, RPL loader, Latte core, interpreter) is pure C++ and compiles with Emscripten with minimal modifications.
+**Bad news:** The remaining 20% determines whether games are actually playable.
 
-## 2. Các phần phải viết mới hoặc viết lại
+## 2. Components Requiring New Implementations or Rewrites
 
-### A. CPU: backend JIT từ PowerPC sang WebAssembly ⭐ (khó nhất)
-- Hiện có: `Recompiler/IML` (~6.500 dòng, ngôn ngữ trung gian dùng chung, có register allocator), `BackendX64` (~10.000 dòng), `BackendAArch64` (~1.800 dòng).
-- Nhờ có IML, việc cần làm là **viết một backend thứ ba** (`BackendWasm`), chọn qua `#if` trong `PPCRecompiler.cpp` (dòng 238, 296, 618, 689) giống cách AArch64 đang làm.
-- Việc cụ thể:
-  - Chuyển IML thành bytecode Wasm (mỗi PPC function là một Wasm function, register là local), rồi `WebAssembly.Module` + `Instance` chạy đồng bộ trong Worker.
-  - Bảng nhảy `ppcRecompilerDirectJumpTable` chứa `void*`. Trên Wasm đây là **chỉ số trong function table**, khớp tự nhiên với `call_indirect` / `return_call_indirect` (tail call).
-  - **Vấn đề lớn:** `WebAssembly.Table` không chia sẻ được giữa các Worker. Mỗi luồng CPU (3 core) phải instantiate cùng một module và giữ chỉ số table đồng bộ với nhau.
-  - FPU và paired-single của Espresso phải đúng ngữ nghĩa (làm tròn, NaN), dùng SIMD128.
-  - Chi phí compile mỗi block của trình duyệt cao hơn native, nên cần gom nhiều function vào một module.
-- Giai đoạn PoC chỉ cần **interpreter** (`Espresso/Interpreter`, ~6.600 dòng): biên dịch thẳng, không phải sửa gì, nhưng rất chậm.
-- **Ước lượng: 4–8 tháng/người.**
+### A. CPU: PowerPC → WebAssembly JIT Backend ⭐ (Hardest)
+- Existing components: `Recompiler/IML` (~6,500 lines, shared intermediate language with register allocator), `BackendX64` (~10,000 lines), `BackendAArch64` (~1,800 lines).
+- Thanks to IML, we can **implement a third backend** (`BackendWasm`), selected via `#if` guards in `PPCRecompiler.cpp` (lines 238, 296, 618, 689) just like AArch64.
+- Specific requirements:
+  - Lower IML to WebAssembly bytecode (each PPC function becomes a Wasm function with registers as locals), then compile/instantiate synchronously via `WebAssembly.Module` + `WebAssembly.Instance` inside Workers.
+  - `ppcRecompilerDirectJumpTable` stores `void*`. On Wasm this maps naturally to **indices in a function table**, matching `call_indirect` / `return_call_indirect` (tail calls).
+  - **Major hurdle:** `WebAssembly.Table` cannot be shared directly across Workers. Each CPU thread (3 cores) must instantiate the same shared module and keep table indices synchronized.
+  - Espresso FPU and paired-single instructions must preserve accurate semantics (rounding, NaN), leveraging Wasm SIMD128.
+  - Browser per-module compilation overhead is higher than native JIT emission, so multiple functions should be batched into each module.
+- For an initial PoC, the **interpreter** (`Espresso/Interpreter`, ~6,600 lines) compiles directly with no changes, though performance is very slow.
+- **Estimate: 4–8 person-months.**
 
-### B. Bộ nhớ khách 4GB
-- `MMU.cpp:133` reserve **4GB liên tục** (`memory_base + guest_addr`). Các vùng thực dùng (MEM2 1GB, TEXT 192MB, OVERLAY 448MB, MEM1, …) rải khắp không gian 32-bit.
-- Wasm32 tối đa 4GB, nhưng heap của chính Emscripten cũng nằm trong đó, nên **không vừa**.
-- Cách khả thi: build **Memory64** (`-sMEMORY64`), giữ nguyên mô hình `memory_base`. Đổi lại phải chịu bounds check tường minh (chậm hơn khoảng 10–20%), và trình duyệt phải hỗ trợ Memory64 (Chrome và Firefox có; Safari chưa chắc).
-- `util/MemMapper` (mmap/mprotect, VirtualAlloc) cần bản Emscripten: chỉ cấp phát, không có bảo vệ trang. Bộ nhớ RWX cho JIT không còn cần.
-- **Ước lượng: 2–4 tuần.**
+### B. 4 GB Guest Address Space
+- `MMU.cpp:133` reserves **4 GB of contiguous virtual memory** (`memory_base + guest_addr`). Active regions (MEM2 1 GB, TEXT 192 MB, OVERLAY 448 MB, MEM1, etc.) are spread across the 32-bit address space.
+- Wasm32 is capped at 4 GB total, which must also hold Emscripten's own heap, so a direct 1:1 4 GB reservation **does not fit** without address remapping or Memory64.
+- Viable approach: build with **Memory64** (`-sMEMORY64`) to keep the flat `memory_base` model (at the cost of explicit bounds checks, ~10–20% slower, requiring Memory64 browser support), or remap guest regions into a compact Wasm32 layout.
+- `util/MemMapper` (`mmap`/`mprotect`, `VirtualAlloc`) needs an Emscripten implementation: allocation only, without page protection. RWX memory for JIT code is no longer needed.
+- **Estimate: 2–4 weeks.**
 
-### C. Fiber (luồng khách) ⭐ (rủi ro cao)
-- `util/Fiber` dùng `ucontext` hoặc Win32 Fiber. `coreinit_Thread.cpp` chạy mỗi luồng của game trên một fiber, chuyển luồng ngay **giữa** lời gọi HLE, tức là khi trên stack còn frame của code JIT.
-- Fiber của Emscripten (`emscripten_fiber_*`) dựa trên **Asyncify**, mà Asyncify không instrument được module Wasm sinh ra lúc chạy, nên **không dùng được cùng JIT**.
-- Các hướng đi:
-  1. Mỗi luồng khách là một pthread/Worker thật, chuyển quyền bằng `Atomics.wait`/`notify`. Cách này chạy được ngay nhưng mỗi lần chuyển mất hàng chục µs.
-  2. Đợi **Wasm stack switching** (JSPI / proposal) ổn định.
-- **Ước lượng: 1–2 tháng** (theo hướng 1), cộng thời gian tối ưu.
+### C. Fibers (Guest Threads) ⭐ (High Risk)
+- `util/Fiber` relies on `ucontext` or Win32 Fibers. `coreinit_Thread.cpp` runs every guest thread on its own fiber and can context-switch **in the middle** of an HLE call while JIT frames are live on the stack.
+- Emscripten's built-in fibers (`emscripten_fiber_*`) depend on **Asyncify**, which cannot instrument dynamically generated Wasm JIT modules and therefore **cannot be combined with a JIT**.
+- Viable approaches:
+  1. Back each guest thread with a real pthread/Worker and hand off execution via `Atomics.wait`/`Atomics.notify`. Works immediately, with tens of microseconds per switch.
+  2. Wait for **Wasm Stack Switching** (JSPI / stack-switching proposal) to stabilize.
+- **Estimate: 1–2 months** (Approach 1), plus optimization time.
 
-### D. GPU: renderer WebGPU + bộ dịch shader WGSL ⭐ (lớn nhất về khối lượng)
-- Hiện có 3 backend: Vulkan (~14.300 dòng), OpenGL (~5.800), Metal (~7.300 dòng renderer + ~5.400 dòng emitter MSL). Lớp trừu tượng `Renderer.h` có khoảng 60 hàm virtual.
-- **Mẫu tốt nhất để làm theo là Metal** (WebGPU có mô hình gần Metal): viết `Renderer/WebGPU` khoảng 8–10k dòng, `LatteDecompilerEmitWGSL` khoảng 5k dòng.
-- Những gì WebGPU **thiếu** so với Latte/Metal:
-  - **Geometry shader:** Metal giả lập bằng mesh/object shader, nhưng WebGPU không có mesh shader. Phải giả lập bằng **compute pre-pass** sinh vertex buffer.
-  - **Streamout/transform feedback:** phải giả lập bằng storage buffer.
-  - **Đọc ngược texture/buffer đồng bộ** (`LatteTextureReadback`): WebGPU chỉ có `mapAsync`, nên phải chặn luồng render hoặc đổi luồng xử lý.
-  - Logic op, polygon mode, một số định dạng texture, dual-source blend và depth clamp chỉ có ở dạng feature tùy chọn hoặc không có.
-  - Tạo pipeline bất đồng bộ: shader stutter nặng hơn bản native, nên cần cache pipeline lưu trong OPFS.
-- Chạy được từ Worker qua `OffscreenCanvas`. Dùng Dawn/emdawnwebgpu của Emscripten.
-- **Ước lượng: 6–12 tháng/người.**
+### D. GPU: WebGPU Renderer + WGSL Shader Translation ⭐ (Largest Scope)
+- Existing backends: Vulkan (~14,300 lines), OpenGL (~5,800 lines), Metal (~7,300 lines renderer + ~5,400 lines MSL emitter). The `Renderer.h` interface has ~60 virtual methods.
+- **Best reference model is Metal** (WebGPU closely mirrors Metal): write `Renderer/WebGPU` (~8–10k lines) and either a WGSL emitter (`LatteDecompilerEmitWGSL`, ~5k lines) or runtime GLSL → WGSL translation.
+- Features **missing** in WebGPU compared to Latte/Metal:
+  - **Geometry shaders:** Metal emulates these with mesh/object shaders, which WebGPU lacks. Must be emulated via fused vertex shaders or a **compute pre-pass** generating vertex buffers.
+  - **Streamout / transform feedback:** Must be emulated via storage buffers.
+  - **Synchronous texture/buffer readback** (`LatteTextureReadback`): WebGPU only exposes `mapAsync`, requiring async readback handling or JSPI suspension on the GPU thread.
+  - Logic ops, polygon modes, certain texture formats, dual-source blending, and depth clamping are optional features or unavailable.
+  - Asynchronous pipeline creation: shader compilation stutter is heavier than native, making persistent shader caching in OPFS essential.
+- Runs on a dedicated Worker via `OffscreenCanvas` using Emscripten's Dawn (`emdawnwebgpu`) port.
+- **Estimate: 6–12 person-months.**
 
-### E. Build system và nền tảng
-- **316 chỗ `#if` theo nền tảng trong 110 file** cần thêm nhánh `__EMSCRIPTEN__`.
-- 12 file dùng intrinsic x86 (`_mm_*`, `__rdtsc`, spinlock): đa số chạy được qua lớp SSE→SIMD128 của Emscripten, còn `__rdtsc` thay bằng `performance.now`.
-- `Common/ExceptionHandler` (signal, VEH): tắt.
-- Phụ thuộc vcpkg: boost, fmt, zlib, zstd, pugixml, rapidjson, libpng và glm đều build được. Bỏ wxWidgets, libusb, dbus, glslang (không cần nếu dùng WGSL); curl và OpenSSL thay bằng `fetch`/WebCrypto hoặc tắt.
-- Header COOP/COEP để dùng SharedArrayBuffer.
-- **Ước lượng: 1–2 tháng.**
+### E. Build System & Platform Layer
+- **316 platform `#if` branches across 110 files** need `__EMSCRIPTEN__` handling.
+- 12 files use x86 intrinsics (`_mm_*`, `__rdtsc`, spinlocks): most map through Emscripten's SSE → SIMD128 layer, while `__rdtsc` can be replaced with `performance.now()`.
+- `Common/ExceptionHandler` (POSIX signals, Windows VEH): disabled on web.
+- Dependencies: `boost`, `fmt`, `zlib`, `zstd`, `pugixml`, `rapidjson`, `libpng`, and `glm` all build cleanly. Drop `wxWidgets`, `libusb`, `dbus`, and `glslang` (when using WGSL); replace `curl`/`OpenSSL` with `fetch`/WebCrypto, a WebSocket bridge, or stubs.
+- Require `COOP`/`COEP` HTTP headers for `SharedArrayBuffer`.
+- **Estimate: 1–2 months.**
 
-### F. Audio, input, file
-- Audio: cubeb/XAudio không có backend web, nên viết `IAudioAPI` dùng **AudioWorklet** (hoặc SDL3 audio). Khoảng 2 tuần.
-- Input: SDL3 trên Emscripten, hoặc dùng thẳng Gamepad API + bàn phím; GamePad màn hình thứ 2 thì dùng chuột/cảm ứng. Khoảng 2–3 tuần.
-- File game 10–30GB: lưu trong **OPFS** + `FileSystemSyncAccessHandle` (đọc đồng bộ trong Worker; WasmFS có backend OPFS). Người dùng tự import bản dump (WUA/WUD/thư mục) và `keys.txt`. Khoảng 1 tháng.
-- Mạng (nsysnet, online, Pretendo): trình duyệt không có socket nên **tắt**.
+### F. Audio, Input, Storage & Networking
+- **Audio:** Neither `cubeb` nor `XAudio2` has a web backend, so implement `IAudioAPI` over **AudioWorklet** (or SDL3 audio). ~2 weeks.
+- **Input:** SDL3 on Emscripten or direct HTML5 Gamepad API + keyboard; GamePad touchscreen via mouse/touch events. ~2–3 weeks.
+- **10–30 GB game files:** Store in **OPFS** with `FileSystemSyncAccessHandle` (synchronous Worker reads via WasmFS OPFS backend) or stream directly from user-selected files. Users import their own dumps (WUA/WUD/unpacked folders) and `keys.txt`. ~1 month.
+- **Networking (`nsysnet`, online, Pretendo):** Browsers have no raw TCP/UDP sockets, so disable by default or bridge through a WebSocket proxy.
 
-### G. Giao diện web
-- Thay khoảng 32k dòng wxWidgets bằng UI HTML/JS tối giản: danh sách game, import, cài đặt, map tay cầm, graphic pack. ImGui overlay vẫn giữ được.
-- **Ước lượng: 1–2 tháng.**
+### G. Web UI
+- Replace ~32k lines of wxWidgets with a lightweight HTML/JS shell: game library, importer, settings, controller mapping, and graphic packs. ImGui overlays remain optional.
+- **Estimate: 1–2 months.**
 
-## 3. Tổng hợp
+## 3. Summary
 
-| Hạng mục | Công (tháng/người) | Rủi ro |
+| Component | Effort (person-months) | Risk |
 |---|---:|---|
-| E. Build, nền tảng | 1–2 | Thấp |
-| B. Memory64 | 0,5–1 | Trung bình (Safari, hiệu năng) |
-| C. Fiber | 1–2 | **Cao** |
-| A. JIT PPC→Wasm | 4–8 | **Cao** |
-| D. WebGPU + WGSL | 6–12 | **Cao** |
-| F. Audio, input, file | 1,5–2 | Thấp |
-| G. UI web | 1–2 | Thấp |
-| Tối ưu, test tương thích | 3–6 | Trung bình |
-| **Tổng** | **~18–35 tháng/người** | |
+| E. Build & platform layer | 1–2 | Low |
+| B. Memory64 / memory model | 0.5–1 | Medium (Safari, performance) |
+| C. Fibers | 1–2 | **High** |
+| A. PPC → Wasm JIT | 4–8 | **High** |
+| D. WebGPU + WGSL | 6–12 | **High** |
+| F. Audio, input, storage | 1.5–2 | Low |
+| G. Web UI | 1–2 | Low |
+| Optimization & compatibility testing | 3–6 | Medium |
+| **Total** | **~18–35 person-months** | |
 
-Tức là khoảng **1,5–3 năm cho một lập trình viên giỏi C++/đồ họa/JIT**, hoặc khoảng 1 năm cho một nhóm 3 người. Kết quả kỳ vọng thực tế: một phần game chạy được trên PC mạnh, chưa phải "mọi game".
+This corresponds to roughly **1.5–3 years for one experienced C++/graphics/JIT engineer**, or ~1 year for a 3-person team. Realistic initial target: a subset of titles playable on fast desktop hardware rather than universal full-library compatibility.
 
-## 4. Lộ trình đề xuất (có mốc kiểm chứng)
+## 4. Suggested Roadmap (with Verification Milestones)
 
-1. **M1 – Boot không đồ họa (1–2 tháng):** Emscripten + Memory64, interpreter, fiber bằng pthread, renderer null. Mục tiêu: boot một homebrew `.rpx` và thấy log OS chạy trong console trình duyệt.
-2. **M2 – Có hình (3–6 tháng):** WebGPU backend tối thiểu (không có GS/streamout), WGSL emitter. Mục tiêu: homebrew 2D hoặc menu game nhẹ hiện hình, dù chậm.
-3. **M3 – Có tốc độ (4–8 tháng):** backend JIT Wasm. Mục tiêu: game 2D hoặc nhẹ đạt khoảng 30 FPS.
-4. **M4 – Tương thích:** giả lập GS/streamout, audio, input, UI, cache shader và pipeline.
+1. **M1 — Headless Boot (1–2 months):** Emscripten + memory model, interpreter, pthread-backed fibers, null renderer. Goal: boot a homebrew `.rpx` and observe Wii U OS logs in the browser console.
+2. **M2 — First Graphics (3–6 months):** Minimal WebGPU backend (without GS/streamout) and WGSL translation. Goal: render 2D homebrew or simple game menus, even at low framerate.
+3. **M3 — Playable Speed (4–8 months):** Wasm JIT backend. Goal: reach ~30 FPS in 2D or lightweight 3D games.
+4. **M4 — Compatibility & Polish:** GS/streamout emulation, audio, input, full web UI, and persistent shader/pipeline caching.
 
-## 5. Rủi ro chặn đường (cần prototype sớm)
-1. JIT trên nhiều Worker khi không có shared table: cần thử nghiệm ngay ở M1.
-2. Chuyển fiber giữa chừng khi trên stack có frame JIT: đo chi phí của hướng pthread + Atomics.
-3. Đọc ngược dữ liệu GPU đồng bộ trên WebGPU.
-4. Hiệu năng tổng thể: Memory64 + Wasm chậm hơn native khoảng 1,5–3 lần, trong khi Cemu native đã cần CPU mạnh.
+## 5. Blocking Risks (Prototype Early)
 
-## 6. Pháp lý
-Cemu dùng giấy phép MPL-2.0, nên được phép port, miễn công khai các file đã sửa. Không được host game, firmware hay key; người dùng phải tự dump từ máy của mình.
+1. Multi-worker JIT without shared `WebAssembly.Table`: validate at M1.
+2. Mid-HLE fiber context switches with live JIT stack frames: benchmark pthread + `Atomics` handoff overhead.
+3. Synchronous GPU readbacks on WebGPU.
+4. Overall performance: Wasm overhead is roughly 1.5–3× slower than native, and native Cemu already demands strong CPU performance.
+
+## 6. Legal & Licensing
+
+Cemu is licensed under the **MPL-2.0**, permitting ports provided modified MPL-covered files remain publicly available. Never host or distribute commercial games, system firmware, or keys; users must dump their own files from hardware they own.
