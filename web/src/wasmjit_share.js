@@ -6,6 +6,7 @@ if (!ENVIRONMENT_IS_PTHREAD && typeof PThread !== "undefined") {
   var __wjWaiters = Object.create(null);
   var __wjEpoch = -1;
   var __wjHooked = new WeakSet();
+  var __h264Workers = Object.create(null);
   var __wjAttach = function(w) {
     if (!w || __wjHooked.has(w)) return;
     __wjHooked.add(w);
@@ -21,7 +22,48 @@ if (!ENVIRONMENT_IS_PTHREAD && typeof PThread !== "undefined") {
     }
     w.addEventListener("message", function(e) {
       var d = e.data;
-      if (!d || !d._wj) return;
+      if (!d) return;
+      // Spawn WebCodecs H.264 decoder workers on the Main Thread so blocking Atomics.wait in
+      // H264AVCDecoder::DecoderThread never deadlocks nested-worker script loading in Chromium.
+      if (d._h264 === "create") {
+        var failH264 = function() {
+          try {
+            if (d.sab) {
+              var c = new Int32Array(d.sab, 0, 32);
+              Atomics.store(c, 17, 1);
+              Atomics.compareExchange(c, 0, 1, 3);
+              Atomics.notify(c, 0);
+            }
+          } catch (_) {}
+        };
+        if (typeof Worker !== "function" || typeof VideoDecoder !== "function" || !d.sab || !d.port) {
+          failH264();
+          return;
+        }
+        try {
+          var base = (typeof globalThis.__cemuBaseUrl === "string" && globalThis.__cemuBaseUrl) ? globalThis.__cemuBaseUrl : "";
+          while (base.length > 0 && base.charAt(base.length - 1) === "/") base = base.slice(0, -1);
+          var workerUrl = base
+            ? (base + "/h264_webcodecs_worker.js")
+            : new URL("h264_webcodecs_worker.js", globalThis.location ? globalThis.location.href : "/").href;
+          var hw = new Worker(workerUrl);
+          hw.onerror = function() { failH264(); };
+          __h264Workers[d.key] = hw;
+          hw.postMessage({ type: "init", sab: d.sab, port: d.port }, [d.port]);
+        } catch (_) {
+          failH264();
+        }
+        return;
+      }
+      if (d._h264 === "destroy") {
+        var dh = __h264Workers[d.key];
+        if (dh) {
+          delete __h264Workers[d.key];
+          try { dh.terminate(); } catch (_) {}
+        }
+        return;
+      }
+      if (!d._wj) return;
       if (d._wj === "put") {
         if (d.epoch !== __wjEpoch) {
           for (var k in __wjWaiters) {

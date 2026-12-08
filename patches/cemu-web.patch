@@ -13738,11 +13738,35 @@ index f4933a6..a1b4b8c 100644
  		LatteAsyncCommand_queueTextureCopy(srcCopy, dstCopy, copyRect);
  		// cpu copies have to be finished by the time GX2CopySurface returns
  		// since we delegate the copy to the Latte thread, we have to wait for it to finish here
+diff --git a/src/Cafe/OS/libs/h264_avc/H264Dec.cpp b/src/Cafe/OS/libs/h264_avc/H264Dec.cpp
+index 3ce5926..9f8bfe5 100644
+--- a/src/Cafe/OS/libs/h264_avc/H264Dec.cpp
++++ b/src/Cafe/OS/libs/h264_avc/H264Dec.cpp
+@@ -668,13 +668,14 @@ namespace H264
+ 			ctx->decoderState.numFramesInFlight--;
+ 			while(true)
+ 			{
++				H264DecoderBackend::DecodeResult decodeResult;
++				if( session->GetFrameOutputIfReady(decodeResult) )
++				{
++					H264DoFrameOutputCallback(ctx, decodeResult);
++					break;
++				}
+ 				coreinit::OSEvent& evt = session->GetFrameOutputEvent();
+ 				coreinit::OSWaitEvent(&evt);
+-				H264DecoderBackend::DecodeResult decodeResult;
+-				if( !session->GetFrameOutputIfReady(decodeResult) )
+-					continue;
+-				H264DoFrameOutputCallback(ctx, decodeResult);
+-				break;
+ 			}
+ 		}
+ 		_ReleaseDecoderSession(session);
 diff --git a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
-index af00c8e..552b17a 100644
+index af00c8e..d777d8a 100644
 --- a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
 +++ b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
-@@ -1,6 +1,127 @@
+@@ -1,6 +1,145 @@
  #include "H264DecInternal.h"
  #include "util/highresolutiontimer/HighResolutionTimer.h"
  
@@ -13752,19 +13776,22 @@ index af00c8e..552b17a 100644
 +#include <cstring>
 +
 +EM_JS(int, webcodecs_h264_create, (), {
-+	if (typeof Worker !== 'function' || typeof VideoDecoder !== 'function' || typeof SharedArrayBuffer === 'undefined') return 0;
++	if (typeof MessageChannel !== 'function' || typeof SharedArrayBuffer === 'undefined' || typeof Atomics.wait !== 'function') return 0;
++	if (typeof window !== 'undefined' && typeof document !== 'undefined') return 0; // must run on pthread worker
++	if (typeof VideoDecoder !== 'function') return 0;
 +	try {
 +		var sab = new SharedArrayBuffer(8 * 1024 * 1024);
 +		var ctrl = new Int32Array(sab, 0, 32);
 +		ctrl.fill(0);
-+		var base = (typeof globalThis.__cemuBaseUrl === 'string' && globalThis.__cemuBaseUrl) ? globalThis.__cemuBaseUrl : '';
-+		while (base.length > 0 && base.charAt(base.length - 1) === '/') base = base.slice(0, -1);
-+		var workerUrl = base + '/h264_webcodecs_worker.js';
-+		var worker = new Worker(workerUrl);
-+		worker.postMessage({ type: 'init', sab: sab });
++		var ch = new MessageChannel();
 +		var map = globalThis.__cemuH264WC || (globalThis.__cemuH264WC = Object.create(null));
 +		var id = (globalThis.__cemuH264WCNext = (globalThis.__cemuH264WCNext || 0) + 1);
-+		map[id] = { worker: worker, sab: sab, ctrl: ctrl, u8: new Uint8Array(sab) };
++		var tag = globalThis.__cemuH264WCTag || (globalThis.__cemuH264WCTag = Math.random().toString(36).slice(2));
++		var key = tag + ':' + id;
++		// Ask the Main Thread (wasmjit_share.js) to spawn h264_webcodecs_worker.js so Atomics.wait
++		// on this pthread never blocks nested-worker script loading in Chromium.
++		self.postMessage({ _h264: 'create', key: key, sab: sab, port: ch.port1 }, [ch.port1]);
++		map[id] = { key: key, port: ch.port2, sab: sab, ctrl: ctrl, u8: new Uint8Array(sab) };
 +		return id;
 +	} catch (e) {
 +		return 0;
@@ -13774,7 +13801,7 @@ index af00c8e..552b17a 100644
 +EM_JS(int, webcodecs_h264_configure, (int id, const char* codecStr, int w, int h), {
 +	var map = globalThis.__cemuH264WC;
 +	var inst = map && map[id];
-+	if (!inst) return 0;
++	if (!inst || Atomics.load(inst.ctrl, 17) !== 0) return 0;
 +	var s = UTF8ToString(codecStr);
 +	var enc = new TextEncoder().encode(s);
 +	if (enc.length > 64) return 0;
@@ -13784,8 +13811,12 @@ index af00c8e..552b17a 100644
 +	Atomics.store(inst.ctrl, 15, w | 0);
 +	Atomics.store(inst.ctrl, 16, h | 0);
 +	Atomics.store(inst.ctrl, 0, 1);
-+	inst.worker.postMessage(1);
-+	Atomics.wait(inst.ctrl, 0, 1, 5000);
++	if (Atomics.load(inst.ctrl, 17) !== 0) {
++		Atomics.store(inst.ctrl, 0, 0);
++		return 0;
++	}
++	inst.port.postMessage(1);
++	Atomics.wait(inst.ctrl, 0, 1, 1500);
 +	var st = Atomics.load(inst.ctrl, 0);
 +	Atomics.store(inst.ctrl, 0, 0);
 +	return st === 2 ? 1 : 0;
@@ -13794,7 +13825,7 @@ index af00c8e..552b17a 100644
 +EM_JS(int, webcodecs_h264_decode, (int id, const uint8_t* data, uint32_t len, uint32_t sliceIdx, int isKey, int waitForFrame), {
 +	var map = globalThis.__cemuH264WC;
 +	var inst = map && map[id];
-+	if (!inst || len === 0 || len > (8 * 1024 * 1024 - 4096)) return -1;
++	if (!inst || Atomics.load(inst.ctrl, 17) !== 0 || len === 0 || len > (8 * 1024 * 1024 - 4096)) return -1;
 +	inst.u8.set(HEAPU8.subarray(data, data + len), 4096);
 +	Atomics.store(inst.ctrl, 1, 2); // decode
 +	Atomics.store(inst.ctrl, 2, len | 0);
@@ -13802,8 +13833,12 @@ index af00c8e..552b17a 100644
 +	Atomics.store(inst.ctrl, 4, isKey ? 1 : 0);
 +	Atomics.store(inst.ctrl, 15, waitForFrame ? 1 : 0);
 +	Atomics.store(inst.ctrl, 0, 1);
-+	inst.worker.postMessage(2);
-+	Atomics.wait(inst.ctrl, 0, 1, 5000);
++	if (Atomics.load(inst.ctrl, 17) !== 0) {
++		Atomics.store(inst.ctrl, 0, 0);
++		return -1;
++	}
++	inst.port.postMessage(2);
++	Atomics.wait(inst.ctrl, 0, 1, 2000);
 +	var st = Atomics.load(inst.ctrl, 0);
 +	var qLen = Atomics.load(inst.ctrl, 5);
 +	Atomics.store(inst.ctrl, 0, 0);
@@ -13813,11 +13848,15 @@ index af00c8e..552b17a 100644
 +EM_JS(int, webcodecs_h264_flush, (int id), {
 +	var map = globalThis.__cemuH264WC;
 +	var inst = map && map[id];
-+	if (!inst) return -1;
++	if (!inst || Atomics.load(inst.ctrl, 17) !== 0) return -1;
 +	Atomics.store(inst.ctrl, 1, 3); // flush
 +	Atomics.store(inst.ctrl, 0, 1);
-+	inst.worker.postMessage(3);
-+	Atomics.wait(inst.ctrl, 0, 1, 8000);
++	if (Atomics.load(inst.ctrl, 17) !== 0) {
++		Atomics.store(inst.ctrl, 0, 0);
++		return -1;
++	}
++	inst.port.postMessage(3);
++	Atomics.wait(inst.ctrl, 0, 1, 3000);
 +	var st = Atomics.load(inst.ctrl, 0);
 +	var qLen = Atomics.load(inst.ctrl, 5);
 +	Atomics.store(inst.ctrl, 0, 0);
@@ -13827,11 +13866,15 @@ index af00c8e..552b17a 100644
 +EM_JS(int, webcodecs_h264_pop_frame, (int id, int32_t* metaOut, uint8_t* dstBuf, uint32_t dstCap), {
 +	var map = globalThis.__cemuH264WC;
 +	var inst = map && map[id];
-+	if (!inst) return 0;
++	if (!inst || Atomics.load(inst.ctrl, 17) !== 0) return 0;
 +	Atomics.store(inst.ctrl, 1, 4); // popFrame
 +	Atomics.store(inst.ctrl, 0, 1);
-+	inst.worker.postMessage(4);
-+	Atomics.wait(inst.ctrl, 0, 1, 5000);
++	if (Atomics.load(inst.ctrl, 17) !== 0) {
++		Atomics.store(inst.ctrl, 0, 0);
++		return 0;
++	}
++	inst.port.postMessage(4);
++	Atomics.wait(inst.ctrl, 0, 1, 2000);
 +	var st = Atomics.load(inst.ctrl, 0);
 +	var nv12Len = Atomics.load(inst.ctrl, 14);
 +	if (st !== 2 || nv12Len <= 0 || nv12Len > dstCap) {
@@ -13859,18 +13902,17 @@ index af00c8e..552b17a 100644
 +	delete map[id];
 +	try {
 +		Atomics.store(inst.ctrl, 1, 5);
-+		Atomics.store(inst.ctrl, 0, 1);
-+		inst.worker.postMessage(5);
-+		Atomics.wait(inst.ctrl, 0, 1, 500);
++		inst.port.postMessage(5);
++		inst.port.close();
 +	} catch (e) {}
-+	try { inst.worker.terminate(); } catch (e) {}
++	try { self.postMessage({ _h264: 'destroy', key: inst.key }); } catch (e) {}
 +});
 +#endif
 +
  extern "C"
  {
  #include "../dependencies/ih264d/common/ih264_typedefs.h"
-@@ -87,6 +208,16 @@ namespace H264
+@@ -87,6 +226,16 @@ namespace H264
  
  			m_numDecodedFrames = 0;
  			m_hasBufferSizeInfo = false;
@@ -13887,7 +13929,7 @@ index af00c8e..552b17a 100644
  		}
  
  		void Destroy()
-@@ -138,6 +269,10 @@ namespace H264
+@@ -138,6 +287,10 @@ namespace H264
  		// called from async worker thread
  		void Decode(DecodedSlice& decodedSlice)
  		{
@@ -13898,7 +13940,7 @@ index af00c8e..552b17a 100644
  			if (!m_hasBufferSizeInfo)
  			{
  				uint32 numByteConsumed = 0;
-@@ -257,6 +392,16 @@ namespace H264
+@@ -257,6 +410,23 @@ namespace H264
  
  		void Flush()
  		{
@@ -13908,6 +13950,13 @@ index af00c8e..552b17a 100644
 +				int qLen = webcodecs_h264_flush(m_wcHandle);
 +				if (qLen > 0)
 +					DrainWebCodecsFrames();
++				else if (qLen < 0)
++				{
++					webcodecs_h264_destroy(m_wcHandle);
++					m_wcHandle = 0;
++					m_wcConfigured = false;
++					m_wcDisabled = true;
++				}
 +				m_wcInFlight = 0;
 +				return;
 +			}
@@ -13915,7 +13964,7 @@ index af00c8e..552b17a 100644
  			auto releaseDisplayFrame = [this](uint32 displayBufferId)
  			{
  				ivd_rel_display_frame_ip_t s_video_rel_disp_ip{ 0 };
-@@ -504,8 +649,249 @@ namespace H264
+@@ -504,8 +674,250 @@ namespace H264
  					Decode(decodedSlice);
  				}
  			}
@@ -14098,6 +14147,7 @@ index af00c8e..552b17a 100644
 +				const std::string& targetCodec = !newCodec.empty() ? newCodec : m_wcCodecStr;
 +				if (!webcodecs_h264_configure(m_wcHandle, targetCodec.c_str(), 0, 0))
 +				{
++					printf("[H264] WebCodecs configure failed (%s), falling back to ih264d\n", targetCodec.c_str());
 +					webcodecs_h264_destroy(m_wcHandle);
 +					m_wcHandle = 0;
 +					m_wcDisabled = true;

@@ -841,12 +841,12 @@ export function initToolsUi(ctx) {
     const showViews = $("texCacheShowViews")?.checked ? 1 : 0;
     const list = callJson(mod, "_cemu_web_debug_textures_json", activeOnly, showViews) || [];
     const flt = ($("texCacheFilter")?.value || "").trim().toLowerCase();
-    const filtered = flt ? list.filter((x) => `${x.physAddr} ${x.fmt} ${x.res} ${x.dim}`.toLowerCase().includes(flt)) : list;
+    const filtered = flt ? list.filter((x) => `${x.phys} ${x.fmt} ${x.res} ${x.dim} ${x.type}`.toLowerCase().includes(flt)) : list;
     if ($("texCacheInfo")) $("texCacheInfo").textContent = `${filtered.length} / ${list.length} textures`;
     tbody.innerHTML = filtered.slice(0, 400).map((tx) => `<tr>
-      <td class="mono">${esc(tx.physAddr)}</td><td class="mono">${esc(tx.mipAddr)}</td><td>${esc(tx.dim)}</td>
-      <td>${esc(tx.res)}</td><td>${tx.mips}</td><td class="mono">${esc(tx.fmt)}</td><td>${tx.tileMode}</td>
-      <td>${tx.pitch}</td><td>${tx.aa}</td><td>${tx.depth ? "Yes" : ""}</td><td>${tx.views}</td><td>${tx.active ? "●" : ""}</td>
+      <td class="mono">${esc(tx.isView ? tx.type : tx.phys)}</td><td class="mono">${esc(tx.mipPhys || "")}</td><td>${esc(tx.dim)}</td>
+      <td>${esc(tx.ow ? `${tx.res} (${tx.ow})` : tx.res)}</td><td>${esc(tx.mip || "")}</td><td class="mono">${esc(tx.fmt)}</td><td>${tx.isView ? esc(tx.slice || "") : tx.tile}</td>
+      <td>${tx.isView ? "" : tx.pitch}</td><td>—</td><td>${tx.depth ? "Yes" : ""}</td><td>${tx.isView ? "" : (tx.views ?? "")}</td><td>${tx.active ? "●" : ""}</td>
     </tr>`).join("") || `<tr><td colspan="12" class="muted" style="text-align:center;padding:16px">No matching textures</td></tr>`;
   }
 

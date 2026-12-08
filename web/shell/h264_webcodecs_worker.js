@@ -249,7 +249,7 @@ async function handleDecode(inLen, sliceIdx, isKey, waitForFrame) {
         const timer = setTimeout(() => {
           frameWaiter = null;
           resolve();
-        }, 500);
+        }, 250);
         frameWaiter = () => {
           clearTimeout(timer);
           resolve();
@@ -313,14 +313,9 @@ function handlePopFrame() {
   finish(2, outputFrames.length);
 }
 
-self.addEventListener("message", async (e) => {
-  const msg = e.data;
-  if (msg && typeof msg === "object" && msg.type === "init") {
-    sab = msg.sab;
-    ctrl = new Int32Array(sab, 0, 32);
-    sabU8 = new Uint8Array(sab);
-    return;
-  }
+let cmdPort = null;
+
+async function handleCommand() {
   if (!ctrl) return;
   const cmd = Atomics.load(ctrl, 1);
   if (cmd === 1) {
@@ -348,4 +343,20 @@ self.addEventListener("message", async (e) => {
     scratchBuf = null;
     finish(2, 0);
   }
+}
+
+self.addEventListener("message", async (e) => {
+  const msg = e.data;
+  if (msg && typeof msg === "object" && msg.type === "init") {
+    sab = msg.sab;
+    ctrl = new Int32Array(sab, 0, 32);
+    sabU8 = new Uint8Array(sab);
+    if (msg.port) {
+      cmdPort = msg.port;
+      cmdPort.onmessage = () => { void handleCommand(); };
+      cmdPort.start();
+    }
+    return;
+  }
+  await handleCommand();
 });

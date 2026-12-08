@@ -1112,15 +1112,15 @@ EMSCRIPTEN_KEEPALIVE const char* cemu_web_debug_textures_json(int showOnlyActive
 				: fmt::format("{}x{}", t.overwriteInfo.width, t.overwriteInfo.height);
 		}
 		out += fmt::format(
-			"{{\"isView\":false,\"type\":\"{}\",\"phys\":\"{:08X}\",\"mipPhys\":\"{:08X}\",\"dim\":\"{}\",\"res\":\"{}\",\"fmt\":\"{}\",\"pitch\":{},\"tile\":{},\"slice\":\"\",\"mip\":\"{} mips\",\"age\":\"{}ms\",\"ow\":\"{}\"}}",
-			typeLabel, t.physAddress, t.physMipAddress, dimName(t.dim), res, fmtStr, t.pitch, (int)t.tileMode, t.mipLevels, ageMs, ow);
+			"{{\"isView\":false,\"type\":\"{}\",\"phys\":\"{:08X}\",\"mipPhys\":\"{:08X}\",\"dim\":\"{}\",\"res\":\"{}\",\"fmt\":\"{}\",\"pitch\":{},\"tile\":{},\"slice\":\"\",\"mip\":\"{} mips\",\"depth\":{},\"views\":{},\"active\":{},\"age\":\"{}ms\",\"ow\":\"{}\"}}",
+			typeLabel, t.physAddress, t.physMipAddress, dimName(t.dim), res, fmtStr, t.pitch, (int)t.tileMode, t.mipLevels, t.isDepth ? "true" : "false", t.views.size(), (ageMs <= 3000) ? "true" : "false", ageMs, ow);
 		if (showViews)
 		{
 			for (const auto& v : t.views)
 			{
 				if (rows++ > 2500) break;
 				out += fmt::format(
-					",{{\"isView\":true,\"type\":\"> VIEW\",\"phys\":\"\",\"mipPhys\":\"\",\"dim\":\"{}\",\"res\":\"\",\"fmt\":\"{:04x}\",\"pitch\":0,\"tile\":0,\"slice\":\"{}-{}\",\"mip\":\"{}-{}\",\"age\":\"\",\"ow\":\"\"}}",
+					",{{\"isView\":true,\"type\":\"> VIEW\",\"phys\":\"\",\"mipPhys\":\"\",\"dim\":\"{}\",\"res\":\"\",\"fmt\":\"{:04x}\",\"pitch\":0,\"tile\":0,\"slice\":\"{}-{}\",\"mip\":\"{}-{}\",\"depth\":false,\"views\":0,\"active\":false,\"age\":\"\",\"ow\":\"\"}}",
 					dimName(v.dim), (uint32)v.format, v.firstSlice, v.firstSlice + v.numSlice - 1, v.firstMip, v.firstMip + v.numMip - 1);
 			}
 		}
