@@ -420,6 +420,7 @@ namespace
 		bool isDepth = false;
 		bool hasStencil = false;
 		bool renderable = true;
+		uint8 conv16ToF16 = 0; // 1 = unorm16->f16, 2 = snorm16->f16 (only when !g_hasUnorm16)
 		enum class Kind { Float, Sint, Uint, Depth } kind = Kind::Float;
 	};
 
@@ -488,8 +489,8 @@ namespace
 		case F::R32_G32_B32_A32_UINT: set(WGPUTextureFormat_RGBA32Uint, TextureDecoder_R32_G32_B32_A32_UINT::getInstance(), 16, FormatInfo::Kind::Uint); break;
 		case F::R16_G16_B16_A16_FLOAT: set(WGPUTextureFormat_RGBA16Float, TextureDecoder_R16_G16_B16_A16_FLOAT::getInstance(), 8); break;
 		case F::R16_G16_B16_A16_UINT: set(WGPUTextureFormat_RGBA16Uint, TextureDecoder_R16_G16_B16_A16_UINT::getInstance(), 8, FormatInfo::Kind::Uint); break;
-		case F::R16_G16_B16_A16_UNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RGBA16Unorm : WGPUTextureFormat_RGBA16Float, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); fi.renderable = g_hasUnorm16; break;
-		case F::R16_G16_B16_A16_SNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RGBA16Snorm : WGPUTextureFormat_RGBA16Float, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); fi.renderable = g_hasUnorm16 && g_snormRenderable; break;
+		case F::R16_G16_B16_A16_UNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RGBA16Unorm : WGPUTextureFormat_RGBA16Float, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); fi.conv16ToF16 = g_hasUnorm16 ? 0 : 1; break;
+		case F::R16_G16_B16_A16_SNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RGBA16Snorm : WGPUTextureFormat_RGBA16Float, TextureDecoder_R16_G16_B16_A16::getInstance(), 8); fi.conv16ToF16 = g_hasUnorm16 ? 0 : 2; fi.renderable = g_hasUnorm16 ? g_snormRenderable : true; break;
 		case F::R8_G8_B8_A8_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); break;
 		case F::R8_G8_B8_A8_SNORM: set(WGPUTextureFormat_RGBA8Snorm, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); fi.renderable = g_snormRenderable; break;
 		case F::R8_G8_B8_A8_SRGB: set(WGPUTextureFormat_RGBA8UnormSrgb, TextureDecoder_R8_G8_B8_A8::getInstance(), 4); break;
@@ -497,7 +498,7 @@ namespace
 		case F::R8_G8_B8_A8_SINT: set(WGPUTextureFormat_RGBA8Sint, TextureDecoder_R8_G8_B8_A8::getInstance(), 4, FormatInfo::Kind::Sint); break;
 		case F::R32_G32_FLOAT: set(WGPUTextureFormat_RG32Float, TextureDecoder_R32_G32_FLOAT::getInstance(), 8); break;
 		case F::R32_G32_UINT: set(WGPUTextureFormat_RG32Uint, TextureDecoder_R32_G32_UINT::getInstance(), 8, FormatInfo::Kind::Uint); break;
-		case F::R16_G16_UNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RG16Unorm : WGPUTextureFormat_RG16Float, TextureDecoder_R16_G16::getInstance(), 4); fi.renderable = g_hasUnorm16; break;
+		case F::R16_G16_UNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RG16Unorm : WGPUTextureFormat_RG16Float, TextureDecoder_R16_G16::getInstance(), 4); fi.conv16ToF16 = g_hasUnorm16 ? 0 : 1; break;
 		case F::R16_G16_FLOAT: set(WGPUTextureFormat_RG16Float, TextureDecoder_R16_G16_FLOAT::getInstance(), 4); break;
 		case F::R8_G8_UNORM: set(WGPUTextureFormat_RG8Unorm, TextureDecoder_R8_G8::getInstance(), 2); break;
 		case F::R8_G8_SNORM: set(WGPUTextureFormat_RG8Snorm, TextureDecoder_R8_G8::getInstance(), 2); fi.renderable = g_snormRenderable; break;
@@ -505,8 +506,8 @@ namespace
 		case F::R32_FLOAT: set(WGPUTextureFormat_R32Float, TextureDecoder_R32_FLOAT::getInstance(), 4); break;
 		case F::R32_UINT: set(WGPUTextureFormat_R32Uint, TextureDecoder_R32_UINT::getInstance(), 4, FormatInfo::Kind::Uint); break;
 		case F::R16_FLOAT: set(WGPUTextureFormat_R16Float, TextureDecoder_R16_FLOAT::getInstance(), 2); break;
-		case F::R16_UNORM: set(g_hasUnorm16 ? WGPUTextureFormat_R16Unorm : WGPUTextureFormat_R16Float, TextureDecoder_R16_UNORM::getInstance(), 2); fi.renderable = g_hasUnorm16; break;
-		case F::R16_SNORM: set(g_hasUnorm16 ? WGPUTextureFormat_R16Snorm : WGPUTextureFormat_R16Float, TextureDecoder_R16_SNORM::getInstance(), 2); fi.renderable = g_hasUnorm16 && g_snormRenderable; break;
+		case F::R16_UNORM: set(g_hasUnorm16 ? WGPUTextureFormat_R16Unorm : WGPUTextureFormat_R16Float, TextureDecoder_R16_UNORM::getInstance(), 2); fi.conv16ToF16 = g_hasUnorm16 ? 0 : 1; break;
+		case F::R16_SNORM: set(g_hasUnorm16 ? WGPUTextureFormat_R16Snorm : WGPUTextureFormat_R16Float, TextureDecoder_R16_SNORM::getInstance(), 2); fi.conv16ToF16 = g_hasUnorm16 ? 0 : 2; fi.renderable = g_hasUnorm16 ? g_snormRenderable : true; break;
 		case F::R16_UINT: set(WGPUTextureFormat_R16Uint, TextureDecoder_R16_UINT::getInstance(), 2, FormatInfo::Kind::Uint); break;
 		case F::R8_UNORM: set(WGPUTextureFormat_R8Unorm, TextureDecoder_R8::getInstance(), 1); break;
 		case F::R8_SNORM: set(WGPUTextureFormat_R8Snorm, TextureDecoder_R8::getInstance(), 1); fi.renderable = g_snormRenderable; break;
@@ -517,7 +518,7 @@ namespace
 		case F::R11_G11_B10_FLOAT: set(WGPUTextureFormat_RG11B10Ufloat, TextureDecoder_R11_G11_B10_FLOAT::getInstance(), 4); fi.renderable = g_hasRG11B10Render; break;
 		case F::R4_G4_B4_A4_UNORM: set(WGPUTextureFormat_RGBA8Unorm, TextureDecoder_R4G4B4A4_UNORM_To_RGBA8::getInstance(), 4); break;
 		case F::R10_G10_B10_A2_UNORM: set(WGPUTextureFormat_RGB10A2Unorm, TextureDecoder_R10_G10_B10_A2_UNORM::getInstance(), 4); break;
-		case F::R10_G10_B10_A2_SNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RGBA16Snorm : WGPUTextureFormat_RGBA16Float, TextureDecoder_R10_G10_B10_A2_SNORM_To_RGBA16::getInstance(), 8); fi.renderable = g_hasUnorm16 && g_snormRenderable; break;
+		case F::R10_G10_B10_A2_SNORM: set(g_hasUnorm16 ? WGPUTextureFormat_RGBA16Snorm : WGPUTextureFormat_RGBA16Float, TextureDecoder_R10_G10_B10_A2_SNORM_To_RGBA16::getInstance(), 8); fi.conv16ToF16 = g_hasUnorm16 ? 0 : 2; fi.renderable = g_hasUnorm16 ? g_snormRenderable : true; break;
 		case F::R10_G10_B10_A2_SRGB: set(WGPUTextureFormat_RGB10A2Unorm, TextureDecoder_R10_G10_B10_A2_UNORM::getInstance(), 4); break;
 		case F::BC1_SRGB: setBC(WGPUTextureFormat_BC1RGBAUnormSrgb, TextureDecoder_BC1::getInstance(), 8, WGPUTextureFormat_RGBA8UnormSrgb, TextureDecoder_BC1_SRGB_uncompress::getInstance(), 4); break;
 		case F::BC1_UNORM: setBC(WGPUTextureFormat_BC1RGBAUnorm, TextureDecoder_BC1::getInstance(), 8, WGPUTextureFormat_RGBA8Unorm, TextureDecoder_BC1_UNORM_uncompress::getInstance(), 4); break;
@@ -2039,10 +2040,10 @@ class WebGPURenderer final : public Renderer
 		m_hasF32Filter = tryFeature(WGPUFeatureName_Float32Filterable);
 		s_hasF32Filter = m_hasF32Filter;
 		g_hasF32Blend = tryFeature(WGPUFeatureName_Float32Blendable);
-		g_hasRG11B10Render = tryFeature(WGPUFeatureName_RG11B10UfloatRenderable);
 		g_snormRenderable = tryFeature(WGPUFeatureName_TextureFormatsTier1);
-		printf("[WebGPU] texture-formats-tier1 (snorm render targets): %d\n", (int)g_snormRenderable);
-		g_hasUnorm16 = tryFeature(WGPUFeatureName_Unorm16TextureFormats);
+		printf("[WebGPU] texture-formats-tier1 (snorm/unorm16 render targets): %d\n", (int)g_snormRenderable);
+		g_hasUnorm16 = g_snormRenderable || tryFeature(WGPUFeatureName_Unorm16TextureFormats);
+		g_hasRG11B10Render = g_snormRenderable || tryFeature(WGPUFeatureName_RG11B10UfloatRenderable);
 		m_hasSwizzle = tryFeature(WGPUFeatureName_TextureComponentSwizzle);
 		g_hasDualSrcBlend = tryFeature(WGPUFeatureName_DualSourceBlending);
 		m_hasDepthClipControl = tryFeature(WGPUFeatureName_DepthClipControl);
@@ -2090,7 +2091,8 @@ class WebGPURenderer final : public Renderer
 			return;
 		m_queue = wgpuDeviceGetQueue(m_device);
 		m_maxVbSlots = std::clamp<size_t>(limits.maxVertexBuffers, 8, 16);
-		printf("[WebGPU] device ready (BC:%d swizzle:%d f32filter:%d maxVB:%zu)\n", m_hasBC, m_hasSwizzle, m_hasF32Filter, m_maxVbSlots);
+		printf("[WebGPU] device ready (BC:%d swizzle:%d f32filter:%d unorm16:%d d32s8:%d rg11b10:%d maxVB:%zu)\n",
+			m_hasBC, m_hasSwizzle, m_hasF32Filter, (int)g_hasUnorm16, (int)g_hasD32S8, (int)g_hasRG11B10Render, m_maxVbSlots);
 
 		// surface on the transferred canvas
 		WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvasSrc = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
@@ -4226,7 +4228,43 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			srcBuf = CreateBuffer(total, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "stagingTmp");
 		else
 			off = RingAlloc(m_stagingRingPos, STAGING_RING_SIZE, total, 256);
-		if (rowPitch == rowBytes)
+		if (t->fi.conv16ToF16)
+		{
+			auto f32ToF16 = [](float f) -> uint16 {
+				uint32 b;
+				memcpy(&b, &f, 4);
+				uint16 sign = (uint16)((b >> 16) & 0x8000u);
+				int exp = (int)((b >> 23) & 0xFFu) - 127 + 15;
+				uint32 mant = b & 0x7FFFFFu;
+				if (exp <= 0)
+					return sign;
+				if (exp >= 31)
+					return (uint16)(sign | 0x7BFFu);
+				return (uint16)(sign | ((uint16)exp << 10) | (uint16)(mant >> 13));
+			};
+			m_uniformScratch.resize(total);
+			const uint32 wordsPerRow = rowBytes / 2;
+			const bool isSnorm = (t->fi.conv16ToF16 == 2);
+			for (uint32 y = 0; y < bh; y++)
+			{
+				const uint16* srcRow = (const uint16*)((const uint8*)pixelData + (size_t)y * rowBytes);
+				uint16* dstRow = (uint16*)(m_uniformScratch.data() + (size_t)y * rowPitch);
+				if (isSnorm)
+				{
+					for (uint32 i = 0; i < wordsPerRow; i++)
+						dstRow[i] = f32ToF16(std::max(-1.0f, (float)(sint16)srcRow[i] / 32767.0f));
+				}
+				else
+				{
+					for (uint32 i = 0; i < wordsPerRow; i++)
+						dstRow[i] = f32ToF16((float)srcRow[i] / 65535.0f);
+				}
+			}
+			wgpuQueueWriteBuffer(m_queue, srcBuf, off, m_uniformScratch.data(), total);
+			if (m_uniformScratch.capacity() > SCRATCH_SHRINK_THRESHOLD)
+				std::vector<uint8>().swap(m_uniformScratch);
+		}
+		else if (rowPitch == rowBytes)
 			wgpuQueueWriteBuffer(m_queue, srcBuf, off, pixelData, std::min<uint32>(total, compressedImageSize ? AlignUp(compressedImageSize, 4) : total));
 		else
 		{

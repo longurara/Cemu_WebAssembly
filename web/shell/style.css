@@ -137,7 +137,7 @@ kbd { font: inherit; color: var(--muted); margin-left: auto; padding-left: 28px;
 .submenu { top: -5px; left: 100%; }
 .submenu-host:hover > .submenu { display: block; }
 .submenu:empty::after { content: "(trống)"; display: block; padding: 5px 12px; color: var(--disabled); }
-.menubar-right { margin-left: auto; align-self: center; color: var(--muted); padding-right: 10px; }
+.menubar-right { margin-left: auto; align-self: center; color: var(--muted); padding: 0 10px 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
 /* ---------- library: report-style list ---------- */
 #libraryView { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; background: var(--list); position: relative; }
