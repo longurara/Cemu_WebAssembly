@@ -43,6 +43,10 @@
       <button data-action="padView"><i data-icon="dualScreen"></i><span data-i18n="opt.padView"></span><span class="check" id="padViewCheck"></span></button>
       <button data-action="onlyGamepad"><i data-icon="gamepad"></i><span data-i18n="opt.onlyGamepad"></span><kbd>Shift+Tab</kbd><span class="check" id="onlyGamepadCheck"></span></button>
       <button data-action="vpad"><i data-icon="gamepad"></i><span data-i18n="opt.vpad"></span><span class="check" id="vpadCheck"></span></button>
+      <div class="submenu-host">
+        <button class="has-sub"><i data-icon="speed"></i><span data-i18n="opt.perfMode"></span><span class="arrow" data-icon="chevron"></span></button>
+        <div class="menu-items submenu" id="perfModeMenu"></div>
+      </div>
       <hr>
       <button data-action="settings" data-tab="general"><i data-icon="settings"></i><span data-i18n="opt.general"></span></button>
       <button data-action="settings" data-tab="graphics"><i data-icon="monitor"></i><span data-i18n="opt.graphics"></span></button>
@@ -274,6 +278,7 @@
 <footer class="statusbar">
   <span id="status"></span>
   <span class="spacer"></span>
+  <button id="perfModeBtn" class="sb-field sb-btn" data-action="cyclePerfPreset" data-i18n-title="perf.btnTitle"><i data-icon="speed"></i><span id="perfModeLabel"></span></button>
   <button id="pauseBtn" class="sb-field sb-btn" data-action="pause" hidden></button>
   <button id="vpadBtn" class="sb-field sb-btn" data-action="vpad" hidden><i data-icon="gamepad"></i><span data-i18n="sb.vpadBtn"></span></button>
   <button id="padViewBtn" class="sb-field sb-btn" data-action="padView" hidden><i data-icon="dualScreen"></i><span data-i18n="sb.padBtn"></span></button>
@@ -407,6 +412,47 @@
         </label>
         <label class="chk"><input type="checkbox" data-set="asyncCompile"> <span data-i18n="set.asyncCompile"></span></label>
         <label class="chk"><input type="checkbox" data-set="drawdoneSync"> <span data-i18n="set.drawdoneSync"></span></label>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="set.perfGroup"></legend>
+        <label class="row"><span data-i18n="set.perfPreset"></span>
+          <select data-set="perfPreset">
+            <option value="standard" data-i18n="perf.standard"></option>
+            <option value="balanced" data-i18n="perf.balanced"></option>
+            <option value="potato" data-i18n="perf.potato"></option>
+            <option value="ultra360" data-i18n="perf.ultra360"></option>
+            <option value="custom" data-i18n="perf.custom"></option>
+          </select>
+        </label>
+        <label class="row"><span data-i18n="set.renderScale"></span>
+          <select data-set="renderScale">
+            <option value="100" data-i18n="set.renderScale.100"></option>
+            <option value="75" data-i18n="set.renderScale.75"></option>
+            <option value="67" data-i18n="set.renderScale.67"></option>
+            <option value="50" data-i18n="set.renderScale.50"></option>
+          </select>
+        </label>
+        <label class="row"><span data-i18n="set.shadowScale"></span>
+          <select data-set="shadowScale">
+            <option value="100" data-i18n="set.shadowScale.100"></option>
+            <option value="50" data-i18n="set.shadowScale.50"></option>
+            <option value="25" data-i18n="set.shadowScale.25"></option>
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" data-set="halfResTextures"> <span data-i18n="set.halfResTextures"></span></label>
+        <label class="chk"><input type="checkbox" data-set="disableStrictMul"> <span data-i18n="set.disableStrictMul"></span></label>
+        <label class="chk"><input type="checkbox" data-set="disableAniso"> <span data-i18n="set.disableAniso"></span></label>
+        <label class="chk"><input type="checkbox" data-set="lowEndBlit"> <span data-i18n="set.lowEndBlit"></span></label>
+        <label class="row"><span data-i18n="set.texBudget"></span>
+          <select data-set="texCacheBudgetMB">
+            <option value="0" data-i18n="set.texBudget.auto"></option>
+            <option value="512">512 MB</option>
+            <option value="384">384 MB</option>
+            <option value="256">256 MB (8 GB Chromebook)</option>
+            <option value="192">192 MB (4 GB Chromebook)</option>
+          </select>
+        </label>
+        <p class="muted note" data-i18n="set.perfNote"></p>
       </fieldset>
       <fieldset>
         <legend data-i18n="set.gamma"></legend>
@@ -591,6 +637,7 @@
           </select>
         </label>
         <label class="chk"><input type="checkbox" data-set="jit"> <span data-i18n="set.jit"></span></label>
+        <label class="chk"><input type="checkbox" data-set="jitSimdPs"> <span data-i18n="set.jitSimdPs"></span></label>
         <p class="muted note" data-i18n="set.jitNote"></p>
       </fieldset>
       <fieldset>

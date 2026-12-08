@@ -61,6 +61,15 @@ const DEFAULTS = {
   vsync: 1,
   asyncCompile: true,
   drawdoneSync: false,
+  perfPreset: "standard",
+  renderScale: 100,
+  shadowScale: 100,
+  halfResTextures: false,
+  disableStrictMul: false,
+  disableAniso: false,
+  lowEndBlit: false,
+  texCacheBudgetMB: 0,
+  jitSimdPs: true,
   overrideGamma: false,
   targetGamma: 2.2,
   displayGamma: 2.2,
@@ -1424,8 +1433,123 @@ function applyLiveVideoSettings() {
     module._cemu_web_set_upside_down?.(settings.upsideDown ? 1 : 0);
     module._cemu_web_set_gamma?.(settings.overrideGamma ? 1 : 0, +settings.targetGamma || 2.2, settings.displaySrgb ? 0.0 : (+settings.displayGamma || 2.2));
     module._cemu_web_set_scale_filter?.(+settings.upscaleFilter || 0, +settings.downscaleFilter || 0);
+    module._cemu_web_set_perf_flags?.(
+      settings.disableAniso ? 1 : 0,
+      settings.lowEndBlit ? 1 : 0,
+      +settings.texCacheBudgetMB || 0,
+      settings.drawdoneSync ? 1 : 0
+    );
   }
   applyScreenMode();
+}
+
+const PERF_PRESETS = {
+  standard: {
+    renderScale: 100, shadowScale: 100, halfResTextures: false, disableStrictMul: false,
+    disableAniso: false, lowEndBlit: false, texCacheBudgetMB: 0, drawdoneSync: false,
+    upscaleFilter: 1, audioDelay: 4,
+  },
+  balanced: {
+    renderScale: 75, shadowScale: 50, halfResTextures: false, disableStrictMul: false,
+    disableAniso: true, lowEndBlit: true, texCacheBudgetMB: 384, drawdoneSync: false,
+    upscaleFilter: 0, audioDelay: 6,
+  },
+  potato: {
+    renderScale: 67, shadowScale: 25, halfResTextures: true, disableStrictMul: true,
+    disableAniso: true, lowEndBlit: true, texCacheBudgetMB: 256, drawdoneSync: false,
+    upscaleFilter: 0, audioDelay: 8,
+  },
+  ultra360: {
+    renderScale: 50, shadowScale: 25, halfResTextures: true, disableStrictMul: true,
+    disableAniso: true, lowEndBlit: true, texCacheBudgetMB: 192, drawdoneSync: false,
+    upscaleFilter: 0, audioDelay: 8,
+  },
+};
+const PERF_CYCLE_ORDER = ["standard", "balanced", "potato", "ultra360"];
+
+function detectMatchingPerfPreset() {
+  for (const [name, p] of Object.entries(PERF_PRESETS)) {
+    if (
+      +settings.renderScale === p.renderScale &&
+      +settings.shadowScale === p.shadowScale &&
+      !!settings.halfResTextures === p.halfResTextures &&
+      !!settings.disableStrictMul === p.disableStrictMul &&
+      !!settings.disableAniso === p.disableAniso &&
+      !!settings.lowEndBlit === p.lowEndBlit &&
+      +settings.texCacheBudgetMB === p.texCacheBudgetMB
+    ) {
+      return name;
+    }
+  }
+  return "custom";
+}
+
+function syncPerfInputsInDialog() {
+  const dlg = $("settingsDlg");
+  if (!dlg || !dlg.open) return;
+  for (const k of ["perfPreset", "renderScale", "shadowScale", "halfResTextures", "disableStrictMul", "disableAniso", "lowEndBlit", "texCacheBudgetMB", "drawdoneSync", "upscaleFilter", "audioDelay", "jitSimdPs"]) {
+    const el = dlg.querySelector(`[data-set="${k}"]`);
+    if (!el) continue;
+    if (el.type === "checkbox") el.checked = !!settings[k];
+    else el.value = String(settings[k]);
+  }
+  if ($("audioDelayOut")) $("audioDelayOut").textContent = `${+settings.audioDelay * 12} ms`;
+}
+
+function applyPerfPreset(name, announce = true) {
+  const p = PERF_PRESETS[name];
+  if (!p) return;
+  const needRestart = running && (
+    +settings.renderScale !== p.renderScale ||
+    +settings.shadowScale !== p.shadowScale ||
+    !!settings.halfResTextures !== p.halfResTextures ||
+    !!settings.disableStrictMul !== p.disableStrictMul
+  );
+  Object.assign(settings, p, { perfPreset: name });
+  if (name === "potato" || name === "ultra360") {
+    // Only drop to single-core recompiler on 2-core machines; keep Auto/Multi on 4+ core N100/i3
+    if (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2 && +settings.cpuMode === 4) {
+      settings.cpuMode = 1;
+    }
+  }
+  audio?.setDelayBlocks(+settings.audioDelay);
+  saveSettings();
+  applyLiveVideoSettings();
+  syncPerfInputsInDialog();
+  updateMenus();
+  if (announce) {
+    const modeLbl = t("perf.short." + name);
+    const key = needRestart ? "perf.statusSetNextRun" : "perf.statusSet";
+    setStatus(key, { mode: modeLbl });
+    notify("perf", t(key, { mode: modeLbl }), { iconName: "speed", ttl: 3000 });
+  }
+}
+
+function renderPerfModeUi() {
+  const cur = settings.perfPreset || detectMatchingPerfPreset();
+  const btn = $("perfModeBtn");
+  const lbl = $("perfModeLabel");
+  if (lbl) lbl.textContent = t("perf.short." + cur);
+  if (btn) btn.classList.toggle("active", cur !== "standard");
+  const menu = $("perfModeMenu");
+  if (!menu) return;
+  const presetRows = [
+    ["standard", t("perf.standard")],
+    ["balanced", t("perf.balanced")],
+    ["potato", t("perf.potato")],
+    ["ultra360", t("perf.ultra360")],
+  ].map(([id, text]) =>
+    `<button data-action="setPerfPreset" data-preset="${id}"><span>${esc(text)}</span><span class="check">${check(cur === id)}</span></button>`
+  ).join("");
+  const toggleRows = [
+    ["halfResTextures", t("set.halfResTextures")],
+    ["disableStrictMul", t("set.disableStrictMul")],
+    ["disableAniso", t("set.disableAniso")],
+    ["lowEndBlit", t("set.lowEndBlit")],
+  ].map(([flag, text]) =>
+    `<button data-action="togglePerfFlag" data-flag="${flag}"><span>${esc(text)}</span><span class="check">${check(!!settings[flag])}</span></button>`
+  ).join("");
+  menu.innerHTML = presetRows + "<hr>" + toggleRows;
 }
 
 // ---------- Screenshot capture (crisp WebGPU readback -> Clipboard + PNG) ----------
@@ -1785,6 +1909,14 @@ async function startEmulator(path, gameUrl, info = {}) {
       m.ENV.CEMU_WEB_UPSIDE_DOWN = settings.upsideDown ? "1" : "0";
       m.ENV.CEMU_WEB_DRAWDONE_SYNC = (settings.drawdoneSync || query.has("drawdonesync")) ? "1" : "0";
       m.ENV.CEMU_WEB_ASYNC_COMPILE = settings.asyncCompile ? "1" : "0";
+      m.ENV.CEMU_WEB_RENDER_SCALE = String(query.has("renderscale") ? +query.get("renderscale") : (+settings.renderScale || 100));
+      m.ENV.CEMU_WEB_SHADOW_SCALE = String(query.has("shadowscale") ? +query.get("shadowscale") : (+settings.shadowScale || 100));
+      m.ENV.CEMU_WEB_HALF_RES_TEX = (settings.halfResTextures || query.has("halfres")) ? "1" : "0";
+      m.ENV.CEMU_WEB_NO_ANISO = (settings.disableAniso || query.has("noaniso")) ? "1" : "0";
+      m.ENV.CEMU_WEB_NO_STRICT_MUL = (settings.disableStrictMul || query.has("nostrictmul")) ? "1" : "0";
+      m.ENV.CEMU_WEB_LOW_END_BLIT = (settings.lowEndBlit || query.has("lowendblit")) ? "1" : "0";
+      m.ENV.CEMU_WEB_TEX_BUDGET_MB = String(+settings.texCacheBudgetMB || 0);
+      m.ENV.CEMU_WEB_JIT_SIMD_PS = settings.jitSimdPs !== false ? "1" : "0";
       m.ENV.CEMU_WEB_GAMMA = `${settings.overrideGamma ? 1 : 0},${+settings.targetGamma || 2.2},${settings.displaySrgb ? 0 : (+settings.displayGamma || 2.2)}`;
       m.ENV.CEMU_WEB_SCALE_FILTER = `${+settings.upscaleFilter || 0},${+settings.downscaleFilter || 0}`;
       m.ENV.CEMU_WEB_TIMER_SHIFT = String(+settings.timerShift ?? 3);
@@ -2442,6 +2574,7 @@ function updateMenus() {
   $("viewSmallCheck").innerHTML = check(settings.view === "small");
   renderLangMenu();
   renderConsoleLangMenus();
+  renderPerfModeUi();
   renderCpuMenus();
   renderDebugLogMenu();
   renderNfcMenu();
@@ -2721,10 +2854,25 @@ $("settingsDlg").addEventListener("input", (e) => {
   if (k === "volume") return setVolume(+el.value);
   if (k === "muted") return setMuted(el.checked);
   if (k === "lang") return changeLanguage(el.value);
+  if (k === "perfPreset") {
+    if (el.value === "custom") {
+      settings.perfPreset = "custom";
+      saveSettings();
+      updateMenus();
+      return;
+    }
+    return applyPerfPreset(el.value, true);
+  }
   const before = settings[k];
   if (el.type === "checkbox") settings[k] = el.checked;
-  else if (el.type === "number" || el.type === "range") settings[k] = +el.value;
+  else if (el.type === "number" || el.type === "range" || k === "renderScale" || k === "shadowScale" || k === "texCacheBudgetMB") settings[k] = +el.value;
   else settings[k] = el.value;
+
+  if (k === "renderScale" || k === "shadowScale" || k === "halfResTextures" || k === "disableStrictMul" || k === "disableAniso" || k === "lowEndBlit" || k === "texCacheBudgetMB") {
+    settings.perfPreset = detectMatchingPerfPreset();
+    const ps = $("settingsDlg")?.querySelector('[data-set="perfPreset"]');
+    if (ps) ps.value = settings.perfPreset;
+  }
 
   if (k === "displaySrgb" && $("displayGammaInput")) $("displayGammaInput").disabled = !!settings.displaySrgb;
   if (k === "cpuMode") settings.jit = +settings.cpuMode !== 0;
@@ -2762,7 +2910,7 @@ $("settingsDlg").addEventListener("input", (e) => {
   renderOverlay();
   updateMenus();
   if (!running && (k === "view" || k === "httpSource" || k === "consoleLang")) (k === "httpSource" || k === "consoleLang") ? refreshGames() : renderLibrary();
-  if (running && (k === "jit" || k === "cpuMode" || k === "renderer" || k === "powerPref" || k === "drawdoneSync" || k === "consoleLang" || k === "gdbEnable" || k === "gdbPort") && before !== settings[k]) setStatus("status.nextRun");
+  if (running && (k === "jit" || k === "jitSimdPs" || k === "cpuMode" || k === "renderer" || k === "powerPref" || k === "renderScale" || k === "shadowScale" || k === "halfResTextures" || k === "disableStrictMul" || k === "consoleLang" || k === "gdbEnable" || k === "gdbPort") && before !== settings[k]) setStatus("status.nextRun");
 });
 
 // ---------- input settings window (Controllers 1..4 + Keyboard/Mouse + Gamepad API) ----------
@@ -3412,6 +3560,28 @@ const actions = {
     updateMenus();
     renderOverlay();
   },
+  cyclePerfPreset: () => {
+    const cur = settings.perfPreset || detectMatchingPerfPreset();
+    const idx = PERF_CYCLE_ORDER.indexOf(cur);
+    const next = PERF_CYCLE_ORDER[(idx + 1) % PERF_CYCLE_ORDER.length];
+    applyPerfPreset(next, true);
+  },
+  setPerfPreset: (b) => {
+    if (b.dataset.preset) applyPerfPreset(b.dataset.preset, true);
+  },
+  togglePerfFlag: (b) => {
+    const flag = b.dataset.flag;
+    if (!flag) return;
+    settings[flag] = !settings[flag];
+    settings.perfPreset = detectMatchingPerfPreset();
+    saveSettings();
+    applyLiveVideoSettings();
+    syncPerfInputsInDialog();
+    updateMenus();
+    const isRestartFlag = (flag === "halfResTextures" || flag === "disableStrictMul");
+    if (running && isRestartFlag) setStatus("status.nextRun");
+    else setStatus("perf.statusSet", { mode: t("perf.short." + settings.perfPreset) });
+  },
 };
 
 document.addEventListener("click", (e) => {
@@ -3445,6 +3615,15 @@ document.addEventListener("click", (e) => {
     return;
   }
   await refreshGames();
+  if (settings.perfPreset === "standard" && !localStorage.getItem("cemu.crosHintShown")) {
+    const isCompact = /CrOS/i.test(navigator.userAgent) ||
+      (navigator.deviceMemory && navigator.deviceMemory <= 4) ||
+      (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4);
+    if (isCompact) {
+      localStorage.setItem("cemu.crosHintShown", "1");
+      notify("perf", t("perf.crosHint"), { iconName: "speed", ttl: 7000 });
+    }
+  }
   if (!localStorage.getItem("cemu.firstRunDone") && library.length === 0 && !isLocalDevHost) {
     tools.openGettingStarted();
   }

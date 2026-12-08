@@ -6,6 +6,7 @@
 #include "input/motion/MotionHandler.h"
 #include "input/api/ControllerState.h"
 #include "input/InputManager.h"
+#include "WebPerfConfig.h"
 #include <emscripten.h>
 #include <algorithm>
 #include <array>
@@ -327,8 +328,45 @@ void WindowSystem::UpdateWindowTitles(bool isIdle, bool isLoading, double fps)
 
 void WindowSystem::GetWindowSize(int& w, int& h) { w = s_windowInfo.width; h = s_windowInfo.height; }
 void WindowSystem::GetPadWindowSize(int& w, int& h) { w = s_windowInfo.pad_width; h = s_windowInfo.pad_height; }
-void WindowSystem::GetWindowPhysSize(int& w, int& h) { w = s_windowInfo.phys_width; h = s_windowInfo.phys_height; }
-void WindowSystem::GetPadWindowPhysSize(int& w, int& h) { w = s_windowInfo.phys_pad_width; h = s_windowInfo.phys_pad_height; }
+void WindowSystem::GetWindowPhysSize(int& w, int& h)
+{
+	if (GetWebPerfConfig().lowEndBlit.load(std::memory_order_relaxed))
+	{
+		// Cap physical swapchain backing resolution to 1x DPR and <= 1280x720 on low-end / HiDPI Chromebooks
+		int bw = std::min(s_windowInfo.width, s_windowInfo.phys_width);
+		int bh = std::min(s_windowInfo.height, s_windowInfo.phys_height);
+		if (bw > 1280 || bh > 720)
+		{
+			double s = std::min(1280.0 / (double)bw, 720.0 / (double)bh);
+			bw = std::max(64, (int)std::lround(bw * s));
+			bh = std::max(64, (int)std::lround(bh * s));
+		}
+		w = bw;
+		h = bh;
+		return;
+	}
+	w = s_windowInfo.phys_width;
+	h = s_windowInfo.phys_height;
+}
+void WindowSystem::GetPadWindowPhysSize(int& w, int& h)
+{
+	if (GetWebPerfConfig().lowEndBlit.load(std::memory_order_relaxed))
+	{
+		int bw = std::min(s_windowInfo.pad_width, s_windowInfo.phys_pad_width);
+		int bh = std::min(s_windowInfo.pad_height, s_windowInfo.phys_pad_height);
+		if (bw > 854 || bh > 480)
+		{
+			double s = std::min(854.0 / (double)bw, 480.0 / (double)bh);
+			bw = std::max(64, (int)std::lround(bw * s));
+			bh = std::max(64, (int)std::lround(bh * s));
+		}
+		w = bw;
+		h = bh;
+		return;
+	}
+	w = s_windowInfo.phys_pad_width;
+	h = s_windowInfo.phys_pad_height;
+}
 double WindowSystem::GetWindowDPIScale() { return s_windowInfo.dpi_scale; }
 double WindowSystem::GetPadDPIScale() { return s_windowInfo.pad_dpi_scale; }
 bool WindowSystem::IsPadWindowOpen() { return s_windowInfo.pad_open; }

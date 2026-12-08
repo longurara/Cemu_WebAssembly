@@ -34,6 +34,7 @@
 #include "Cafe/CafeSystem.h"
 #include "interface/WindowSystem.h"
 #include "config/ActiveSettings.h"
+#include "WebPerfConfig.h"
 
 #include <webgpu/webgpu.h>
 #include <emscripten.h>
@@ -1659,6 +1660,7 @@ class WebGPURenderer final : public Renderer
 	inline bool HasPass() const { return m_fastPass || m_pass != nullptr; }
 	uint64 m_passSerial = 0;
 	uint64 m_statLastPassSerial = 0, m_statProxyPasses = 0, m_statFboPasses = 0;
+	std::unordered_set<uint64> m_loggedProxyMismatches;
 	double m_tReadbackWait = 0; // ms per report interval spent blocked in WebGPUReadback::ForceFinish
 	uint32 m_readbackForced = 0;
 	struct PassStateCache
@@ -3346,6 +3348,8 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			sint32 srcH = view && view->baseTexture ? (sint32)((WebGPUTexture*)view->baseTexture)->hostHeight : (sint32)dstH;
 			bool downscaling = (imageWidth <= srcW || imageHeight <= srcH);
 			sint32 sf = downscaling ? cfg.downscale_filter.GetValue() : cfg.upscale_filter.GetValue();
+			if (GetWebPerfConfig().lowEndBlit.load(std::memory_order_relaxed) && (sf == kBicubicFilter || sf == kBicubicHermiteFilter))
+				sf = kLinearFilter; // avoid 16-tap cubic shader on low-end GPUs
 			if (sf == kNearestNeighborFilter)
 			{
 				useLinearTexFilter = false;
@@ -3578,6 +3582,8 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		}
 		if (s_debugFlags & 8192)
 			m_trace = true; // debug: continuous trace (e.g. across a level load)
+		if (m_swapCount % 60 == 0)
+			EvictStaleTexturesIfOverBudget();
 		m_swapCount++;
 		const uint32_t zonePrev = g_webZone;
 		g_webZone = 0x2001;
@@ -4048,6 +4054,14 @@ fn sampleTex(uv: vec2f) -> vec3f {
 					slices[i] = ((WebGPUTextureView*)fbo->colorBuffer[i].texture)->GetRenderTargetDepthSlice();
 				if (w != m_passW || h != m_passH)
 				{
+					if (s_wgrProf && m_loggedProxyMismatches.size() < 24)
+					{
+						uint64 pkey = ((uint64)(uint32)bt->physAddress << 32) | ((uint64)(w & 0xFFFF) << 16) | (m_passW & 0xFFFF);
+						if (m_loggedProxyMismatches.insert(pkey).second)
+							printf("[WebGPU] proxy RT c%u %08x fmt %d guest %ux%u host %ux%u (rt=%d ov=%d mips=%u) vs pass %ux%u\n",
+								i, (uint32)bt->physAddress, (int)bt->fi.format, bt->width, bt->height, w, h,
+								(int)bt->webCreatedAsRT, (int)bt->overwriteInfo.hasResolutionOverwrite, bt->mipLevels, m_passW, m_passH);
+					}
 					if (m_fastPass)
 						EndPass(); // close previous pass before encoding proxy copy
 					ProxyTex& proxy = GetProxy(bt->fi.format, m_passW, m_passH, i);
@@ -4131,6 +4145,14 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		}
 		if (!t->tex)
 			return;
+		if (t->webMipSkip > 0)
+		{
+			if (mipIndex < (sint32)t->webMipSkip)
+				return;
+			mipIndex -= (sint32)t->webMipSkip;
+			if (mipIndex >= (sint32)t->hostMipLevels)
+				return;
+		}
 		if (t->fi.isDepth)
 		{
 			// WebGPU forbids buffer-to-depth copies directly: upload to a temporary color texture and draw into depth.
@@ -4304,6 +4326,14 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		auto* t = (WebGPUTexture*)hostTexture;
 		if (!t->tex || !t->fi.renderable || (t->hostDim != WGPUTextureDimension_2D && !(t->hostDim == WGPUTextureDimension_3D && !t->fi.isDepth)))
 			return;
+		if (t->webMipSkip > 0)
+		{
+			if (mipIndex < (sint32)t->webMipSkip)
+				return;
+			mipIndex -= (sint32)t->webMipSkip;
+			if (mipIndex >= (sint32)t->hostMipLevels)
+				return;
+		}
 		EndPass();
 		WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
 		vd.dimension = WGPUTextureViewDimension_2D;
@@ -4399,6 +4429,26 @@ fn sampleTex(uv: vec2f) -> vec3f {
 			printf("[trace] copyImage %d/%ux%u mip%d -> %d/%ux%u mip%d (%dx%d)\n", (int)s->fi.format, s->width, s->height, srcMip, (int)d->fi.format, d->width, d->height, dstMip, effectiveCopyWidth, effectiveCopyHeight);
 		if (!s->tex || !d->tex)
 			return;
+		if (s->webMipSkip > 0)
+		{
+			if (srcMip < (sint32)s->webMipSkip)
+				return;
+			srcMip -= (sint32)s->webMipSkip;
+			effectiveSrcX >>= s->webMipSkip;
+			effectiveSrcY >>= s->webMipSkip;
+			effectiveCopyWidth = std::max(1, effectiveCopyWidth >> s->webMipSkip);
+			effectiveCopyHeight = std::max(1, effectiveCopyHeight >> s->webMipSkip);
+		}
+		if (d->webMipSkip > 0)
+		{
+			if (dstMip < (sint32)d->webMipSkip)
+				return;
+			dstMip -= (sint32)d->webMipSkip;
+			effectiveDstX >>= d->webMipSkip;
+			effectiveDstY >>= d->webMipSkip;
+		}
+		if (srcMip >= (sint32)s->hostMipLevels || dstMip >= (sint32)d->hostMipLevels)
+			return;
 		if (StripSrgb(s->fi.format) != StripSrgb(d->fi.format))
 		{
 			// size-compatible formats (e.g. RGBA32Uint texels <-> BC3 blocks): bounce through the staging buffer
@@ -4422,13 +4472,14 @@ fn sampleTex(uv: vec2f) -> vec3f {
 		}
 		uint32 copyW = (uint32)effectiveCopyWidth;
 		uint32 copyH = (uint32)effectiveCopyHeight;
-		if (s->fi.blockSize > 1)
 		{
 			uint32 sw, sh, dw, dh;
 			PhysicalMipSize(s, srcMip, sw, sh);
 			PhysicalMipSize(d, dstMip, dw, dh);
-			copyW = std::min(AlignUp(copyW, s->fi.blockSize), std::min(sw - std::min<uint32>(sw, (uint32)effectiveSrcX), dw - std::min<uint32>(dw, (uint32)effectiveDstX)));
-			copyH = std::min(AlignUp(copyH, s->fi.blockSize), std::min(sh - std::min<uint32>(sh, (uint32)effectiveSrcY), dh - std::min<uint32>(dh, (uint32)effectiveDstY)));
+			uint32 maxW = std::min(sw - std::min<uint32>(sw, (uint32)effectiveSrcX), dw - std::min<uint32>(dw, (uint32)effectiveDstX));
+			uint32 maxH = std::min(sh - std::min<uint32>(sh, (uint32)effectiveSrcY), dh - std::min<uint32>(dh, (uint32)effectiveDstY));
+			copyW = std::min(s->fi.blockSize > 1 ? AlignUp(copyW, s->fi.blockSize) : copyW, maxW);
+			copyH = std::min(s->fi.blockSize > 1 ? AlignUp(copyH, s->fi.blockSize) : copyH, maxH);
 			if (copyW == 0 || copyH == 0)
 				return;
 		}
@@ -4766,6 +4817,7 @@ fn sampleTex(uv: vec2f) -> vec3f {
 	{
 		auto* s = (WebGPUTexture*)sourceTexture;
 		auto* d = (WebGPUTexture*)destinationTexture;
+		LatteTexture_scaleToEffectiveSize(sourceTexture, &width, &height, srcMip);
 		NoteSmallWrite("surfaceCopy", destinationTexture, dstMip, sourceTexture);
 		if (m_trace)
 			printf("[trace] surfaceCopy %d/%ux%u -> %d/%ux%u (%dx%d)\n", (int)s->fi.format, s->width, s->height, (int)d->fi.format, d->width, d->height, width, height);
@@ -5961,6 +6013,8 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 			uint32 maxAniso = (uint32)sw->WORD0.get_MAX_ANISO_RATIO();
 			if (anisoOverride >= 0)
 				maxAniso = (uint32)anisoOverride;
+			if (GetWebPerfConfig().disableAniso.load(std::memory_order_relaxed))
+				maxAniso = 0;
 			if (maxAniso > 0 && sd.minFilter == WGPUFilterMode_Linear && sd.magFilter == WGPUFilterMode_Linear && sd.mipmapFilter == WGPUMipmapFilterMode_Linear)
 				sd.maxAnisotropy = (uint16)std::min<uint32>(1u << maxAniso, 16);
 			if (comparison)
@@ -6255,19 +6309,83 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 	uint64 m_lastBgKey[2] = {0, 0};
 	WGPUBindGroup m_lastBgVal[2] = {nullptr, nullptr};
 	uint64 m_bgCacheGeneration = 0;
+	uint32 m_samplerCacheGen = 0;
 	uint32 m_bgHits = 0, m_bgMisses = 0;
 	WGPUBindGroup m_emptyBG = nullptr;
+
+	void EvictStaleTexturesIfOverBudget()
+	{
+		const int budgetMB = GetWebPerfConfig().texCacheBudgetMB.load(std::memory_order_relaxed);
+		if (budgetMB <= 0)
+			return;
+		const uint64 budgetBytes = (uint64)budgetMB * 1024ull * 1024ull;
+		if (s_liveTexBytes <= budgetBytes)
+			return;
+		const uint64 targetBytes = (budgetBytes * 85ull) / 100ull;
+		const uint32 nowTick = GetTickCount();
+		const uint32 nowFrame = LatteGPUState.frameCounter;
+		std::vector<std::pair<uint32, LatteTexture*>> candidates;
+		const auto& allTex = LatteTexture::GetAllTextures();
+		candidates.reserve(256);
+		for (LatteTexture* lt : allTex)
+		{
+			if (!lt || lt->isUpdatedOnGPU || lt->isDepth || lt->webCreatedAsRT || lt->enableReadback)
+				continue;
+			if (lt->lockCount > 0 || lt->overwriteInfo.hasResolutionOverwrite)
+				continue;
+			auto* wt = (WebGPUTexture*)lt;
+			if (!wt->tex || wt->boundColorGen == m_boundFboGen)
+				continue;
+			uint32 ageMs = nowTick - lt->lastAccessTick;
+			uint32 ageFrames = nowFrame - lt->lastAccessFrameCount;
+			if (ageMs < 15000 || ageFrames < 300)
+				continue;
+			bool boundNow = false;
+			for (auto* bv : m_boundTextures)
+			{
+				if (bv && bv->baseTexture == lt)
+				{
+					boundNow = true;
+					break;
+				}
+			}
+			if (boundNow)
+				continue;
+			candidates.emplace_back(ageMs, lt);
+		}
+		if (candidates.empty())
+			return;
+		std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		uint32 evicted = 0;
+		for (auto& [age, lt] : candidates)
+		{
+			if (s_liveTexBytes <= targetBytes || evicted >= 64)
+				break;
+			LatteTexture_Delete(lt);
+			evicted++;
+		}
+	}
 
 	void CheckBindGroupCache()
 	{
 		if (m_bgCacheSlots.empty()) [[unlikely]]
 			m_bgCacheSlots.resize(BG_CACHE_CAP);
+		const uint32 curSmpGen = GetWebPerfConfig().samplerConfigGen.load(std::memory_order_relaxed);
+		const bool smpChanged = (curSmpGen != m_samplerCacheGen);
+		const int budgetMB = GetWebPerfConfig().texCacheBudgetMB.load(std::memory_order_relaxed);
+		const uint64 deadTexThresh = (budgetMB > 0) ? (16ull * 1024 * 1024) : (32ull * 1024 * 1024);
+		const uint32 deadViewThresh = (budgetMB > 0) ? 1024u : 2048u;
 		// Monotonic view UIDs eliminate stale pointer collisions without flushing on every view destruction;
-		// flush only when debug flags change, table load reaches 75%, or dead views/textures exceed VRAM budget.
-		if (m_bgCacheGeneration != s_viewGeneration || m_bgCacheCount >= 12288 ||
-			s_deadTexBytesSinceFlush >= 16ull * 1024 * 1024 || s_deadViewsSinceFlush >= 1024) [[unlikely]]
+		// flush only when debug/sampler flags change, table load reaches 75%, or dead views/textures exceed budget.
+		if (smpChanged || m_bgCacheGeneration != s_viewGeneration || m_bgCacheCount >= 12288 ||
+			s_deadTexBytesSinceFlush >= deadTexThresh || s_deadViewsSinceFlush >= deadViewThresh) [[unlikely]]
 		{
 			FlushPassCmds(); // flush any buffered setBindGroup commands before releasing cached bind groups
+			if (smpChanged)
+			{
+				memset(m_samplerRegCache, 0, sizeof(m_samplerRegCache));
+				m_samplerCacheGen = curSmpGen;
+			}
 			for (auto& s : m_bgCacheSlots)
 			{
 				if (s.bg)
@@ -8283,6 +8401,12 @@ struct P { count: u32, baseInstance: u32, baseVertex: u32, stride: u32, texelOff
 		float vmin = std::clamp(m_viewport[4], 0.0f, 1.0f), vmax = std::clamp(m_viewport[5], 0.0f, 1.0f);
 		if (vmin > vmax)
 			std::swap(vmin, vmax);
+		if (vx < 0.0f) { vw += vx; vx = 0.0f; }
+		if (vy < 0.0f) { vh += vy; vy = 0.0f; }
+		if (vx >= (float)rtSize.x || vy >= (float)rtSize.y)
+			return;
+		if (vx + vw > (float)rtSize.x) vw = (float)rtSize.x - vx;
+		if (vy + vh > (float)rtSize.y) vh = (float)rtSize.y - vy;
 		if (vw <= 0 || vh <= 0)
 			return;
 		PSSetViewport(vx, vy, vw, vh, vmin, vmax);
@@ -8728,6 +8852,18 @@ void WebGPUTexture::AllocateOnHost()
 	uint32 w = overwriteInfo.hasResolutionOverwrite ? (uint32)std::max(1, overwriteInfo.width) : std::max<uint32>(1, width);
 	uint32 h = overwriteInfo.hasResolutionOverwrite ? (uint32)std::max(1, overwriteInfo.height) : std::max<uint32>(1, height);
 	uint32 d = overwriteInfo.hasResolutionOverwrite ? (uint32)std::max(1, overwriteInfo.depth) : std::max<uint32>(1, depth);
+	webMipSkip = 0;
+	if (GetWebPerfConfig().halfResTextures.load(std::memory_order_relaxed) &&
+		!fi.isDepth && !overwriteInfo.hasResolutionOverwrite && !webCreatedAsRT && !enableReadback &&
+		dim != Latte::E_DIM::DIM_3D && dim != Latte::E_DIM::DIM_1D &&
+		mipLevels >= 2 && (w & 1u) == 0 && (h & 1u) == 0 && std::max(w, h) >= 256 &&
+		((fi.blockSize == 4 && (w >> 1) >= 4 && (h >> 1) >= 4) ||
+		 (mipLevels >= 4 && std::max(w, h) >= 512 && fi.kind == FormatInfo::Kind::Float)))
+	{
+		webMipSkip = 1;
+		w = std::max<uint32>(fi.blockSize, w >> 1);
+		h = std::max<uint32>(fi.blockSize, h >> 1);
+	}
 	if (fi.blockSize == 4)
 	{
 		w = (w + 3) & ~3u;
@@ -8757,7 +8893,8 @@ void WebGPUTexture::AllocateOnHost()
 	uint32 maxMips = 1;
 	for (uint32 s = std::max(w, h); s > 1; s >>= 1)
 		maxMips++;
-	td.mipLevelCount = std::clamp<uint32>(mipLevels, 1, maxMips);
+	uint32 reqMips = (mipLevels > (sint32)webMipSkip) ? (uint32)(mipLevels - (sint32)webMipSkip) : 1u;
+	td.mipLevelCount = std::clamp<uint32>(reqMips, 1, maxMips);
 	if (hostDim == WGPUTextureDimension_1D)
 	{
 		td.size = {w, 1, 1};
@@ -8831,10 +8968,12 @@ WGPUTextureView WebGPUTextureView::GetSampleView(WGPUTextureViewDimension viewDi
 		if (StripSrgb(reqFmt) == StripSrgb(t->fi.format))
 			vd.format = reqFmt;
 	}
-	vd.baseMipLevel = std::min<uint32>(firstMip, 15);
+	uint32 adjFirstMip = (firstMip > (sint32)t->webMipSkip) ? (uint32)(firstMip - (sint32)t->webMipSkip) : 0u;
+	vd.baseMipLevel = std::min<uint32>(adjFirstMip, 15);
 	uint32 texMips = t->hostMipLevels;
 	vd.baseMipLevel = std::min<uint32>(vd.baseMipLevel, texMips - 1);
-	vd.mipLevelCount = std::clamp<uint32>(numMip, 1, texMips - vd.baseMipLevel);
+	uint32 adjNumMip = (numMip > (sint32)t->webMipSkip && firstMip < (sint32)t->webMipSkip) ? (uint32)(numMip - ((sint32)t->webMipSkip - firstMip)) : (uint32)std::max(1, numMip);
+	vd.mipLevelCount = std::clamp<uint32>(adjNumMip, 1, texMips - vd.baseMipLevel);
 	uint32 layers = t->hostDim == WGPUTextureDimension_3D ? 1 : t->hostDepthOrLayers;
 	vd.aspect = t->fi.isDepth ? WGPUTextureAspect_DepthOnly : WGPUTextureAspect_All;
 	WGPUTextureViewDimension d = viewDim;

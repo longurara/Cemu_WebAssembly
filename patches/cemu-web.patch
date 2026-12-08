@@ -1,3 +1,32 @@
+diff --git a/src/Cafe/CafeSystem.cpp b/src/Cafe/CafeSystem.cpp
+index 8318ced..9fa6636 100644
+--- a/src/Cafe/CafeSystem.cpp
++++ b/src/Cafe/CafeSystem.cpp
+@@ -28,6 +28,9 @@
+ #include "HW/Espresso/Debugger/GDBStub.h"
+ 
+ #include "Common/CafeStaticVar.h"
++#ifdef CEMU_WEB
++#include "WebPerfConfig.h"
++#endif
+ #include "Cafe/IOSU/legacy/iosu_ioctl.h"
+ #include "Cafe/IOSU/legacy/iosu_act.h"
+ #include "Cafe/IOSU/legacy/iosu_fpd.h"
+@@ -244,7 +247,14 @@ void InfoLog_PrintActiveSettings()
+ 	cemuLog_log(LogType::Force, "Load shared libraries: {}{}", ActiveSettings::LoadSharedLibrariesEnabled() ? "true" : "false", g_current_game_profile->ShouldLoadSharedLibraries().has_value() ? " (gameprofile)" : "");
+ 	cemuLog_log(LogType::Force, "Use precompiled shaders: {}{}", fmt::format("{}", ActiveSettings::GetPrecompiledShadersOption()), g_current_game_profile->GetPrecompiledShadersState().has_value() ? " (gameprofile)" : "");
+ 	cemuLog_log(LogType::Force, "Full sync at GX2DrawDone: {}", ActiveSettings::WaitForGX2DrawDoneEnabled() ? "true" : "false");
++#ifdef CEMU_WEB
++	const bool strictMulActive = g_current_game_profile->GetAccurateShaderMul() == AccurateShaderMulOption::True &&
++		!GetWebPerfConfig().disableStrictMul.load(std::memory_order_relaxed);
++	cemuLog_log(LogType::Force, "Strict shader mul: {}{}", strictMulActive ? "true" : "false",
++		GetWebPerfConfig().disableStrictMul.load(std::memory_order_relaxed) ? " (perf override)" : "");
++#else
+ 	cemuLog_log(LogType::Force, "Strict shader mul: {}", g_current_game_profile->GetAccurateShaderMul() == AccurateShaderMulOption::True ? "true" : "false");
++#endif
+ 	if (ActiveSettings::GetGraphicsAPI() == GraphicAPI::kVulkan)
+ 	{
+ 		cemuLog_log(LogType::Force, "Async compile: {}", GetConfig().async_compile.GetValue() ? "true" : "false");
 diff --git a/src/Cafe/GraphicPack/GraphicPack2.cpp b/src/Cafe/GraphicPack/GraphicPack2.cpp
 index 850fb6b..6962988 100644
 --- a/src/Cafe/GraphicPack/GraphicPack2.cpp
@@ -227,10 +256,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..330ec70
+index 0000000..1b7a60a
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,5244 @@
+@@ -0,0 +1,5385 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -243,6 +272,7 @@ index 0000000..330ec70
 +#include "Cafe/HW/Latte/Core/LattePM4.h"
 +#include "Cafe/HW/Latte/ISA/RegDefines.h"
 +#include "BackendWasm.h"
++#include "WebPerfConfig.h"
 +#include <emscripten.h>
 +#include <mutex>
 +#include <algorithm>
@@ -5183,6 +5213,146 @@ index 0000000..330ec70
 +						}
 +					}
 +				}
++				if (!emittedPeephole && GetWebPerfConfig().jitSimdPs.load(std::memory_order_relaxed))
++				{
++					// Wasm SIMD f64x2 Paired-Singles arithmetic peephole (ps_add/ps_sub/ps_mul/ps_madd/ps_muls0/1 chains).
++					// Fuses consecutive paired FPR arithmetic ops into 128-bit f64x2.add/sub/mul with zero precision loss.
++					auto matchFprBin = [](const IMLInstruction& in, uint32& simdOp, IMLReg& r, IMLReg& a, IMLReg& b) -> bool {
++						auto mapOp = [](IMLOperation op) -> uint32 {
++							switch (op)
++							{
++							case IMLOperation::OP_FPR_ADD: return 240;      // f64x2.add
++							case IMLOperation::OP_FPR_SUB: return 241;      // f64x2.sub
++							case IMLOperation::OP_FPR_MULTIPLY: return 242; // f64x2.mul
++							default: return 0;
++							}
++						};
++						if (in.type == IMLType::FPR_R_R_R)
++						{
++							simdOp = mapOp(in.operation);
++							if (!simdOp) return false;
++							r = in.op_fpr_r_r_r.regR;
++							a = in.op_fpr_r_r_r.regA;
++							b = in.op_fpr_r_r_r.regB;
++							return r.GetRegFormat() == IMLRegFormat::F64 && a.GetRegFormat() == IMLRegFormat::F64 && b.GetRegFormat() == IMLRegFormat::F64;
++						}
++						if (in.type == IMLType::FPR_R_R)
++						{
++							simdOp = mapOp(in.operation);
++							if (!simdOp) return false;
++							r = in.op_fpr_r_r.regR;
++							a = in.op_fpr_r_r.regR;
++							b = in.op_fpr_r_r.regA;
++							return r.GetRegFormat() == IMLRegFormat::F64 && b.GetRegFormat() == IMLRegFormat::F64;
++						}
++						return false;
++					};
++					struct PsPairStep
++					{
++						uint32 simdOp;
++						IMLReg r0, a0, b0;
++						IMLReg r1, a1, b1;
++						size_t lastIdx;
++						bool leftFromPrev;
++						bool rightFromPrev;
++					};
++					auto matchPairAt = [&](size_t idx0, PsPairStep& out) -> bool {
++						if (idx0 >= nInst) return false;
++						uint32 op0 = 0, op1 = 0;
++						IMLReg r0, a0, b0, r1, a1, b1;
++						if (!matchFprBin(seg->imlList[idx0], op0, r0, a0, b0)) return false;
++						size_t idx1 = nextNonNop(idx0);
++						if (idx1 >= nInst) return false;
++						if (!matchFprBin(seg->imlList[idx1], op1, r1, a1, b1)) return false;
++						if (op0 != op1) return false;
++						// Ensure instruction 0 does not clobber instruction 1's inputs or output
++						uint32 r0Id = r0.GetRegID();
++						if (r0Id == a1.GetRegID() || r0Id == b1.GetRegID() || r0Id == r1.GetRegID())
++							return false;
++						out = {op0, r0, a0, b0, r1, a1, b1, idx1, false, false};
++						return true;
++					};
++					PsPairStep chain[8];
++					size_t chainLen = 0;
++					if (matchPairAt(i, chain[0]))
++					{
++						chainLen = 1;
++						while (chainLen < 8)
++						{
++							const auto& prev = chain[chainLen - 1];
++							PsPairStep nxt;
++							size_t nextStart = nextNonNop(prev.lastIdx);
++							if (!matchPairAt(nextStart, nxt))
++								break;
++							bool useL = (nxt.a0.GetRegID() == prev.r0.GetRegID() && nxt.a1.GetRegID() == prev.r1.GetRegID());
++							bool useR = (nxt.b0.GetRegID() == prev.r0.GetRegID() && nxt.b1.GetRegID() == prev.r1.GetRegID());
++							if (!useL && !useR)
++								break;
++							nxt.leftFromPrev = useL;
++							nxt.rightFromPrev = useR;
++							chain[chainLen++] = nxt;
++						}
++						const bool worthSimd = (chainLen >= 2) ||
++							(chain[0].a0.GetRegID() == chain[0].a1.GetRegID()) ||
++							(chain[0].b0.GetRegID() == chain[0].b1.GetRegID());
++						if (worthSimd)
++						{
++							auto emitPackF64x2 = [&](IMLReg x0, IMLReg x1) {
++								g.lget(g.fpr(x0));
++								g.c.u8(0xFD); g.c.uleb(20); // f64x2.splat
++								if (x0.GetRegID() != x1.GetRegID())
++								{
++									g.lget(g.fpr(x1));
++									g.c.u8(0xFD); g.c.uleb(34); g.c.u8(1); // f64x2.replace_lane 1
++								}
++							};
++							g.usedTv = true;
++							for (size_t k = 0; k < chainLen; k++)
++							{
++								const auto& st = chain[k];
++								if (st.leftFromPrev)
++									g.lget(g.lTv);
++								else
++									emitPackF64x2(st.a0, st.a1);
++								if (st.rightFromPrev)
++									g.lget(g.lTv);
++								else
++									emitPackF64x2(st.b0, st.b1);
++								g.c.u8(0xFD); g.c.uleb(st.simdOp);
++								// Check if scalar materialization of (st.r0, st.r1) can be elided because next step overwrites both
++								bool elideStore = false;
++								if (k + 1 < chainLen)
++								{
++									const auto& nx = chain[k + 1];
++									if (nx.r0.GetRegID() == st.r0.GetRegID() && nx.r1.GetRegID() == st.r1.GetRegID())
++									{
++										auto usesPrevScalar = [&](IMLReg reg) {
++											return reg.GetRegID() == st.r0.GetRegID() || reg.GetRegID() == st.r1.GetRegID();
++										};
++										bool scalarReadsPrev =
++											(!nx.leftFromPrev && (usesPrevScalar(nx.a0) || usesPrevScalar(nx.a1))) ||
++											(!nx.rightFromPrev && (usesPrevScalar(nx.b0) || usesPrevScalar(nx.b1)));
++										if (!scalarReadsPrev)
++											elideStore = true;
++									}
++								}
++								if (elideStore)
++								{
++									g.lset(g.lTv);
++								}
++								else
++								{
++									g.ltee(g.lTv);
++									g.c.u8(0xFD); g.c.uleb(33); g.c.u8(0); g.lset(g.fpr(st.r0)); // f64x2.extract_lane 0
++									g.lget(g.lTv);
++									g.c.u8(0xFD); g.c.uleb(33); g.c.u8(1); g.lset(g.fpr(st.r1)); // f64x2.extract_lane 1
++								}
++							}
++							i = chain[chainLen - 1].lastIdx;
++							emittedPeephole = true;
++						}
++					}
++				}
 +				if (!emittedPeephole)
 +				{
 +					contState.curSegIdx = si;
@@ -9853,7 +10023,7 @@ index 8fdc8f3..522608c 100644
  
  struct OverlayList
 diff --git a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
-index 9c8bd67..e9e00f3 100644
+index 9c8bd67..6996f8d 100644
 --- a/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteRenderTarget.cpp
 @@ -87,8 +87,16 @@ LatteCachedFBO::LatteCachedFBO(uint64 key) : key(key)
@@ -9945,7 +10115,27 @@ index 9c8bd67..e9e00f3 100644
  	cemu_assert_debug(view->baseTexture->isDepth);
  	for (sint32 i = 0; i < 8; i++)
  		SetColorAttachment(i, nullptr);
-@@ -335,13 +363,19 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
+@@ -222,6 +250,9 @@ void LatteMRT::BindDepthBufferOnly(LatteTextureView* view)
+ 
+ LatteTextureView* LatteMRT_CreateDepthBuffer(MPTR depthBufferPhysMem, uint32 width, uint32 height, uint32 pitch, Latte::E_HWTILEMODE tileMode, Latte::E_GX2SURFFMT format, uint32 swizzle, sint32 viewSlice)
+ {
++#ifdef CEMU_WEB
++	LatteWebRTCreateScope _webRtScope;
++#endif
+ 	LatteTextureView* textureView = LatteTexture_CreateMapping(depthBufferPhysMem, MPTR_NULL, width, height, viewSlice+1, pitch, tileMode, swizzle, 0, 1, viewSlice, 1, format, viewSlice > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, true);
+ 	LatteMRT::SetDepthAndStencilAttachment(textureView, textureView->baseTexture->hasStencil);
+ 	return textureView;
+@@ -303,6 +334,9 @@ LatteTextureView* LatteMRT::GetColorAttachmentTexture(uint32 index, bool createN
+ 	if (colorBufferView == nullptr)
+ 	{
+ 		// create color buffer view
++#ifdef CEMU_WEB
++		LatteWebRTCreateScope _webRtScope;
++#endif
+ 		colorBufferView = LatteTexture_CreateMapping(colorBufferPhysMem, 0, colorBufferWidth, colorBufferHeight, (viewFirstSlice + viewNumSlices), colorBufferPitch, colorBufferTileMode, colorBufferSwizzle>>8, viewFirstMip, 1, viewFirstSlice, viewNumSlices, (Latte::E_GX2SURFFMT)colorBufferFormat, (viewFirstSlice + viewNumSlices)>1? Latte::E_DIM::DIM_2D_ARRAY: Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, false, true);
+ 		LatteGPUState.repeatTextureInitialization = true;
+ 		checkForTextureChanges = false;
+@@ -335,13 +369,19 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
  	cemu_assert_debug(colorControlReg.get_DEGAMMA_ENABLE() == false); // not supported
  	// start with color buffer mask from pixel shader output
  	uint8 colorBufferMask = pixelShader->pixelColorOutputMask;
@@ -9968,7 +10158,7 @@ index 9c8bd67..e9e00f3 100644
  
  	// on hardware pixels writes are not bounded by the color/depth buffer dimensions. Instead they are bounded by only the scissor box
  	// thus unlike on host APIs, you can have a smaller buffer bound (by accident) and still write to a larger render rectangle
-@@ -354,12 +388,12 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
+@@ -354,12 +394,12 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
  		uint32 height;
  	} minAssumedArea;
  	{
@@ -9984,7 +10174,7 @@ index 9c8bd67..e9e00f3 100644
  		// precalculate the minimum viewport&scissor pixel extend
  		minAssumedArea.width = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_X();
  		minAssumedArea.height = lcr.PA_SC_GENERIC_SCISSOR_BR.get_BR_Y();
-@@ -369,34 +403,21 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
+@@ -369,34 +409,21 @@ uint8 LatteMRT::GetActiveColorBufferMask(const LatteDecompilerShader* pixelShade
  			minAssumedArea.height = static_cast<uint32>(std::clamp(vpY + std::max(vpHeight, 0.0f), 0.0f, (float)minAssumedArea.height));
  	}
  
@@ -10028,7 +10218,7 @@ index 9c8bd67..e9e00f3 100644
  		colorBufferMask &= ~blockMask;
  
  	return colorBufferMask;
-@@ -462,6 +483,34 @@ Latte::E_GX2SURFFMT LatteMRT::GetDepthBufferFormat(const LatteContextRegister& l
+@@ -462,6 +489,34 @@ Latte::E_GX2SURFFMT LatteMRT::GetDepthBufferFormat(const LatteContextRegister& l
  	return Latte::E_GX2SURFFMT::D16_UNORM;
  }
  
@@ -10063,7 +10253,7 @@ index 9c8bd67..e9e00f3 100644
  bool LatteMRT::UpdateCurrentFBO()
  {
  	catchOpenGLError();
-@@ -471,6 +520,84 @@ bool LatteMRT::UpdateCurrentFBO()
+@@ -471,6 +526,84 @@ bool LatteMRT::UpdateCurrentFBO()
  	uint8 colorBufferMask = GetActiveColorBufferMask(pixelShader, LatteGPUState.contextNew);
  	bool depthBufferMask = GetActiveDepthBufferMask(LatteGPUState.contextNew);
  
@@ -10148,7 +10338,17 @@ index 9c8bd67..e9e00f3 100644
  	bool hasResizedTexture = false; // set to true if any of the color buffers or the depth buffer reference a resized texture (via graphic pack texture rules)
  	sLatteRenderTargetState.renderTargetIsResized = false;
  	// real size
-@@ -656,6 +783,64 @@ bool LatteMRT::UpdateCurrentFBO()
+@@ -596,6 +729,9 @@ bool LatteMRT::UpdateCurrentFBO()
+ 				if (!depthBufferView)
+ 				{
+ 					// create new depth buffer view and if it doesn't exist then also create the texture
++#ifdef CEMU_WEB
++					LatteWebRTCreateScope _webRtScope;
++#endif
+ 					depthBufferView = LatteTexture_CreateMapping(depthBufferPhysMem, 0, depthBufferWidth, depthBufferHeight, depthBufferViewFirstSlice+1, depthBufferPitch, depthBufferTileMode, depthBufferSwizzle, 0, 1, depthBufferViewFirstSlice, 1, depthBufferFormat, depthBufferViewFirstSlice > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, true, true);
+ 					LatteGPUState.repeatTextureInitialization = true;
+ 				}
+@@ -656,6 +792,64 @@ bool LatteMRT::UpdateCurrentFBO()
  		debug_printf("Render target effective size is 0. May indicate a bug in Cemu or invalid color/depth buffers\n");
  		return false;
  	}
@@ -10213,7 +10413,17 @@ index 9c8bd67..e9e00f3 100644
  	return true;
  }
  
-@@ -988,7 +1173,9 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
+@@ -814,6 +1008,9 @@ void LatteRenderTarget_itHLEClearColorDepthStencil(uint32 clearMask,
+ 		{
+ 			// create new texture with matching format
+ 			cemu_assert_debug(colorBufferViewNumSlice <= 1);
++#ifdef CEMU_WEB
++			LatteWebRTCreateScope _webRtScope;
++#endif
+ 			LatteTextureView* newColorView = LatteTexture_CreateMapping(colorBufferMPTR, MPTR_NULL, colorBufferWidth, colorBufferHeight, colorBufferViewFirstSlice+1, colorBufferPitch, colorBufferTilemode, colorBufferSwizzle, 0, 1, colorBufferViewFirstSlice, 1, colorBufferFormat, colorBufferViewFirstSlice > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D, Latte::E_DIM::DIM_2D, false);
+ 			LatteRenderTarget_applyTextureColorClear(newColorView->baseTexture, colorBufferViewFirstSlice, colorBufferMipIndex, r, g, b, a, eventCounter);
+ 		}
+@@ -988,7 +1185,9 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
  			filter = LatteTextureView::MagFilter::kNearestNeighbor;
  		}
  	}
@@ -10223,19 +10433,44 @@ index 9c8bd67..e9e00f3 100644
  	g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
  	g_renderer->HandleScreenshotRequest(textureView, isPadView);
  	if (!g_renderer->ImguiBegin(!isPadView))
+@@ -1002,6 +1201,9 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
+ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferSliceIndex, uint32 colorBufferFormat, uint32 colorBufferPitch, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferSwizzle, uint32 renderTarget)
+ {
+ 	cemu_assert_debug(colorBufferSliceIndex == 0); // todo - support for non-zero slice
++#ifdef CEMU_WEB
++	LatteWebRTCreateScope _webRtScope;
++#endif
+ 	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(colorBufferPtr, MPTR_NULL, (Latte::E_GX2SURFFMT)colorBufferFormat, colorBufferTilemode, colorBufferWidth, colorBufferHeight, 1, colorBufferPitch, colorBufferSwizzle, 0, 0, true);
+ 	if (!texView)
+ 	{
 diff --git a/src/Cafe/HW/Latte/Core/LatteShader.cpp b/src/Cafe/HW/Latte/Core/LatteShader.cpp
-index a25e771..a996594 100644
+index a25e771..f6a564f 100644
 --- a/src/Cafe/HW/Latte/Core/LatteShader.cpp
 +++ b/src/Cafe/HW/Latte/Core/LatteShader.cpp
-@@ -15,6 +15,7 @@
+@@ -14,7 +14,11 @@
+ #include "HW/Latte/Renderer/Renderer.h"
  #include "config/ActiveSettings.h"
  #include "Cafe/GameProfile/GameProfile.h"
++#ifdef CEMU_WEB
++#include "WebPerfConfig.h"
++#endif
  #include "util/containers/flat_hash_map.hpp"
 +#include "util/containers/robin_hood.h"
  #include "util/helpers/StateHasher.h"
  #ifdef ENABLE_METAL
  #include "Cafe/HW/Latte/Renderer/Metal/LatteToMtl.h"
-@@ -1060,6 +1061,19 @@ struct ShaderStateDirectHash
+@@ -804,6 +808,10 @@ void LatteShader_GetDecompilerOptions(LatteDecompilerOptions& options, LatteCons
+ 	}
+ #endif
+ 	options.strictMul = g_current_game_profile->GetAccurateShaderMul() != AccurateShaderMulOption::False;
++#ifdef CEMU_WEB
++	if (GetWebPerfConfig().disableStrictMul.load(std::memory_order_relaxed))
++		options.strictMul = false;
++#endif
+ }
+ 
+ LatteDecompilerShader* LatteShader_CompileSeparableVertexShader2(uint64 baseHash, uint64& vsAuxHash, uint8* vertexShaderPtr, uint32 vertexShaderSize, bool usesGeometryShader, LatteFetchShader* fetchShader)
+@@ -1060,6 +1068,19 @@ struct ShaderStateDirectHash
  std::vector<uint64> s_shaderStateCacheKeys;
  size_t s_shaderStateCacheCleanupIndex = 0;
  robin_hood::unordered_flat_map<uint64, ShaderStateInfo, ShaderStateDirectHash> s_shaderStateCache;
@@ -10255,7 +10490,7 @@ index a25e771..a996594 100644
  // also benchmarked here but didn't perform better or only marginally better and not worth pulling in an extra library:
  // jg::dense_hash_map<uint64, ShaderStateInfo, FPHDirectHash>
  // folly::F14FastMap<uint64, ShaderStateInfo, FPHDirectHash>
-@@ -1107,6 +1121,8 @@ void LatteSHRC_RemoveShaderStateCacheEntryByKey(uint64 key)
+@@ -1107,6 +1128,8 @@ void LatteSHRC_RemoveShaderStateCacheEntryByKey(uint64 key)
  			std::erase(auxVariant.geometryShader->m_shaderStateCacheKeys, key);
  	}
  	s_shaderStateCache.erase(it);
@@ -10264,7 +10499,7 @@ index a25e771..a996594 100644
  	--g_shaderStateCacheSetCount;
  }
  
-@@ -1234,6 +1250,20 @@ void LatteSHRC_UpdateActiveShaders()
+@@ -1234,6 +1257,20 @@ void LatteSHRC_UpdateActiveShaders()
  
  	LatteGPUState.activeShaderHasError = false;
  
@@ -10285,7 +10520,7 @@ index a25e771..a996594 100644
  	ShaderStateInfo* shaderStateInfo = nullptr;
  
  	auto it = s_shaderStateCache.find(h);
-@@ -1249,6 +1279,7 @@ void LatteSHRC_UpdateActiveShaders()
+@@ -1249,6 +1286,7 @@ void LatteSHRC_UpdateActiveShaders()
  			_activePixelShader = shaderStateInfo->pixelShader;
  			_activeGeometryShader = shaderStateInfo->geometryShader;
  			LatteGPUState.activeShaderHasError = shaderStateInfo->shaderError;
@@ -10293,7 +10528,7 @@ index a25e771..a996594 100644
  			return;
  		}
  		for (auto& auxVariant : shaderStateInfo->auxVariants)
-@@ -1358,4 +1389,5 @@ void LatteSHRC_UnloadAll()
+@@ -1358,4 +1396,5 @@ void LatteSHRC_UnloadAll()
  	cemu_assert_debug(s_shaderStateCache.empty());
  	s_shaderStateCacheKeys.clear();
  	s_shaderStateCacheCleanupIndex = 0;
@@ -10354,6 +10589,20 @@ index ab2898b..ec84648 100644
  }
  
  void LatteShaderCache_LoadPipelineCache(uint64 cacheTitleId)
+diff --git a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.cpp b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.cpp
+index ae913bf..1b7f41d 100644
+--- a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.cpp
+@@ -113,6 +113,9 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
+ 		auto dimBase = dst.dim;
+ 		if (dst.dim == Latte::E_DIM::DIM_CUBEMAP)
+ 			dimBase = dst.sliceIndex > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D; // cubemaps need to have a depth that is a multiple of 6, so instead we create the target as 2D/2D_ARRAY
++#ifdef CEMU_WEB
++		LatteWebRTCreateScope _webRtScope(sourceTexture->webCreatedAsRT || sourceTexture->overwriteInfo.hasResolutionOverwrite);
++#endif
+ 		destinationView = LatteTexture_CreateMapping(dst.physDataAddr, MPTR_NULL, dstSurfaceWidth, dstSurfaceHeight, dst.sliceIndex + 1, dst.pitch, Latte::MakeHWTileMode(dst.tilemode), dst.swizzle, 0, 1, dst.sliceIndex, 1, dst.surfaceFormat, dimBase, Latte::IsMSAA(dst.dim) ? Latte::E_DIM::DIM_2D_MSAA : Latte::E_DIM::DIM_2D, false);
+ 		destinationTexture = destinationView->baseTexture;
+ 	}
 diff --git a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
 index f817f75..33427f7 100644
 --- a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
@@ -10366,20 +10615,112 @@ index f817f75..33427f7 100644
 \ No newline at end of file
 +void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
 +void LatteSurfaceCopy_CopyInRAM(const LatteSurfaceCopyParam& src, const LatteSurfaceCopyParam& dst, const LatteSurfaceCopyRect& rect);
+diff --git a/src/Cafe/HW/Latte/Core/LatteTexture.cpp b/src/Cafe/HW/Latte/Core/LatteTexture.cpp
+index fb760e4..5bc8f04 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTexture.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteTexture.cpp
+@@ -8,6 +8,10 @@
+ #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
+ 
+ #include "Cafe/GraphicPack/GraphicPack2.h"
++#ifdef CEMU_WEB
++#include "WebPerfConfig.h"
++thread_local int g_webRTCreateDepth = 0;
++#endif
+ 
+ #include <boost/container/small_vector.hpp>
+ 
+@@ -962,6 +966,9 @@ void LatteTexture_RecreateTextureWithDifferentMipSliceCount(LatteTexture* textur
+ 		newDim = Latte::E_DIM::DIM_2D_ARRAY;
+ 	else if (newDim == Latte::E_DIM::DIM_1D && newDepth > 1)
+ 		newDim = Latte::E_DIM::DIM_1D_ARRAY;
++#ifdef CEMU_WEB
++	LatteWebRTCreateScope _webRtScope(texture->webCreatedAsRT || texture->overwriteInfo.hasResolutionOverwrite);
++#endif
+ 	LatteTextureView* view = LatteTexture_CreateTexture(newDim, texture->physAddress, physMipAddr, texture->format, texture->width, texture->height, newDepth, texture->pitch, newMipCount, texture->swizzle, texture->tileMode, texture->isDepth);
+ 	cemu_assert(!(view->baseTexture->mipLevels <= 1 && physMipAddr == MPTR_NULL && newMipCount > 1));
+ 	// copy data from old texture if its dynamically updated
+@@ -1344,6 +1351,47 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
+ 		}
+ 	}
+ 	this->enableReadback = LatteTexture_ShouldEnableReadback(physAddress, format, tileMode, width, height, depth, mipLevels, isDepth);
++#ifdef CEMU_WEB
++	const bool isMEM1 = mmuRange_MEM1.containsAddress(physAddress);
++	const bool isCompressed = Latte::IsCompressedFormat(format);
++	this->webCreatedAsRT = (g_webRTCreateDepth > 0) || isDepth ||
++		(isMEM1 && !isCompressed && tileMode != Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED);
++	if (!this->overwriteInfo.hasResolutionOverwrite && this->webCreatedAsRT && !this->enableReadback &&
++		!isCompressed && tileMode != Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED)
++	{
++		const auto& perf = GetWebPerfConfig();
++		const int shadowPct = perf.shadowScalePct.load(std::memory_order_relaxed);
++		const int renderPct = perf.renderScalePct.load(std::memory_order_relaxed);
++		if (shadowPct < 100 && isDepth && (dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_ARRAY) &&
++			width == height && width >= 512)
++		{
++			sint32 sw = std::max<sint32>(64, ((sint32)((width * shadowPct + 50) / 100) + 3) & ~3);
++			sint32 sh = std::max<sint32>(64, ((sint32)((height * shadowPct + 50) / 100) + 3) & ~3);
++			if (sw < (sint32)width || sh < (sint32)height)
++			{
++				this->overwriteInfo.hasResolutionOverwrite = true;
++				this->overwriteInfo.width = sw;
++				this->overwriteInfo.height = sh;
++				this->overwriteInfo.depth = depth;
++			}
++		}
++		else if (renderPct < 100 &&
++			(dim == Latte::E_DIM::DIM_2D || (dim == Latte::E_DIM::DIM_2D_ARRAY && depth <= 4)) &&
++			width >= 160 && height >= 90 &&
++			width * 10 >= height * 15 && width * 10 <= height * 19)
++		{
++			sint32 sw = std::max<sint32>(16, ((sint32)((width * renderPct + 50) / 100) + 1) & ~1);
++			sint32 sh = std::max<sint32>(16, ((sint32)((height * renderPct + 50) / 100) + 1) & ~1);
++			if (sw < (sint32)width || sh < (sint32)height)
++			{
++				this->overwriteInfo.hasResolutionOverwrite = true;
++				this->overwriteInfo.width = sw;
++				this->overwriteInfo.height = sh;
++				this->overwriteInfo.depth = depth;
++			}
++		}
++	}
++#endif
+ 
+ 	// calculate number of potential mip levels (from effective size)
+ 	sint32 effectiveWidth = width;
 diff --git a/src/Cafe/HW/Latte/Core/LatteTexture.h b/src/Cafe/HW/Latte/Core/LatteTexture.h
-index 9ea4b5f..0b4ca3d 100644
+index 9ea4b5f..d9e1050 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTexture.h
 +++ b/src/Cafe/HW/Latte/Core/LatteTexture.h
-@@ -165,6 +165,9 @@ public:
+@@ -165,6 +165,11 @@ public:
  	uint32 lastDataUpdateFrameCounter{};
  	// optimization
  	bool useLightHash{};
 +#ifdef __EMSCRIPTEN__
 +	uint16 unchangedHashStreak{};
++	bool webCreatedAsRT{};
++	uint8 webMipSkip{};
 +#endif
  	// overwrite info
  	struct
  	{
+@@ -331,6 +336,16 @@ std::vector<LatteTextureInformation> LatteTexture_QueryCacheInfo();
+ float* LatteTexture_getEffectiveTextureScale(LatteConst::ShaderType shaderType, sint32 texUnit);
+ 
+ LatteTextureView* LatteTexture_CreateTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddress, Latte::E_GX2SURFFMT format, uint32 width, uint32 height, uint32 depth, uint32 pitch, uint32 mipLevels, uint32 swizzle, Latte::E_HWTILEMODE tileMode, bool isDepth);
++
++#ifdef CEMU_WEB
++extern thread_local int g_webRTCreateDepth;
++struct LatteWebRTCreateScope
++{
++	bool m_active;
++	explicit LatteWebRTCreateScope(bool active = true) : m_active(active) { if (m_active) g_webRTCreateDepth++; }
++	~LatteWebRTCreateScope() { if (m_active) g_webRTCreateDepth--; }
++};
++#endif
+ void LatteTexture_Delete(LatteTexture* texture);
+ 
+ void LatteTextureLoader_writeReadbackTextureToMemory(LatteTextureDefinition* textureData, uint32 sliceIndex, uint32 mipIndex, uint8* linearPixelData, uint32 sourceRowPitch);
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp b/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
 index d4a3631..f3366fd 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureCache.cpp
@@ -10743,6 +11084,31 @@ index 7b8a0b7..234898f 100644
  	}
  }
  
+diff --git a/src/Cafe/HW/Latte/Core/LatteTextureLoader.cpp b/src/Cafe/HW/Latte/Core/LatteTextureLoader.cpp
+index 3c5821c..fd2e947 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTextureLoader.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteTextureLoader.cpp
+@@ -627,6 +627,20 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
+ 
+ 	if (texDecoder == nullptr)
+ 		return;
++#ifdef CEMU_WEB
++	if (tex->webMipSkip > 0 && mipIndex < (uint32)tex->webMipSkip)
++	{
++		if (mipIndex == 0 || (tex->texDataPtrLow == 0 && tex->texDataPtrHigh == 0))
++		{
++			tex->texDataPtrLow = physImagePtr + textureLoader.minOffsetOutdated;
++			tex->texDataPtrHigh = physImagePtr + textureLoader.maxOffsetOutdated;
++			LatteTC_ResetTextureChangeTracker(tex, true);
++		}
++		if (textureLoader.dumpRGBA)
++			free(textureLoader.dumpRGBA);
++		return;
++	}
++#endif
+ 
+ 	textureLoader.decodedTexelCountX = texDecoder->getTexelCountX(&textureLoader);
+ 	textureLoader.decodedTexelCountY = texDecoder->getTexelCountY(&textureLoader);
 diff --git a/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp b/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
 index f758486..ebf113a 100644
 --- a/src/Cafe/HW/Latte/Core/LatteTextureReadback.cpp
@@ -11188,6 +11554,30 @@ index a43b7ee..669dff6 100644
  		colorOut0 = vec4(sRGBEncode(colorOut0.rgb), 1.0f);
  
  	if (displayGamma > 0.0f)
+diff --git a/src/Cafe/HW/Latte/Renderer/RendererShader.cpp b/src/Cafe/HW/Latte/Renderer/RendererShader.cpp
+index 293d959..7977f36 100644
+--- a/src/Cafe/HW/Latte/Renderer/RendererShader.cpp
++++ b/src/Cafe/HW/Latte/Renderer/RendererShader.cpp
+@@ -1,5 +1,8 @@
+ #include "Cafe/HW/Latte/Renderer/RendererShader.h"
+ #include "Cafe/GameProfile/GameProfile.h"
++#ifdef CEMU_WEB
++#include "WebPerfConfig.h"
++#endif
+ 
+ // generate a Cemu version and setting dependent id
+ uint32 RendererShader::GeneratePrecompiledCacheId()
+@@ -18,6 +21,10 @@ uint32 RendererShader::GeneratePrecompiledCacheId()
+ 
+ 	// settings that can influence shaders
+ 	v += (uint32)g_current_game_profile->GetAccurateShaderMul() * 133;
++#ifdef CEMU_WEB
++	if (GetWebPerfConfig().disableStrictMul.load(std::memory_order_relaxed))
++		v += 0x5A17u;
++#endif
+ 
+ 	v += 0x820a5291; // change this value for manual invalidation
+ 
 diff --git a/src/Cafe/HW/MMU/MMU.cpp b/src/Cafe/HW/MMU/MMU.cpp
 index b9baf17..17d5d56 100644
 --- a/src/Cafe/HW/MMU/MMU.cpp

@@ -136,7 +136,8 @@ target_link_libraries(cemu_core PUBLIC fmt::fmt pugixml::pugixml zarchive libzst
 set(CEMU_LINK_FLAGS ${WEB_COMMON_FLAGS} -flto=thin
   --use-port=boost_headers --use-port=zlib --use-port=libpng
   -sINITIAL_MEMORY=2483027968 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294901760
-  -sPTHREAD_POOL_SIZE=16 -sPROXY_TO_PTHREAD=1 -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=512KB
+  "-sPTHREAD_POOL_SIZE=Math.min(16,Math.max(8,typeof(navigator)!='undefined'&&navigator.hardwareConcurrency?navigator.hardwareConcurrency+4:10))"
+  -sPROXY_TO_PTHREAD=1 -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=512KB
   -sEXIT_RUNTIME=0 -sASSERTIONS=0 -sSTACK_OVERFLOW_CHECK=0 -sALLOW_TABLE_GROWTH=1
   )
 

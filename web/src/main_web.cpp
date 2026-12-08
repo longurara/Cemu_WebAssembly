@@ -27,6 +27,7 @@
 #include "audio/IAudioInputAPI.h"
 #include "Common/ExceptionHandler/ExceptionHandler.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "WebPerfConfig.h"
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #include <malloc.h>
@@ -443,6 +444,18 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_audio_aux_only(int on)
 	ActiveSettings::EnableAudioOnlyAux(on != 0);
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_perf_flags(int disableAniso, int lowEndBlit, int texCacheBudgetMB, int gx2DrawDoneSync)
+{
+	auto& p = GetWebPerfConfig();
+	bool prevAniso = p.disableAniso.exchange(disableAniso != 0, std::memory_order_relaxed);
+	if (prevAniso != (disableAniso != 0))
+		p.samplerConfigGen.fetch_add(1, std::memory_order_release);
+	p.lowEndBlit.store(lowEndBlit != 0, std::memory_order_relaxed);
+	p.texCacheBudgetMB.store(texCacheBudgetMB > 0 ? std::clamp(texCacheBudgetMB, 128, 2048) : 0, std::memory_order_relaxed);
+	if (gx2DrawDoneSync >= 0)
+		GetConfig().gx2drawdone_sync = (gx2DrawDoneSync != 0);
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_dump_flags(int mask)
 {
 	ActiveSettings::EnableDumpTextures((mask & 1) != 0);
@@ -699,6 +712,36 @@ static void WebApplyEnvConfig()
 		cfg.gx2drawdone_sync = (atoi(v) != 0);
 	if (const char* v = getenv("CEMU_WEB_ASYNC_COMPILE"))
 		cfg.async_compile = (atoi(v) != 0);
+	{
+		auto& perf = GetWebPerfConfig();
+		if (const char* v = getenv("CEMU_WEB_RENDER_SCALE"))
+			perf.renderScalePct.store(std::clamp(atoi(v), 50, 100), std::memory_order_relaxed);
+		if (const char* v = getenv("CEMU_WEB_SHADOW_SCALE"))
+			perf.shadowScalePct.store(std::clamp(atoi(v), 25, 100), std::memory_order_relaxed);
+		if (const char* v = getenv("CEMU_WEB_HALF_RES_TEX"))
+			perf.halfResTextures.store(atoi(v) != 0, std::memory_order_relaxed);
+		if (const char* v = getenv("CEMU_WEB_NO_ANISO"))
+			perf.disableAniso.store(atoi(v) != 0, std::memory_order_relaxed);
+		if (const char* v = getenv("CEMU_WEB_NO_STRICT_MUL"))
+			perf.disableStrictMul.store(atoi(v) != 0, std::memory_order_relaxed);
+		if (const char* v = getenv("CEMU_WEB_LOW_END_BLIT"))
+			perf.lowEndBlit.store(atoi(v) != 0, std::memory_order_relaxed);
+		if (const char* v = getenv("CEMU_WEB_TEX_BUDGET_MB"))
+		{
+			int mb = atoi(v);
+			perf.texCacheBudgetMB.store(mb > 0 ? std::clamp(mb, 128, 2048) : 0, std::memory_order_relaxed);
+		}
+		if (const char* v = getenv("CEMU_WEB_JIT_SIMD_PS"))
+			perf.jitSimdPs.store(atoi(v) != 0, std::memory_order_relaxed);
+		if (perf.renderScalePct != 100 || perf.shadowScalePct != 100 || perf.halfResTextures ||
+			perf.disableAniso || perf.disableStrictMul || perf.lowEndBlit || perf.texCacheBudgetMB > 0 || !perf.jitSimdPs)
+		{
+			printf("[Perf] renderScale=%d%% shadowScale=%d%% halfResTex=%d noAniso=%d noStrictMul=%d lowEndBlit=%d vramBudget=%dMB simdPS=%d gx2Sync=%d\n",
+				perf.renderScalePct.load(), perf.shadowScalePct.load(), (int)perf.halfResTextures.load(),
+				(int)perf.disableAniso.load(), (int)perf.disableStrictMul.load(), (int)perf.lowEndBlit.load(),
+				perf.texCacheBudgetMB.load(), (int)perf.jitSimdPs.load(), (int)cfg.gx2drawdone_sync.GetValue());
+		}
+	}
 	if (const char* v = getenv("CEMU_WEB_GAMMA"))
 	{
 		int ov = 0; float tg = 2.2f, dg = 2.2f;
