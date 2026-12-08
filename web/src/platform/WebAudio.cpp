@@ -1,7 +1,8 @@
-// WebAudio output (TV + GamePad speaker) & real Microphone input (getUserMedia).
+// WebAudio output (TV + GamePad speaker + Portal speaker + BootSound) & real Microphone input (getUserMedia).
 // Cemu's audio thread writes interleaved s16 PCM into lock-free ring buffers in shared wasm
 // memory; AudioWorklets on the page (web/shell/audio.js) read/write directly from SharedArrayBuffer.
 #include "audio/IAudioAPI.h"
+#include "config/CemuConfig.h"
 #include <emscripten.h>
 #include <atomic>
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 
 extern std::atomic<uint32> g_webPaused;
+extern std::atomic_int32_t g_padVolume;
 
 // Layout read by the output AudioWorklet (all fields 32-bit)
 struct WebAudioRing
@@ -43,7 +45,8 @@ static_assert(offsetof(WebMicRing, dataPtr) == 28);
 
 static constexpr uint32 kMaxChannels = 8;
 static constexpr uint32 kMicCapacity = 8192;
-static WebAudioRing s_rings[2]{}; // 0 = TV, 1 = GamePad
+static constexpr int kNumAudioRings = 4; // 0 = TV, 1 = GamePad, 2 = Portal, 3 = BootSound
+static WebAudioRing s_rings[kNumAudioRings]{};
 static WebMicRing s_micRing{};
 
 static void EnsureMicRingAlloc()
@@ -68,20 +71,50 @@ extern "C" EMSCRIPTEN_KEEPALIVE WebAudioRing* cemu_web_pad_audio_ring()
 	return s_rings[1].dataPtr ? &s_rings[1] : nullptr;
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE WebAudioRing* cemu_web_portal_audio_ring()
+{
+	return s_rings[2].dataPtr ? &s_rings[2] : nullptr;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE WebAudioRing* cemu_web_bootsnd_audio_ring()
+{
+	return s_rings[3].dataPtr ? &s_rings[3] : nullptr;
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_volume(int volume)
 {
-	s_rings[0].volume = (uint32)std::clamp(volume, 0, 100);
+	const uint32 v = (uint32)std::clamp(volume, 0, 100);
+	s_rings[0].volume.store(v, std::memory_order_relaxed);
+	s_rings[3].volume.store(v, std::memory_order_relaxed);
+	GetConfig().tv_volume = (sint32)v;
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_pad_volume(int volume)
 {
-	s_rings[1].volume = (uint32)std::clamp(volume, 0, 100);
+	const uint32 v = (uint32)std::clamp(volume, 0, 100);
+	s_rings[1].volume.store(v, std::memory_order_relaxed);
+	g_padVolume.store((sint32)v, std::memory_order_relaxed);
+	GetConfig().pad_volume = (sint32)v;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_portal_volume(int volume)
+{
+	const uint32 v = (uint32)std::clamp(volume, 0, 100);
+	s_rings[2].volume.store(v, std::memory_order_relaxed);
+	GetConfig().portal_volume = (sint32)v;
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_audio_delay(int blocks)
 {
 	uint32 b = (uint32)std::clamp(blocks, 1, (int)IAudioAPI::kBlockCount - 1);
-	for (int i = 0; i < 2; i++)
+	GetConfig().audio_delay = (sint32)b;
+	{
+		std::shared_lock _l(g_audioMutex);
+		if (g_tvAudio) g_tvAudio->SetAudioDelayOverride(b);
+		if (g_padAudio) g_padAudio->SetAudioDelayOverride(b);
+		if (g_portalAudio) g_portalAudio->SetAudioDelayOverride(b);
+	}
+	for (int i = 0; i < kNumAudioRings; i++)
 	{
 		uint32 spb = s_rings[i].capacityFrames ? (s_rings[i].capacityFrames / IAudioAPI::kBlockCount) : 576;
 		s_rings[i].targetFrames.store(spb * b, std::memory_order_relaxed);
@@ -148,7 +181,8 @@ class WebAudioAPI : public IAudioAPI
 public:
 	WebAudioAPI(int slot, uint32 samplerate, uint32 channels, uint32 samplesPerBlock, uint32 bitsPerSample)
 		: IAudioAPI(samplerate, std::min(channels, kMaxChannels), samplesPerBlock, bitsPerSample),
-		  m_ring(s_rings[slot == 1 ? 1 : 0])
+		  m_slot(std::clamp(slot, 0, kNumAudioRings - 1)),
+		  m_ring(s_rings[std::clamp(slot, 0, kNumAudioRings - 1)])
 	{
 		const uint32 capacity = samplesPerBlock * kBlockCount;
 		if (!m_ring.dataPtr || m_ring.capacityFrames != capacity || m_ring.channels != m_channels)
@@ -160,15 +194,18 @@ public:
 			m_ring.dataPtr = (uint32)(uintptr_t)data;
 		}
 		m_ring.sampleRate = samplerate;
-		m_ring.writePos = 0;
-		m_ring.readPos = 0;
-		m_ring.targetFrames = samplesPerBlock * std::max<uint32>(GetAudioDelay(), 4);
-		m_ring.playing = 0;
+		m_ring.writePos.store(0, std::memory_order_relaxed);
+		m_ring.readPos.store(0, std::memory_order_relaxed);
+		uint32 delayBlocks = std::max<uint32>(GetAudioDelay(), 1);
+		m_ring.targetFrames.store(samplesPerBlock * delayBlocks, std::memory_order_relaxed);
+		if (m_ring.volume.load(std::memory_order_relaxed) == 0 && m_slot != 1)
+			m_ring.volume.store(100, std::memory_order_relaxed);
+		m_ring.playing.store(0, std::memory_order_relaxed);
 	}
 
 	~WebAudioAPI() override
 	{
-		m_ring.playing = 0;
+		m_ring.playing.store(0, std::memory_order_release);
 	}
 
 	AudioAPI GetType() const override { return Cubeb; }
@@ -176,7 +213,10 @@ public:
 	void SetVolume(sint32 volume) override
 	{
 		IAudioAPI::SetVolume(volume);
-		m_ring.volume = (uint32)std::clamp(volume, 0, 100);
+		const uint32 v = (uint32)std::clamp(volume, 0, 100);
+		m_ring.volume.store(v, std::memory_order_relaxed);
+		if (m_slot == 1)
+			g_padVolume.store((sint32)v, std::memory_order_relaxed);
 	}
 
 	bool NeedAdditionalBlocks() const override
@@ -208,18 +248,19 @@ public:
 	bool Play() override
 	{
 		m_playing = true;
-		m_ring.playing = 1;
+		m_ring.playing.store(1, std::memory_order_release);
 		return true;
 	}
 
 	bool Stop() override
 	{
 		m_playing = false;
-		m_ring.playing = 0;
+		m_ring.playing.store(0, std::memory_order_release);
 		return true;
 	}
 
 private:
+	int m_slot;
 	WebAudioRing& m_ring;
 };
 

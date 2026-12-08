@@ -51,8 +51,31 @@ if (!ENVIRONMENT_IS_PTHREAD && typeof PThread !== "undefined") {
         } else {
           w.postMessage({ _wj: "res", reqId: d.reqId, mod: null });
         }
+      } else if (d._wj === "clear") {
+        if (d.epoch > __wjEpoch) {
+          for (var ck in __wjWaiters) {
+            var cwl = __wjWaiters[ck];
+            for (var ci = 0; ci < cwl.length; ci++)
+              cwl[ci].w.postMessage({ _wj: "res", reqId: cwl[ci].reqId, mod: null });
+          }
+          __wjMods = Object.create(null);
+          __wjWaiters = Object.create(null);
+          __wjEpoch = d.epoch;
+        }
       }
     });
+  };
+  globalThis.__wasmJitClearMods = function(epoch) {
+    if (epoch > __wjEpoch) {
+      for (var ck in __wjWaiters) {
+        var cwl = __wjWaiters[ck];
+        for (var ci = 0; ci < cwl.length; ci++)
+          cwl[ci].w.postMessage({ _wj: "res", reqId: cwl[ci].reqId, mod: null });
+      }
+      __wjMods = Object.create(null);
+      __wjWaiters = Object.create(null);
+      __wjEpoch = epoch;
+    }
   };
   if (PThread.unusedWorkers) PThread.unusedWorkers.forEach(__wjAttach);
   if (PThread.runningWorkers) PThread.runningWorkers.forEach(__wjAttach);
@@ -90,6 +113,9 @@ if (!ENVIRONMENT_IS_PTHREAD && typeof PThread !== "undefined") {
   });
   globalThis.__wasmJitPublishMod = function(id, epoch, mod) {
     self.postMessage({ _wj: "put", id: id, epoch: epoch, mod: mod });
+  };
+  globalThis.__wasmJitClearMods = function(epoch) {
+    self.postMessage({ _wj: "clear", epoch: epoch });
   };
   globalThis.__wasmJitGetMod = function(id, epoch) {
     return new Promise(function(resolve) {

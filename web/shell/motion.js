@@ -49,6 +49,9 @@ export class MotionManager {
     this.hidSubcmdSeq = 0;
     this.deviceMotionOn = false;
     this.lastTimeMs = 0;
+    this.targetPlayer = 0;
+    this.gyroBias = { gx: 0, gy: 0, gz: 0 };
+    this._calibrating = null; // { count, target, sx, sy, sz, resolve }
     this.live = { active: false, source: "none", name: "", gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: 0 };
     this.onChange = null;
     this._onInputReport = (e) => this._handleHidReport(e);
@@ -73,6 +76,31 @@ export class MotionManager {
 
   attach(module) {
     this.module = module;
+  }
+
+  setTargetPlayer(slotIdx) {
+    this.targetPlayer = Math.max(0, Math.min(7, Number(slotIdx) || 0));
+  }
+
+  // Zero-bias gyro calibration: averages ~35 resting IMU samples (or resets bias if idle)
+  calibrateGyro(samples = 35) {
+    if (!this.hidDevice && !this.deviceMotionOn) {
+      this.gyroBias = { gx: 0, gy: 0, gz: 0 };
+      return Promise.resolve({ ...this.gyroBias, samples: 0 });
+    }
+    return new Promise((resolve) => {
+      const state = { count: 0, target: Math.max(5, samples), sx: 0, sy: 0, sz: 0, resolve };
+      this._calibrating = state;
+      setTimeout(() => {
+        if (this._calibrating === state) {
+          this._calibrating = null;
+          if (state.count > 0) {
+            this.gyroBias = { gx: state.sx / state.count, gy: state.sy / state.count, gz: state.sz / state.count };
+          }
+          resolve({ ...this.gyroBias, samples: state.count });
+        }
+      }, 1500);
+    });
   }
 
   _emitChange() {
@@ -106,9 +134,22 @@ export class MotionManager {
   // Push sample from SDL-style controller frame (X=right, Y=up, Z=toward user; gyro in rad/s, accel in g)
   // to Cemu's WiiUMotionHandler (same sign mapping as SDLControllerProvider.cpp:235-277).
   _pushSdlFrameSample(dt, sdlGx, sdlGy, sdlGz, sdlAx, sdlAy, sdlAz) {
-    const gx = sdlGx;
-    const gy = -sdlGy;
-    const gz = -sdlGz;
+    const rawGx = sdlGx;
+    const rawGy = -sdlGy;
+    const rawGz = -sdlGz;
+    if (this._calibrating) {
+      const c = this._calibrating;
+      c.sx += rawGx; c.sy += rawGy; c.sz += rawGz;
+      c.count++;
+      if (c.count >= c.target) {
+        this.gyroBias = { gx: c.sx / c.count, gy: c.sy / c.count, gz: c.sz / c.count };
+        this._calibrating = null;
+        c.resolve({ ...this.gyroBias, samples: c.count });
+      }
+    }
+    const gx = rawGx - this.gyroBias.gx;
+    const gy = rawGy - this.gyroBias.gy;
+    const gz = rawGz - this.gyroBias.gz;
     const ax = -sdlAx;
     const ay = sdlAy;
     const az = sdlAz;
@@ -119,7 +160,9 @@ export class MotionManager {
     this.live.ax = ax;
     this.live.ay = ay;
     this.live.az = az;
-    if (this.module?._cemu_web_set_motion) {
+    if (this.targetPlayer > 0 && this.module?._cemu_web_set_player_motion) {
+      this.module._cemu_web_set_player_motion(this.targetPlayer, dt, gx, gy, gz, ax, ay, az);
+    } else if (this.module?._cemu_web_set_motion) {
       this.module._cemu_web_set_motion(dt, gx, gy, gz, ax, ay, az);
     }
   }

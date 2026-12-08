@@ -1,3 +1,94 @@
+diff --git a/src/Cafe/GraphicPack/GraphicPack2.cpp b/src/Cafe/GraphicPack/GraphicPack2.cpp
+index 850fb6b..6962988 100644
+--- a/src/Cafe/GraphicPack/GraphicPack2.cpp
++++ b/src/Cafe/GraphicPack/GraphicPack2.cpp
+@@ -1176,13 +1176,18 @@ bool GraphicPack2::HasShaders() const
+ 
+ RendererOutputShader* GraphicPack2::GetOuputShader(bool render_upside_down)
+ {
++	auto getVertSrc = [render_upside_down]() {
++		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
++			return RendererOutputShader::GetVulkanVertexSource(render_upside_down);
++		return RendererOutputShader::GetOpenGlVertexSource(render_upside_down);
++	};
+ 	if(render_upside_down)
+ 	{
+ 		if (m_output_shader_ud)
+ 			return m_output_shader_ud.get();
+ 
+ 		if (!m_output_shader_source.empty())
+-			m_output_shader_ud = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_output_shader_source);
++			m_output_shader_ud = std::make_unique<RendererOutputShader>(getVertSrc(), m_output_shader_source);
+ 
+ 		return m_output_shader_ud.get();
+ 	}
+@@ -1192,7 +1197,7 @@ RendererOutputShader* GraphicPack2::GetOuputShader(bool render_upside_down)
+ 			return m_output_shader.get();
+ 
+ 		if (!m_output_shader_source.empty())
+-			m_output_shader = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_output_shader_source);
++			m_output_shader = std::make_unique<RendererOutputShader>(getVertSrc(), m_output_shader_source);
+ 
+ 		return m_output_shader.get();
+ 	}
+@@ -1200,13 +1205,18 @@ RendererOutputShader* GraphicPack2::GetOuputShader(bool render_upside_down)
+ 
+ RendererOutputShader* GraphicPack2::GetUpscalingShader(bool render_upside_down)
+ {
++	auto getVertSrc = [render_upside_down]() {
++		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
++			return RendererOutputShader::GetVulkanVertexSource(render_upside_down);
++		return RendererOutputShader::GetOpenGlVertexSource(render_upside_down);
++	};
+ 	if (render_upside_down)
+ 	{
+ 		if (m_upscaling_shader_ud)
+ 			return m_upscaling_shader_ud.get();
+ 
+ 		if (!m_upscaling_shader_source.empty())
+-			m_upscaling_shader_ud = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_upscaling_shader_source);
++			m_upscaling_shader_ud = std::make_unique<RendererOutputShader>(getVertSrc(), m_upscaling_shader_source);
+ 
+ 		return m_upscaling_shader_ud.get();
+ 	}
+@@ -1216,7 +1226,7 @@ RendererOutputShader* GraphicPack2::GetUpscalingShader(bool render_upside_down)
+ 			return m_upscaling_shader.get();
+ 
+ 		if (!m_upscaling_shader_source.empty())
+-			m_upscaling_shader = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_upscaling_shader_source);
++			m_upscaling_shader = std::make_unique<RendererOutputShader>(getVertSrc(), m_upscaling_shader_source);
+ 
+ 		return m_upscaling_shader.get();
+ 	}
+@@ -1224,13 +1234,18 @@ RendererOutputShader* GraphicPack2::GetUpscalingShader(bool render_upside_down)
+ 
+ RendererOutputShader* GraphicPack2::GetDownscalingShader(bool render_upside_down)
+ {
++	auto getVertSrc = [render_upside_down]() {
++		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
++			return RendererOutputShader::GetVulkanVertexSource(render_upside_down);
++		return RendererOutputShader::GetOpenGlVertexSource(render_upside_down);
++	};
+ 	if (render_upside_down)
+ 	{
+ 		if (m_downscaling_shader_ud)
+ 			return m_downscaling_shader_ud.get();
+ 
+ 		if (!m_downscaling_shader_source.empty())
+-			m_downscaling_shader_ud = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_downscaling_shader_source);
++			m_downscaling_shader_ud = std::make_unique<RendererOutputShader>(getVertSrc(), m_downscaling_shader_source);
+ 
+ 		return m_downscaling_shader_ud.get();
+ 	}
+@@ -1240,7 +1255,7 @@ RendererOutputShader* GraphicPack2::GetDownscalingShader(bool render_upside_down
+ 			return m_downscaling_shader.get();
+ 
+ 		if (!m_downscaling_shader_source.empty())
+-			m_downscaling_shader = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_downscaling_shader_source);
++			m_downscaling_shader = std::make_unique<RendererOutputShader>(getVertSrc(), m_downscaling_shader_source);
+ 
+ 		return m_downscaling_shader.get();
+ 	}
 diff --git a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp
 index cf7ba19..af475a9 100644
 --- a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterHLE.cpp
@@ -86,7 +177,7 @@ index 2d38e72..51f7bca 100644
  		newValue &= ~2;
  		hCPU->sprExtended.dmaL = newValue;
 diff --git a/src/Cafe/HW/Espresso/PPCState.h b/src/Cafe/HW/Espresso/PPCState.h
-index 5b702cb..cd9f70b 100644
+index 5b702cb..45dfa7c 100644
 --- a/src/Cafe/HW/Espresso/PPCState.h
 +++ b/src/Cafe/HW/Espresso/PPCState.h
 @@ -104,6 +104,12 @@ struct PPCInterpreter_t
@@ -102,6 +193,21 @@ index 5b702cb..cd9f70b 100644
  };
  
  // parameter access (legacy C style)
+@@ -225,8 +231,12 @@ uint32 PPCInterpreter_makeCallableExportDepr(void (*ppcCallableExport)(PPCInterp
+ 
+ static inline float flushDenormalToZero(float f)
+ {
+-	uint32 v = *(uint32*)&f;
+-	return *(float*)&v;
++	uint32 v;
++	memcpy(&v, &f, sizeof(v));
++	if ((v & 0x7F800000u) == 0u)
++		v &= 0x80000000u;
++	memcpy(&f, &v, sizeof(f));
++	return f;
+ }
+ 
+ // HLE interface
 diff --git a/src/Cafe/HW/Espresso/PPCTimer.cpp b/src/Cafe/HW/Espresso/PPCTimer.cpp
 index 257973a..85cca7e 100644
 --- a/src/Cafe/HW/Espresso/PPCTimer.cpp
@@ -121,10 +227,10 @@ index 257973a..85cca7e 100644
  	_rdtscLastMeasure = __rdtsc();
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
 new file mode 100644
-index 0000000..bab0238
+index 0000000..330ec70
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.cpp
-@@ -0,0 +1,5076 @@
+@@ -0,0 +1,5244 @@
 +// PPC recompiler backend for WebAssembly (see BackendWasm.h for the overall design)
 +#include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 +#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -148,18 +254,22 @@ index 0000000..bab0238
 +struct WasmJitModule
 +{
 +	std::vector<uint8> bytes;
++	std::vector<uint32> entryAddrs;
 +	uint32 slotBase;
 +	uint32 numEntries;
 +	uint32 modId;
++	bool hasIntraDirectCalls = false;
 +};
 +
 +static std::mutex s_modMutex;
 +static std::vector<WasmJitModule*> s_modules;
 +static std::atomic<uint32> s_numModules{0};
++static uint32 s_initialTableBase = 0;
 +static uint32 s_tableBase = 0;
 +static uint32 s_fastTableLimit = 0;
 +static uint32 s_nextSlot = 0;
 +static uint32 s_nextModId = 1;
++static bool s_exactFres = false;
 +static std::atomic<uint64> s_statModules{0}, s_statBytes{0}, s_statFailed{0}, s_statInstFailed{0}, s_statEnters{0}, s_statCalls{0}, s_statFuncs{0};
 +
 +static std::atomic<uint64> s_statInstances{0}, s_statSharedHits{0}, s_statLocalCompiles{0}, s_statInstBytes{0}; // module instantiations & unique compiles over all workers
@@ -255,6 +365,11 @@ index 0000000..bab0238
 +
 +EM_JS(int, wasmjit_table_length, (), {
 +	return wasmTable.length;
++});
++
++EM_JS(void, wasmjit_clear_shared_mods, (int epoch), {
++	if (globalThis.__wasmJitClearMods)
++		globalThis.__wasmJitClearMods(epoch);
 +});
 +
 +EM_JS(int, wasmjit_compile_and_share, (int modId, int epoch, const uint8* p, int len), {
@@ -477,10 +592,12 @@ index 0000000..bab0238
 +		s_numModules.store(0, std::memory_order_release);
 +	}
 +	uint32 minBase = ((uint32)wasmjit_table_length() + 1024 + 255) & ~255u;
-+	uint32 prevEnd = (s_nextSlot + 255u) & ~255u;
-+	s_tableBase = std::max(minBase, prevEnd);
++	if (s_initialTableBase == 0)
++		s_initialTableBase = minBase;
++	s_tableBase = s_initialTableBase;
 +	s_fastTableLimit = s_tableBase + 1048576u;
 +	s_chainEnabled = getenv("CEMU_NOCHAIN") == nullptr;
++	s_exactFres = (getenv("CEMU_WEB_EXACT_FRES") != nullptr && atoi(getenv("CEMU_WEB_EXACT_FRES")) != 0);
 +	s_nextSlot = s_tableBase;
 +	s_nextModId = 1;
 +	s_hotSlotBegin.store(0, std::memory_order_relaxed);
@@ -492,8 +609,27 @@ index 0000000..bab0238
 +	s_hotRingWrite.store(0, std::memory_order_relaxed);
 +	s_hotRingRead = 0;
 +	s_hotInitEpoch.fetch_add(1, std::memory_order_release);
-+	s_wasmJitEpoch.fetch_add(1, std::memory_order_release);
++	uint32 newEp = s_wasmJitEpoch.fetch_add(1, std::memory_order_release) + 1;
++	wasmjit_clear_shared_mods((int)newEp);
 +	cemuLog_log(LogType::Force, "WebAssembly recompiler initialized (table base {}, fast limit {})", s_tableBase, s_fastTableLimit);
++}
++
++void PPCRecompilerWasm_shutdown()
++{
++	WasmJit_ResetBatch();
++	{
++		std::lock_guard _l(s_modMutex);
++		for (auto* m : s_modules)
++			delete m;
++		s_modules.clear();
++		s_numModules.store(0, std::memory_order_release);
++	}
++	s_nextSlot = s_tableBase;
++	s_nextModId = 1;
++	s_hotSlotBegin.store(0, std::memory_order_relaxed);
++	s_hotSlotEnd.store(0, std::memory_order_relaxed);
++	uint32 newEp = s_wasmJitEpoch.fetch_add(1, std::memory_order_release) + 1;
++	wasmjit_clear_shared_mods((int)newEp);
 +}
 +
 +uint32 PPCRecompilerWasm_drainHotSamples(std::vector<uint32>& outIps, uint64& hotHitsOut, uint64& coldHitsOut, uint64& hotHitsC1Out, uint64& coldHitsC1Out, uint32& initEpochOut)
@@ -837,6 +973,30 @@ index 0000000..bab0238
 +			c.b.insert(c.b.end(), mask, mask + 16);
 +			c.u8(0xFD);
 +			c.uleb(14); // i8x16.swizzle
++		}
++		void simdFtz4x32()
++		{
++			// Branchless FTZ across all 4 f32 lanes: flush subnormals (exp == 0) to signed zero
++			static constexpr uint8 kExpMask[16] = {
++				0x00, 0x00, 0x80, 0x7F,  0x00, 0x00, 0x80, 0x7F,
++				0x00, 0x00, 0x80, 0x7F,  0x00, 0x00, 0x80, 0x7F
++			};
++			static constexpr uint8 kSignMask[16] = {
++				0x00, 0x00, 0x00, 0x80,  0x00, 0x00, 0x00, 0x80,
++				0x00, 0x00, 0x00, 0x80,  0x00, 0x00, 0x00, 0x80
++			};
++			static constexpr uint8 kZero[16] = {};
++			usedTv = true;
++			ltee(lTv);
++			lget(lTv);
++			c.u8(0xFD); c.uleb(12); c.b.insert(c.b.end(), kSignMask, kSignMask + 16);
++			c.u8(0xFD); c.uleb(78); // v128.and -> signed zero
++			lget(lTv);
++			c.u8(0xFD); c.uleb(12); c.b.insert(c.b.end(), kExpMask, kExpMask + 16);
++			c.u8(0xFD); c.uleb(78); // v128.and -> exp bits
++			c.u8(0xFD); c.uleb(12); c.b.insert(c.b.end(), kZero, kZero + 16);
++			c.u8(0xFD); c.uleb(56); // i32x4.ne -> mask (non-subnormal)
++			c.u8(0xFD); c.uleb(82); // v128.bitselect(x, signedZero, mask)
 +		}
 +		void simdSwizzle2x64()
 +		{
@@ -2544,17 +2704,47 @@ index 0000000..bab0238
 +	bool WasmGen::atomic_cmp_store(IMLInstruction* inst)
 +	{
 +		auto& a = inst->op_atomic_compare_store;
++		const uint32 addr = lTiBase + 0;
 +		lget(gpr(a.regEA));
 +		i32cu(memBase);
 +		op(OP_I32_ADD);
-+		lget(gpr(a.regCompareValue));
-+		lget(gpr(a.regWriteValue));
-+		c.u8(0xFE); // atomic prefix
-+		c.uleb(0x48); // i32.atomic.rmw.cmpxchg
-+		c.uleb(2);
-+		c.uleb(0);
-+		lget(gpr(a.regCompareValue));
-+		op(OP_I32_EQ);
++		ltee(addr);
++		i32c(3);
++		op(OP_I32_AND);
++		op(OP_I32_EQZ);
++		blockStart(OP_IF, T_I32);
++		{
++			lget(addr);
++			lget(gpr(a.regCompareValue));
++			lget(gpr(a.regWriteValue));
++			c.u8(0xFE); // atomic prefix
++			c.uleb(0x48); // i32.atomic.rmw.cmpxchg
++			c.uleb(2);
++			c.uleb(0);
++			lget(gpr(a.regCompareValue));
++			op(OP_I32_EQ);
++		}
++		op(OP_ELSE);
++		{
++			// Guard unaligned stwcx. (Wasm i32.atomic traps on unaligned addresses)
++			lget(addr);
++			mem(OP_I32_LOAD, 0, 0);
++			lget(gpr(a.regCompareValue));
++			op(OP_I32_EQ);
++			blockStart(OP_IF, T_I32);
++			{
++				lget(addr);
++				lget(gpr(a.regWriteValue));
++				mem(OP_I32_STORE, 0, 0);
++				i32c(1);
++			}
++			op(OP_ELSE);
++			{
++				i32c(0);
++			}
++			end();
++		}
++		end();
 +		lset(gpr(a.regBoolOut));
 +		return true;
 +	}
@@ -2562,8 +2752,8 @@ index 0000000..bab0238
 +	bool WasmGen::call_imm(IMLInstruction* inst)
 +	{
 +		auto& ci = inst->op_call_imm;
-+		// Inline hot FPU reciprocal / reciprocal-sqrt helpers directly into Wasm f64 instructions
-+		if (ci.callAddress == (uintptr_t)&fres_espresso && ci.regParam0.IsValid() && ci.regReturn.IsValid() &&
++		// Inline hot FPU reciprocal / reciprocal-sqrt helpers directly into Wasm f64 instructions (unless exact Espresso LUT requested)
++		if (!s_exactFres && ci.callAddress == (uintptr_t)&fres_espresso && ci.regParam0.IsValid() && ci.regReturn.IsValid() &&
 +			ci.regParam0.GetBaseFormat() == IMLRegFormat::F64 && ci.regReturn.GetBaseFormat() == IMLRegFormat::F64)
 +		{
 +			f64c(1.0);
@@ -2572,7 +2762,7 @@ index 0000000..bab0238
 +			lset(fpr(ci.regReturn));
 +			return true;
 +		}
-+		if (ci.callAddress == (uintptr_t)&frsqrte_espresso && ci.regParam0.IsValid() && ci.regReturn.IsValid() &&
++		if (!s_exactFres && ci.callAddress == (uintptr_t)&frsqrte_espresso && ci.regParam0.IsValid() && ci.regReturn.IsValid() &&
 +			ci.regParam0.GetBaseFormat() == IMLRegFormat::F64 && ci.regReturn.GetBaseFormat() == IMLRegFormat::F64)
 +		{
 +			f64c(1.0);
@@ -3607,9 +3797,19 @@ index 0000000..bab0238
 +			}
 +			else if (sl.mode == PPCREC_FPR_ST_MODE_SINGLE_FTZ)
 +			{
++				// Branchless float32 FTZ on demote (matches PowerPC / x86 MXCSR.FTZ)
++				const uint32 t = lTiBase + 3;
 +				lget(d);
 +				op(OP_F32_DEMOTE_F64);
 +				op(OP_I32_REINTERPRET_F32);
++				ltee(t);
++				lget(t);
++				i32cu(0x80000000u);
++				op(OP_I32_AND);
++				lget(t);
++				i32cu(0x7F800000u);
++				op(OP_I32_AND);
++				op(OP_SELECT);
 +			}
 +			else
 +			{
@@ -3708,13 +3908,23 @@ index 0000000..bab0238
 +			lset(fpr(rR));
 +			return true;
 +		case IMLOperation::OP_FPR_BITCAST_INT_TO_FLOAT:
-+			if (rA.GetRegFormat() != IMLRegFormat::I32)
-+				return false;
-+			lget(gpr(rA));
-+			op(OP_F32_REINTERPRET_I32);
-+			op(OP_F64_PROMOTE_F32);
-+			lset(fpr(rR));
-+			return true;
++			if (rA.GetRegFormat() == IMLRegFormat::I32)
++			{
++				lget(gpr(rA));
++				op(OP_F32_REINTERPRET_I32);
++				op(OP_F64_PROMOTE_F32);
++				lset(fpr(rR));
++				return true;
++			}
++			if (rA.GetRegFormat() == IMLRegFormat::I64)
++			{
++				lget(gpr(rA));
++				op(OP_I64_EXTEND_I32_U);
++				op(OP_F64_REINTERPRET_I64);
++				lset(fpr(rR));
++				return true;
++			}
++			return false;
 +		default:
 +			break;
 +		}
@@ -3737,10 +3947,15 @@ index 0000000..bab0238
 +		case IMLOperation::OP_FPR_ADD: binop(OP_F64_ADD); break;
 +		case IMLOperation::OP_FPR_SUB: binop(OP_F64_SUB); break;
 +		case IMLOperation::OP_FPR_FCTIWZ:
-+			// 32bit truncated integer in the low word (zero extended)
++			// 32bit truncated integer in the low word (zero extended); PowerPC returns 0x80000000 on NaN
 +			lget(a);
 +			c.u8(0xFC);
 +			c.uleb(2);
++			i32cu(0x80000000u);
++			lget(a);
++			lget(a);
++			op(OP_F64_EQ);
++			op(OP_SELECT);
 +			op(OP_I64_EXTEND_I32_U);
 +			op(OP_F64_REINTERPRET_I64);
 +			break;
@@ -3926,9 +4141,11 @@ index 0000000..bab0238
 +	std::vector<std::vector<uint8>> bodies;              // locals + code + end
 +	std::vector<uint8> bodyIsDirect;                     // 1 = (i32)->(i32) exported directly, 0 = (i32,i32)->(i32)
 +	std::vector<WasmBatchEntry> entries;
++	std::vector<uint32> entryAddrs;
 +	std::unordered_map<uint32, WasmBatchEntry> entryByAddr;
 +	uint32 slotBase{};
 +	size_t byteSize{};
++	uint32 directCalls{};
 +};
 +static WasmBatch s_batch;
 +static std::mutex s_batchMutex;
@@ -4093,6 +4310,8 @@ index 0000000..bab0238
 +	}
 +	// Release remaining batch containers before JS slice/compile
 +	const uint32 batchSlotBase = b.slotBase;
++	const bool batchHasIntraDirectCalls = (b.directCalls > 0);
++	std::vector<uint32> batchEntryAddrs = std::move(b.entryAddrs);
 +	{
 +		std::vector<std::vector<uint8>>().swap(b.bodies);
 +		std::vector<WasmBatchEntry>().swap(b.entries);
@@ -4125,6 +4344,8 @@ index 0000000..bab0238
 +	// When compileRes == 2, Main Thread broker owns the compiled WebAssembly.Module; release raw Wasm bytes from 32-bit Wasm heap!
 +	if (compileRes != 2)
 +		m->bytes = std::move(mod.b);
++	m->entryAddrs = std::move(batchEntryAddrs);
++	m->hasIntraDirectCalls = batchHasIntraDirectCalls;
 +	m->numEntries = numEntries;
 +	m->slotBase = batchSlotBase;
 +	m->modId = modId;
@@ -4151,6 +4372,53 @@ index 0000000..bab0238
 +	WasmJit_FlushLocked();
 +}
 +
++void PPCRecompilerWasm_invalidateRange(uint32 startAddr, uint32 endAddr)
++{
++	// Remove invalidated targets from pending batch so future functions cannot direct-call stale code
++	{
++		std::lock_guard _bl(s_batchMutex);
++		for (auto it = s_batch.entryByAddr.begin(); it != s_batch.entryByAddr.end(); )
++		{
++			if (it->first >= startAddr && it->first < endAddr)
++				it = s_batch.entryByAddr.erase(it);
++			else
++				++it;
++		}
++	}
++	// If any flushed module with intra-module direct OP_CALL/return_call contains an invalidated target,
++	// reset all of its jump-table entries so callers recompile rather than jumping directly to stale bodies.
++	if (!ppcRecompilerInstanceData)
++		return;
++	std::vector<uint32> toInvalidate;
++	{
++		std::lock_guard _ml(s_modMutex);
++		for (auto* m : s_modules)
++		{
++			if (!m || !m->hasIntraDirectCalls || m->entryAddrs.empty())
++				continue;
++			bool hit = false;
++			for (uint32 addr : m->entryAddrs)
++			{
++				if (addr >= startAddr && addr < endAddr)
++				{
++					hit = true;
++					break;
++				}
++			}
++			if (hit)
++			{
++				toInvalidate.insert(toInvalidate.end(), m->entryAddrs.begin(), m->entryAddrs.end());
++				m->hasIntraDirectCalls = false; // already invalidated
++			}
++		}
++	}
++	for (uint32 addr : toInvalidate)
++	{
++		if (addr < PPC_REC_CODE_AREA_END)
++			ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[addr / 4] = PPCRecompiler_leaveRecompilerCode_unvisited;
++	}
++}
++
 +struct WasmFuncPreScan
 +{
 +	std::unordered_map<IMLSegment*, uint32> segIndex;
@@ -4175,7 +4443,8 @@ index 0000000..bab0238
 +{
 +	auto& segs = ppcImlGenContext->segmentList2;
 +	const uint32 numSegs = (uint32)segs.size();
-+	if (numSegs == 0)
++	// Guard against V8 WebAssembly control-flow nesting depth limit (~1000 OP_BLOCKs) which would fail an entire batch
++	if (numSegs == 0 || numSegs > 750)
 +		return false;
 +	ps.segIndex.clear();
 +	ps.segIndex.reserve(numSegs);
@@ -4891,6 +5160,7 @@ index 0000000..bab0238
 +								g.c.u8(0xFD); g.c.uleb(94); // f32x4.demote_f64x2_zero
 +								g.c.u8(0xFD); g.c.uleb(13); // i8x16.shuffle
 +								g.c.b.insert(g.c.b.end(), kPackLo, kPackLo + 16);
++								g.simdFtz4x32();
 +								g.simdSwizzle4x32();
 +								g.c.u8(0xFD); g.c.uleb(11); g.c.uleb(0); g.c.uleb(0); // v128.store
 +								i = i3;
@@ -4904,6 +5174,7 @@ index 0000000..bab0238
 +								g.lget(g.fpr(s1.registerData));
 +								g.c.u8(0xFD); g.c.uleb(34); g.c.u8(1); // f64x2.replace_lane 1
 +								g.c.u8(0xFD); g.c.uleb(94); // f32x4.demote_f64x2_zero
++								g.simdFtz4x32();
 +								g.simdSwizzle2x32();
 +								g.c.u8(0xFD); g.c.uleb(91); g.c.uleb(0); g.c.uleb(0); g.c.u8(0); // v128.store64_lane 0
 +								i = i1;
@@ -5043,7 +5314,7 @@ index 0000000..bab0238
 +		selfEntries[e->enterPPCAddress] = {bodyIndex, ps.hasDispatch ? ps.segToDispatch[ps.segIndex[e]] : 0u, ps.isDirectBody, !ps.hasCall};
 +
 +	std::vector<uint8> bodyBytes;
-+	if (!WasmEmitFunctionBody(PPCRecFunction, ppcImlGenContext, ps, s_batch.types, &s_batch.entryByAddr, &selfEntries, bodyBytes))
++	if (!WasmEmitFunctionBody(PPCRecFunction, ppcImlGenContext, ps, s_batch.types, &s_batch.entryByAddr, &selfEntries, bodyBytes, &s_batch.directCalls))
 +	{
 +		s_statFailed++;
 +		return false;
@@ -5060,6 +5331,7 @@ index 0000000..bab0238
 +		uint32 dispIdx = ps.hasDispatch ? ps.segToDispatch[ps.segIndex[e]] : 0u;
 +		WasmBatchEntry be{bodyIndex, dispIdx, ps.isDirectBody, !ps.hasCall};
 +		s_batch.entries.push_back(be);
++		s_batch.entryAddrs.push_back(e->enterPPCAddress);
 +		s_batch.entryByAddr[e->enterPPCAddress] = be;
 +	}
 +	s_nextSlot = firstSlot + (uint32)ps.entries.size();
@@ -5167,8 +5439,10 @@ index 0000000..bab0238
 +		uint32 dispIdx = ps.hasDispatch ? ps.segToDispatch[ps.segIndex[e]] : 0u;
 +		uint32 entryIdx = (uint32)b->hotBatch.entries.size();
 +		b->hotBatch.entries.push_back({bodyIndex, dispIdx, ps.isDirectBody, !ps.hasCall});
++		b->hotBatch.entryAddrs.push_back(e->enterPPCAddress);
 +		entryPointsOut.emplace_back(e->enterPPCAddress, entryIdx);
 +	}
++	b->hotBatch.directCalls = b->directCalls;
 +	return true;
 +}
 +
@@ -5203,10 +5477,10 @@ index 0000000..bab0238
 +}
 diff --git a/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h
 new file mode 100644
-index 0000000..9bb6503
+index 0000000..68456a6
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Recompiler/BackendWasm/BackendWasm.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,65 @@
 +#pragma once
 +
 +// PPC -> WebAssembly backend (IML -> wasm module per recompiled function)
@@ -5244,6 +5518,8 @@ index 0000000..9bb6503
 +bool PPCRecompiler_generateWasmCode(struct PPCRecFunction_t* PPCRecFunction, struct ppcImlGenContext_t* ppcImlGenContext);
 +void PPCRecompilerWasm_init();
 +void PPCRecompilerWasm_flush();
++void PPCRecompilerWasm_shutdown();
++void PPCRecompilerWasm_invalidateRange(uint32 startAddr, uint32 endAddr);
 +uint32 PPCRecompilerWasm_drainHotSamples(std::vector<uint32>& outIps, uint64& hotHitsOut, uint64& coldHitsOut, uint64& hotHitsC1Out, uint64& coldHitsC1Out, uint32& initEpochOut);
 +void PPCRecompilerWasm_setHotRange(uint32 slotBegin, uint32 slotEnd);
 +void PPCRecompilerWasm_getHotRange(uint32& slotBeginOut, uint32& slotEndOut);
@@ -5434,7 +5710,7 @@ index 6fe2e98..f2a8377 100644
  // x86-64
  static void GetInstructionFixedRegisters(IMLInstruction* instruction, IMLFixedRegisters& fixedRegs)
 diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
-index 3851700..d0a0a05 100644
+index 3851700..edb760a 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
 +++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
 @@ -18,6 +18,12 @@
@@ -5458,7 +5734,7 @@ index 3851700..d0a0a05 100644
  	std::atomic_int_fast32_t recompilerEnableCount{0};
  	// recompiler thread
  	std::thread workerThread;
-@@ -114,6 +121,23 @@ void PPCRecompiler_recompileIfUnvisited(uint32 enterAddress)
+@@ -114,6 +121,33 @@ void PPCRecompiler_recompileIfUnvisited(uint32 enterAddress)
  	PPCRecompiler_visitAddressNoBlock(enterAddress);
  }
  
@@ -5478,11 +5754,21 @@ index 3851700..d0a0a05 100644
 +	}
 +	return p;
 +}
++
++void PPCRecWebJumpTable::FreeAll()
++{
++	for (size_t b = 0; b < kNumBlocks; b++)
++	{
++		PPCREC_JUMP_ENTRY* p = blocks[b].exchange(nullptr, std::memory_order_acq_rel);
++		if (p)
++			free(p);
++	}
++}
 +#else
  void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
  {
  #if BOOST_OS_WINDOWS
-@@ -141,6 +165,7 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
+@@ -141,6 +175,7 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
  		PPCRecompiler_visitAddressNoBlock(hCPU->instructionPointer);
  	}
  }
@@ -5490,7 +5776,7 @@ index 3851700..d0a0a05 100644
  
  void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 enterAddress)
  {
-@@ -248,7 +273,14 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
+@@ -248,7 +283,28 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
  	{
  		return nullptr;
  	}
@@ -5501,11 +5787,25 @@ index 3851700..d0a0a05 100644
 +		return nullptr;
 +	}
  #endif
-+#if !defined(__EMSCRIPTEN__)
++#if defined(__EMSCRIPTEN__)
++	if (ActiveSettings::DumpRecompilerFunctionsEnabled())
++	{
++		std::error_code ec;
++		fs::create_directories(ActiveSettings::GetUserDataPath("dump/recompiler"), ec);
++		FileStream* fs = FileStream::createFile2(ActiveSettings::GetUserDataPath(fmt::format("dump/recompiler/ppc_{:08x}.txt", ppcRecFunc->ppcAddress)));
++		if (fs)
++		{
++			std::string info = fmt::format("ppcAddress=0x{:08x} ppcSize=0x{:x} wasmSlot={} wasmBodyBytes={}\n",
++				ppcRecFunc->ppcAddress, ppcRecFunc->ppcSize, (uint32)(uintptr_t)ppcRecFunc->x86Code, ppcRecFunc->x86Size);
++			fs->writeData(info.data(), (sint32)info.size());
++			delete fs;
++		}
++	}
++#else
  	if (ActiveSettings::DumpRecompilerFunctionsEnabled())
  	{
  		FileStream* fs = FileStream::createFile2(ActiveSettings::GetUserDataPath(fmt::format("dump/recompiler/ppc_{:08x}.bin", ppcRecFunc->ppcAddress)));
-@@ -258,6 +290,7 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
+@@ -258,6 +314,7 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
  			delete fs;
  		}
  	}
@@ -5513,7 +5813,7 @@ index 3851700..d0a0a05 100644
  
  	// collect list of PPC-->x64 entry points
  	entryPointsOut.clear();
-@@ -286,8 +319,786 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
+@@ -286,8 +343,786 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
  	return ppcRecFunc;
  }
  
@@ -6300,7 +6600,7 @@ index 3851700..d0a0a05 100644
  	IMLRegisterAllocatorParameters raParam;
  
  	for (auto& it : ppcImlGenContext.mappedRegs)
-@@ -337,9 +1148,28 @@ void PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext_t& ppcImlGenCont
+@@ -337,9 +1172,28 @@ void PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext_t& ppcImlGenCont
  	auto& fprPhysPool = raParam.GetPhysRegPool(IMLRegFormat::F64);
  	for (auto i = IMLArchAArch64::PHYSREG_FPR_BASE; i < IMLArchAArch64::PHYSREG_FPR_BASE + IMLArchAArch64::PHYSREG_FPR_COUNT; i++)
  		fprPhysPool.SetAvailable(i);
@@ -6329,7 +6629,7 @@ index 3851700..d0a0a05 100644
  }
  
  bool PPCRecompiler_ApplyIMLPasses(ppcImlGenContext_t& ppcImlGenContext)
-@@ -454,6 +1284,353 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
+@@ -454,6 +1308,353 @@ void PPCRecompiler_recompileAtAddress(uint32 address)
  	PPCRecompiler_makeRecompiledFunctionActive(address, range, func, functionEntryPoints);
  }
  
@@ -6683,7 +6983,7 @@ index 3851700..d0a0a05 100644
  void PPCRecompiler_thread()
  {
  	SetThreadName("PPCRecompiler");
-@@ -461,6 +1638,24 @@ void PPCRecompiler_thread()
+@@ -461,6 +1662,24 @@ void PPCRecompiler_thread()
  	return;
  #endif
  
@@ -6708,7 +7008,7 @@ index 3851700..d0a0a05 100644
  	while (true)
  	{
          if(s_ppcRecompilerState.workerThreadStopSignal)
-@@ -470,6 +1665,7 @@ void PPCRecompiler_thread()
+@@ -470,6 +1689,7 @@ void PPCRecompiler_thread()
  		// 1) take address from queue
  		// 2) check if address is still marked as visited
  		// 3) if yes -> calculate size, gather all entry points, recompile and update jump table
@@ -6716,7 +7016,7 @@ index 3851700..d0a0a05 100644
  		while (true)
  		{
  			s_ppcRecompilerState.recompilerSpinlock.lock();
-@@ -491,9 +1687,174 @@ void PPCRecompiler_thread()
+@@ -491,9 +1711,174 @@ void PPCRecompiler_thread()
  			s_ppcRecompilerState.recompilerSpinlock.unlock();
  
  			PPCRecompiler_recompileAtAddress(enterAddress);
@@ -6891,7 +7191,7 @@ index 3851700..d0a0a05 100644
  	}
  }
  
-@@ -571,7 +1932,11 @@ extern "C" DLLEXPORT uintptr_t* PPCRecompiler_getJumpTableBase()
+@@ -571,7 +1956,11 @@ extern "C" DLLEXPORT uintptr_t* PPCRecompiler_getJumpTableBase()
  {
  	if (ppcRecompilerInstanceData == nullptr)
  		return nullptr;
@@ -6903,15 +7203,18 @@ index 3851700..d0a0a05 100644
  }
  
  void PPCRecompiler_deleteFunction(PPCRecFunction_t* func)
-@@ -611,6 +1976,7 @@ void PPCRecompiler_invalidateRange(uint32 startAddr, uint32 endAddr)
+@@ -611,6 +2000,10 @@ void PPCRecompiler_invalidateRange(uint32 startAddr, uint32 endAddr)
  		PPCRecompiler_deleteFunction(rFunc);
  	// add entry to invalidation queue, this is used to invalidate functions for which recompilation has already started
  	s_ppcRecompilerState.invalidationRanges.emplace_back(startAddr, endAddr-startAddr);
 +	s_ppcRecompilerState.invalidationSeq.fetch_add(1, std::memory_order_release);
++#if defined(__EMSCRIPTEN__)
++	PPCRecompilerWasm_invalidateRange(startAddr, endAddr);
++#endif
  
  	s_ppcRecompilerState.recompilerSpinlock.unlock();
  }
-@@ -673,6 +2039,13 @@ void PPCRecompiler_init()
+@@ -673,6 +2066,13 @@ void PPCRecompiler_init()
  		cemuLog_log(LogType::Force, "Using singlecore interpreter");
  		return;
  	}
@@ -6925,7 +7228,7 @@ index 3851700..d0a0a05 100644
  	if (LaunchSettings::ForceInterpreter() || LaunchSettings::ForceMultiCoreInterpreter())
  	{
  		cemuLog_log(LogType::Force, "Recompiler disabled. Command line --force-interpreter or force-multicore-interpreter was passed");
-@@ -690,6 +2063,8 @@ void PPCRecompiler_init()
+@@ -690,6 +2090,8 @@ void PPCRecompiler_init()
  	PPCRecompilerX64Gen_generateRecompilerInterfaceFunctions();
  #elif defined(__aarch64__)
  	PPCRecompilerAArch64Gen_generateRecompilerInterfaceFunctions();
@@ -6934,8 +7237,31 @@ index 3851700..d0a0a05 100644
  #endif
      PPCRecompiler_allocateRange(0, 0x1000); // the first entry is used for fallback to interpreter
      PPCRecompiler_allocateRange(mmuRange_TRAMPOLINE_AREA.getBase(), mmuRange_TRAMPOLINE_AREA.getSize());
+@@ -720,6 +2122,14 @@ void PPCRecompiler_Shutdown()
+     // clean range store
+     s_ppcRecompilerState.functionStorage.clear();
+     // clean up memory
++#if defined(__EMSCRIPTEN__)
++    if (ppcRecompilerInstanceData)
++        ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable.FreeAll();
++    PPCRecompilerWasm_shutdown();
++    uint32 numBlocks = PPCRecompiler_GetNumAddressSpaceBlocks();
++    for(uint32 i=0; i<numBlocks; i++)
++        ppcRecompiler_reservedBlockMask[i] = false;
++#else
+     uint32 numBlocks = PPCRecompiler_GetNumAddressSpaceBlocks();
+     for(uint32 i=0; i<numBlocks; i++)
+     {
+@@ -731,6 +2141,7 @@ void PPCRecompiler_Shutdown()
+         // mark as unmapped
+         ppcRecompiler_reservedBlockMask[i] = false;
+     }
++#endif
+ 	s_ppcRecompilerState.recompilerEnableCount = 0;
+ 	s_ppcRecompilerState.initialized = false;
+ }
 diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h
-index 2460e8b..67020a0 100644
+index 2460e8b..0674a57 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h
 +++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.h
 @@ -62,6 +62,9 @@ struct ppcImlGenContext_t
@@ -6948,7 +7274,7 @@ index 2460e8b..67020a0 100644
  	// analysis info
  	struct  
  	{
-@@ -125,9 +128,39 @@ struct ppcImlGenContext_t
+@@ -125,9 +128,40 @@ struct ppcImlGenContext_t
  
  typedef void ATTR_MS_ABI (*PPCREC_JUMP_ENTRY)();
  
@@ -6976,6 +7302,7 @@ index 2460e8b..67020a0 100644
 +		return p[idx & ((1u << kBlockShift) - 1)];
 +	}
 +	PPCREC_JUMP_ENTRY* AllocBlock(size_t b);
++	void FreeAll();
 +};
 +#endif
 +
@@ -9972,6 +10299,61 @@ index a25e771..a996594 100644
  	s_shaderStateCacheCleanupIndex = 0;
 +	s_shaderStateMru.valid = false;
  }
+diff --git a/src/Cafe/HW/Latte/Core/LatteShaderCache.cpp b/src/Cafe/HW/Latte/Core/LatteShaderCache.cpp
+index ab2898b..ec84648 100644
+--- a/src/Cafe/HW/Latte/Core/LatteShaderCache.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteShaderCache.cpp
+@@ -214,7 +214,14 @@ class BootSoundPlayer
+ 
+ 		try
+ 		{
++#if defined(__EMSCRIPTEN__)
++			extern std::unique_ptr<IAudioAPI> WebAudio_CreateDevice(int slot, sint32 samplerate, sint32 channels, sint32 samplesPerBlock, sint32 bitsPerSample);
++			bootSndAudioDev = WebAudio_CreateDevice(3, sampleRate, nChannels, samplesPerBlock, bitsPerSample);
++			if (bootSndAudioDev)
++				bootSndAudioDev->SetVolume(GetConfig().tv_volume);
++#else
+ 			bootSndAudioDev = IAudioAPI::CreateDeviceFromConfig(IAudioAPI::AudioType::TV, sampleRate, nChannels, samplesPerBlock, bitsPerSample);
++#endif
+ 			if(!bootSndAudioDev)
+ 				return;
+ 		}
+@@ -534,6 +541,9 @@ void LatteShaderCache_Load()
+ 
+ void LatteShaderCache_ShowProgress(const std::function <bool(void)>& loadUpdateFunc, bool isPipelines)
+ {
++#ifdef __EMSCRIPTEN__
++	extern void WebUI_NotifyBootProgress(const char* stageUtf8, int cur, int total);
++#endif
+ 	const auto kPopupFlags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_AlwaysAutoResize;
+ 	const auto textColor = 0xFF888888;
+ 
+@@ -552,6 +562,15 @@ void LatteShaderCache_ShowProgress(const std::function <bool(void)>& loadUpdateF
+ 		if ((tick_cached() - lastFrameUpdate) < std::chrono::milliseconds(1000 / 20)) // -> aim for 20 FPS
+ 			continue;
+ 
++#ifdef __EMSCRIPTEN__
++		{
++			int cur = isPipelines ? (int)g_shaderCacheLoaderState.loadedPipelines : (int)g_shaderCacheLoaderState.loadedShaderFiles;
++			int tot = isPipelines ? (int)g_shaderCacheLoaderState.pipelineFileCount : (int)g_shaderCacheLoaderState.shaderFileCount;
++			const char* label = isPipelines ? "Loading cached pipelines..." : (shaderCacheScreenStats.compiledShaderCount >= 3 ? "Compiling cached shaders..." : "Loading cached shaders...");
++			WebUI_NotifyBootProgress(label, cur, tot);
++		}
++#endif
++
+ 		int w, h;
+ 		WindowSystem::GetWindowPhysSize(w, h);
+ 		const Vector2f window_size{ (float)w,(float)h };
+@@ -661,6 +680,9 @@ void LatteShaderCache_ShowProgress(const std::function <bool(void)>& loadUpdateF
+ 		// finish frame
+ 		g_renderer->SwapBuffers(true, true);
+ 	}
++#ifdef __EMSCRIPTEN__
++	WebUI_NotifyBootProgress("", 0, 0);
++#endif
+ }
+ 
+ void LatteShaderCache_LoadPipelineCache(uint64 cacheTitleId)
 diff --git a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h b/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
 index f817f75..33427f7 100644
 --- a/src/Cafe/HW/Latte/Core/LatteSurfaceCopy.h
@@ -10762,6 +11144,50 @@ index e2c4c4d..4cdd5e3 100644
  			LatteDecompiler_emitGLSLShader(shaderContext, shaderContext->shader);
  #endif
  		}
+diff --git a/src/Cafe/HW/Latte/Renderer/RendererOuputShader.cpp b/src/Cafe/HW/Latte/Renderer/RendererOuputShader.cpp
+index a43b7ee..669dff6 100644
+--- a/src/Cafe/HW/Latte/Renderer/RendererOuputShader.cpp
++++ b/src/Cafe/HW/Latte/Renderer/RendererOuputShader.cpp
+@@ -446,10 +446,17 @@ layout(binding = 0) uniform sampler2D textureSrc;
+ layout(location = 0) out vec4 colorOut0;
+ 
+ #ifdef VULKAN
+-layout (binding = 1, std140)
++layout (set = 0, binding = 1, std140)
++uniform parameters {
++vec2 textureSrcResolution;
++vec2 nativeResolution;
++vec2 outputResolution;
++uint applySRGBEncoding;
++float targetGamma;
++float displayGamma;
++};
+ #else
+ layout (binding = 0, std140)
+-#endif
+ uniform parameters {
+ uniform vec2 textureSrcResolution;
+ uniform vec2 nativeResolution;
+@@ -458,6 +465,7 @@ uniform bool applySRGBEncoding;
+ uniform float targetGamma;
+ uniform float displayGamma;
+ };
++#endif
+ 
+ float sRGBEncode(float linear)
+ {
+@@ -478,7 +486,11 @@ void outputShader();
+ void main()
+ {
+ 	outputShader(); // sets colorOut0
++#ifdef VULKAN
++	if(applySRGBEncoding != 0u)
++#else
+ 	if(applySRGBEncoding)
++#endif
+ 		colorOut0 = vec4(sRGBEncode(colorOut0.rgb), 1.0f);
+ 
+ 	if (displayGamma > 0.0f)
 diff --git a/src/Cafe/HW/MMU/MMU.cpp b/src/Cafe/HW/MMU/MMU.cpp
 index b9baf17..17d5d56 100644
 --- a/src/Cafe/HW/MMU/MMU.cpp
@@ -10865,6 +11291,53 @@ index 56fc34e..a988e40 100644
 +#else
  #define MMU_IsInPPCMemorySpace(__ptr) ((const uint8*)(__ptr) >= memory_base && (const uint8*)(__ptr) < (memory_base + 0x100000000))
 +#endif
+diff --git a/src/Cafe/IOSU/legacy/iosu_fpd.cpp b/src/Cafe/IOSU/legacy/iosu_fpd.cpp
+index 754b6c2..7f4b2a0 100644
+--- a/src/Cafe/IOSU/legacy/iosu_fpd.cpp
++++ b/src/Cafe/IOSU/legacy/iosu_fpd.cpp
+@@ -16,6 +16,10 @@
+ std::mutex g_friend_notification_mutex;
+ std::vector< std::pair<std::string, int> > g_friend_notifications;
+ 
++#ifdef CEMU_WEB
++extern void WebUI_PushNotification(const char* textUtf8, int durationMs);
++#endif
++
+ namespace iosu
+ {
+ 	namespace fpd
+@@ -93,8 +97,17 @@ namespace iosu
+ 			if(type == NexFriends::NOTIFICATION_TYPE::NOTIFICATION_TYPE_ONLINE)
+ 			{
+ 				g_friend_notifications.emplace_back("Connected to friend service", 5000);
++#ifdef CEMU_WEB
++				WebUI_PushNotification("Connected to friend service", 5000);
++#endif
+ 				if(g_fpd.nexFriendSession && g_fpd.nexFriendSession->getPendingFriendRequestCount() > 0)
+-					g_friend_notifications.emplace_back(fmt::format("You have {} pending friend request(s)", g_fpd.nexFriendSession->getPendingFriendRequestCount()), 5000);
++				{
++					std::string reqMsg = fmt::format("You have {} pending friend request(s)", g_fpd.nexFriendSession->getPendingFriendRequestCount());
++					g_friend_notifications.emplace_back(reqMsg, 5000);
++#ifdef CEMU_WEB
++					WebUI_PushNotification(reqMsg.c_str(), 5000);
++#endif
++				}
+ 			}
+ 			else
+ 			{
+@@ -122,7 +135,11 @@ namespace iosu
+ 						if (!tmp.empty())
+ 							name = tmp;
+ 					}
+-					g_friend_notifications.emplace_back(fmt::format(fmt::runtime(msg_format), name), 5000);
++					std::string fullMsg = fmt::format(fmt::runtime(msg_format), name);
++					g_friend_notifications.emplace_back(fullMsg, 5000);
++#ifdef CEMU_WEB
++					WebUI_PushNotification(fullMsg.c_str(), 5000);
++#endif
+ 				}
+ 			}
+ 		}
 diff --git a/src/Cafe/OS/RPL/rpl.cpp b/src/Cafe/OS/RPL/rpl.cpp
 index 19df085..3e802be 100644
 --- a/src/Cafe/OS/RPL/rpl.cpp
@@ -13266,10 +13739,10 @@ index f4933a6..a1b4b8c 100644
  		// cpu copies have to be finished by the time GX2CopySurface returns
  		// since we delegate the copy to the Latte thread, we have to wait for it to finish here
 diff --git a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
-index af00c8e..68f671d 100644
+index af00c8e..552b17a 100644
 --- a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
 +++ b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
-@@ -1,6 +1,124 @@
+@@ -1,6 +1,127 @@
  #include "H264DecInternal.h"
  #include "util/highresolutiontimer/HighResolutionTimer.h"
  
@@ -13284,7 +13757,10 @@ index af00c8e..68f671d 100644
 +		var sab = new SharedArrayBuffer(8 * 1024 * 1024);
 +		var ctrl = new Int32Array(sab, 0, 32);
 +		ctrl.fill(0);
-+		var worker = new Worker('/h264_webcodecs_worker.js');
++		var base = (typeof globalThis.__cemuBaseUrl === 'string' && globalThis.__cemuBaseUrl) ? globalThis.__cemuBaseUrl : '';
++		while (base.length > 0 && base.charAt(base.length - 1) === '/') base = base.slice(0, -1);
++		var workerUrl = base + '/h264_webcodecs_worker.js';
++		var worker = new Worker(workerUrl);
 +		worker.postMessage({ type: 'init', sab: sab });
 +		var map = globalThis.__cemuH264WC || (globalThis.__cemuH264WC = Object.create(null));
 +		var id = (globalThis.__cemuH264WCNext = (globalThis.__cemuH264WCNext || 0) + 1);
@@ -13394,12 +13870,12 @@ index af00c8e..68f671d 100644
  extern "C"
  {
  #include "../dependencies/ih264d/common/ih264_typedefs.h"
-@@ -87,6 +205,16 @@ namespace H264
+@@ -87,6 +208,16 @@ namespace H264
  
  			m_numDecodedFrames = 0;
  			m_hasBufferSizeInfo = false;
 +#ifdef CEMU_WEB
-+			m_wcDisabled = !isBufferedMode || (getenv("CEMU_WEB_NO_WEBCODECS") != nullptr);
++			m_wcDisabled = (getenv("CEMU_WEB_NO_WEBCODECS") != nullptr);
 +			m_wcConfigured = false;
 +			m_wcEmittedAny = false;
 +			m_wcInFlight = 0;
@@ -13411,7 +13887,7 @@ index af00c8e..68f671d 100644
  		}
  
  		void Destroy()
-@@ -138,6 +266,10 @@ namespace H264
+@@ -138,6 +269,10 @@ namespace H264
  		// called from async worker thread
  		void Decode(DecodedSlice& decodedSlice)
  		{
@@ -13422,7 +13898,7 @@ index af00c8e..68f671d 100644
  			if (!m_hasBufferSizeInfo)
  			{
  				uint32 numByteConsumed = 0;
-@@ -257,6 +389,16 @@ namespace H264
+@@ -257,6 +392,16 @@ namespace H264
  
  		void Flush()
  		{
@@ -13439,7 +13915,7 @@ index af00c8e..68f671d 100644
  			auto releaseDisplayFrame = [this](uint32 displayBufferId)
  			{
  				ivd_rel_display_frame_ip_t s_video_rel_disp_ip{ 0 };
-@@ -504,8 +646,244 @@ namespace H264
+@@ -504,8 +649,249 @@ namespace H264
  					Decode(decodedSlice);
  				}
  			}
@@ -13522,8 +13998,8 @@ index af00c8e..68f671d 100644
 +					break;
 +				PushWebCodecsNV12Frame((uint32)meta[0], (uint32)meta[1], (uint32)meta[2], m_wcFrameScratch.data(), (uint32)got);
 +			}
- 		}
- 
++		}
++
 +		bool TryDecodeWebCodecs(DecodedSlice& decodedSlice)
 +		{
 +			const uint8* data = decodedSlice.dataToDecode.m_data;
@@ -13557,6 +14033,7 @@ index af00c8e..68f671d 100644
 +					i++;
 +				}
 +			}
++			bool spsChanged = false;
 +			for (const auto& nr : nals)
 +			{
 +				const uint32 bodyStart = nr.start + nr.scLen;
@@ -13566,7 +14043,12 @@ index af00c8e..68f671d 100644
 +					char cbuf[16];
 +					snprintf(cbuf, sizeof(cbuf), "avc1.%02X%02X%02X", data[bodyStart + 1], data[bodyStart + 2], data[bodyStart + 3]);
 +					newCodec = cbuf;
-+					m_cachedSps.assign(data + nr.start, data + nr.end);
++					const size_t spsLen = nr.end - nr.start;
++					if (m_cachedSps.size() != spsLen || memcmp(m_cachedSps.data(), data + nr.start, spsLen) != 0)
++					{
++						spsChanged = true;
++						m_cachedSps.assign(data + nr.start, data + nr.end);
++					}
 +				}
 +				else if (nr.type == 8 && bodyStart < nr.end)
 +				{
@@ -13586,7 +14068,7 @@ index af00c8e..68f671d 100644
 +			if (!hasSlice)
 +				return false;
 +
-+			const bool needReconfig = !m_wcConfigured || (!newCodec.empty() && newCodec != m_wcCodecStr);
++			const bool needReconfig = !m_wcConfigured || (!newCodec.empty() && newCodec != m_wcCodecStr) || (m_wcConfigured && spsChanged);
 +			if (needReconfig)
 +			{
 +				if (newCodec.empty() && m_wcCodecStr.empty())
@@ -13641,33 +14123,32 @@ index af00c8e..68f671d 100644
 +
 +			const uint32 sliceIndex = (uint32)std::distance(m_decodedSliceArray.data(), &decodedSlice);
 +			m_wcInFlight++;
-+			const int waitForFrame = (m_wcInFlight > 5) ? 1 : 0;
++			const int waitForFrame = (!m_isBufferedMode || m_wcInFlight > 5) ? 1 : 0;
 +			int qLen = webcodecs_h264_decode(m_wcHandle, sendPtr, sendLen, sliceIndex, isKey ? 1 : 0, waitForFrame);
 +			if (qLen < 0)
 +			{
 +				m_wcInFlight = 0;
++				printf("[H264] WebCodecs decode failed (emittedAny=%d), falling back to ih264d\n", (int)m_wcEmittedAny);
++				webcodecs_h264_destroy(m_wcHandle);
++				m_wcHandle = 0;
++				m_wcConfigured = false;
++				m_wcDisabled = true;
 +				if (!m_wcEmittedAny)
 +				{
-+					printf("[H264] WebCodecs decode failed before first frame, replaying %zu slices on ih264d\n", m_wcReplayQueue.size());
-+					webcodecs_h264_destroy(m_wcHandle);
-+					m_wcHandle = 0;
-+					m_wcConfigured = false;
-+					m_wcDisabled = true;
 +					std::vector<uint32> replay = std::move(m_wcReplayQueue);
 +					m_wcReplayQueue.clear();
 +					for (uint32 idx : replay)
 +						Decode(m_decodedSliceArray[idx]);
-+					return false;
 +				}
-+				return true;
++				return false;
 +			}
 +			if (!m_wcEmittedAny)
 +				m_wcReplayQueue.push_back(sliceIndex);
 +			if (qLen > 0)
 +				DrainWebCodecsFrames();
 +			return true;
-+		}
-+
+ 		}
+ 
 +		int m_wcHandle{ 0 };
 +		bool m_wcDisabled{ false };
 +		bool m_wcConfigured{ false };
@@ -13685,7 +14166,7 @@ index af00c8e..68f671d 100644
  		bool m_hasBufferSizeInfo{ false };
  		bool m_isBufferedMode{ false };
 diff --git a/src/Cafe/OS/libs/mic/mic.cpp b/src/Cafe/OS/libs/mic/mic.cpp
-index 2e7cbed..c18dd7d 100644
+index 2e7cbed..8d194f3 100644
 --- a/src/Cafe/OS/libs/mic/mic.cpp
 +++ b/src/Cafe/OS/libs/mic/mic.cpp
 @@ -3,6 +3,11 @@
@@ -13745,6 +14226,34 @@ index 2e7cbed..c18dd7d 100644
  		{
  			for(sint32 i=0; i<micSampleCount; i++)
  			{
+@@ -469,6 +492,9 @@ namespace mic
+ 		{
+ 			std::unique_lock lock(g_audioInputMutex);
+ 			mic_updateDevicePlayState(false);
++#if defined(__EMSCRIPTEN__)
++			WebMic_SetRequested(false);
++#endif
+ 		}
+ 
+ 		void RPLMapped() override
+diff --git a/src/Cafe/OS/libs/nn_ac/nn_ac.cpp b/src/Cafe/OS/libs/nn_ac/nn_ac.cpp
+index fcc712d..cc9b9f4 100644
+--- a/src/Cafe/OS/libs/nn_ac/nn_ac.cpp
++++ b/src/Cafe/OS/libs/nn_ac/nn_ac.cpp
+@@ -87,11 +87,12 @@ void _GetLocalIPAndSubnetMask(uint32& localIp, uint32& subnetMask)
+ #elif BOOST_OS_LINUX
+ void _GetLocalIPAndSubnetMask(uint32& localIp, uint32& subnetMask)
+ {
+-	struct ifaddrs *ifaddr;
++	struct ifaddrs *ifaddr = nullptr;
+ 	if (getifaddrs(&ifaddr) == -1)
+ 	{
+ 		cemuLog_log(LogType::Force, "Failed to acquire local IP and subnet mask");
+ 		_GetLocalIPAndSubnetMaskFallback(localIp, subnetMask);
++		return;
+ 	}
+ 	stdx::scope_exit _ifa([&]{ freeifaddrs(ifaddr); });
+ 
 diff --git a/src/Cafe/OS/libs/snd_core/ax_mix.cpp b/src/Cafe/OS/libs/snd_core/ax_mix.cpp
 index 487eed7..028bd47 100644
 --- a/src/Cafe/OS/libs/snd_core/ax_mix.cpp
@@ -14258,7 +14767,7 @@ index b07d61b..0023af5 100644
  {
  #if BOOST_OS_WINDOWS
 diff --git a/src/audio/IAudioAPI.cpp b/src/audio/IAudioAPI.cpp
-index dc266ee..ca81b54 100644
+index dc266ee..fca7424 100644
 --- a/src/audio/IAudioAPI.cpp
 +++ b/src/audio/IAudioAPI.cpp
 @@ -10,6 +10,9 @@
@@ -14271,27 +14780,57 @@ index dc266ee..ca81b54 100644
  std::shared_mutex g_audioMutex;
  AudioAPIPtr g_tvAudio;
  AudioAPIPtr g_padAudio;
-@@ -106,6 +109,15 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
+@@ -37,6 +40,9 @@ void IAudioAPI::PrintLogging()
+ 	}
+ 
+ 	cemuLog_log(LogType::Force, "Cubeb: {}", s_availableApis[Cubeb] ? "available" : "not supported");
++#if defined(__EMSCRIPTEN__)
++	cemuLog_log(LogType::Force, "WebAudio: available");
++#endif
+ }
+ 
+ void IAudioAPI::InitWFX(sint32 samplerate, sint32 channels, sint32 bits_per_sample)
+@@ -106,6 +112,24 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
  
  AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
  {
 +#if defined(__EMSCRIPTEN__)
-+	// web: TV (slot 0) and GamePad speaker (slot 1) both route to WebAudio AudioWorklet rings
-+	if (type != TV && type != Gamepad)
++	// web: TV (slot 0), GamePad speaker (slot 1), Portal speaker (slot 2)
++	int webSlot = -1;
++	if (type == TV) webSlot = 0;
++	else if (type == Gamepad) webSlot = 1;
++	else if (type == Portal) webSlot = 2;
++	if (webSlot < 0)
 +		return {};
-+	auto webDev = WebAudio_CreateDevice(type == Gamepad ? 1 : 0, rate, channels, samples_per_block, bits_per_sample);
++	auto webDev = WebAudio_CreateDevice(webSlot, rate, channels, samples_per_block, bits_per_sample);
 +	if (webDev)
-+		webDev->SetVolume(GetVolumeFromType(type));
++	{
++		sint32 vol = GetVolumeFromType(type);
++		webDev->SetVolume(vol);
++		if (type == Gamepad)
++			g_padVolume = vol;
++	}
 +	return webDev;
 +#endif
  	AudioAPIPtr audioAPIDev;
  
  	auto& config = GetConfig();
 diff --git a/src/config/ActiveSettings.cpp b/src/config/ActiveSettings.cpp
-index 2e8e155..01126fb 100644
+index 2e8e155..edd7fbd 100644
 --- a/src/config/ActiveSettings.cpp
 +++ b/src/config/ActiveSettings.cpp
-@@ -127,6 +127,10 @@ GraphicAPI ActiveSettings::GetGraphicsAPI()
+@@ -67,6 +67,10 @@ bool ActiveSettings::DisplayDRCEnabled()
+ CPUMode ActiveSettings::GetCPUMode()
+ {
+ 	auto mode = g_current_game_profile->GetCPUMode().value_or(CPUMode::Auto);
++#if defined(__EMSCRIPTEN__)
++	if (mode == CPUMode::Auto && GetConfig().cpu_mode != CPUMode::Auto)
++		mode = GetConfig().cpu_mode;
++#endif
+ 
+ 	if (mode == CPUMode::Auto)
+ 	{
+@@ -127,6 +131,10 @@ GraphicAPI ActiveSettings::GetGraphicsAPI()
  	if (api == kOpenGL)
  		return api;
  	fallbackAPI = fallbackAPI.value_or(kOpenGL);
@@ -14315,6 +14854,24 @@ index 48c396f..4064749 100644
  #endif
  
  enum AudioChannels
+diff --git a/src/input/InputManager.cpp b/src/input/InputManager.cpp
+index 98b24f7..76eac9a 100644
+--- a/src/input/InputManager.cpp
++++ b/src/input/InputManager.cpp
+@@ -55,8 +55,13 @@ InputManager::InputManager()
+ 	create_provider<DirectInputControllerProvider>();
+ #endif
+ #if HAS_DSU
++#if defined(__EMSCRIPTEN__)
++	if (const char* dsuEnv = getenv("CEMU_WEB_DSU_ENABLE"); dsuEnv && atoi(dsuEnv) != 0)
++		create_provider<DSUControllerProvider>();
++#else
+ 	create_provider<DSUControllerProvider>();
+ #endif
++#endif
+ #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+ 	create_provider<GameCubeControllerProvider>();
+ #endif
 diff --git a/src/input/api/Controller.cpp b/src/input/api/Controller.cpp
 index 92264e1..4f336ca 100644
 --- a/src/input/api/Controller.cpp
@@ -14382,7 +14939,7 @@ index a791c5f..a5ee26f 100644
  		motionSample.getVPADAccelerometer(&acc[0]);
  		//const auto& acc = motionSample.getVPADAccelerometer();
 diff --git a/src/input/emulated/WPADController.cpp b/src/input/emulated/WPADController.cpp
-index 2eae0f8..08dbb6c 100644
+index 2eae0f8..b4a11ce 100644
 --- a/src/input/emulated/WPADController.cpp
 +++ b/src/input/emulated/WPADController.cpp
 @@ -256,9 +256,26 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
@@ -14390,7 +14947,7 @@ index 2eae0f8..08dbb6c 100644
  	}
  
 +#ifdef CEMU_WEB
-+	extern bool WebMotion_GetSample(MotionSample& outSample);
++	extern bool WebMotion_GetSampleForPlayer(size_t player, MotionSample& outSample);
 +	MotionSample motion_sample;
 +	bool hasNativeMotion = false;
 +	if (has_motion())
@@ -14398,7 +14955,7 @@ index 2eae0f8..08dbb6c 100644
 +		motion_sample = get_motion_data();
 +		hasNativeMotion = true;
 +	}
-+	else if (WebMotion_GetSample(motion_sample))
++	else if (WebMotion_GetSampleForPlayer(m_player_index, motion_sample))
 +	{
 +		hasNativeMotion = true;
 +	}
@@ -14412,6 +14969,99 @@ index 2eae0f8..08dbb6c 100644
  
  		glm::vec3 acc;
  		motion_sample.getAccelerometer(&acc[0]);
+@@ -310,6 +327,43 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
+ 		}
+ 	}
+ 	auto visibility = GetPositionVisibility();
++#ifdef CEMU_WEB
++	extern bool WebWpad_GetIR(size_t player, float& x, float& y, float& prevX, float& prevY);
++	float webIrX = 0.0f, webIrY = 0.0f, webPrevIrX = 0.0f, webPrevIrY = 0.0f;
++	if (has_position() && visibility != PositionVisibility::NONE)
++	{
++		if (visibility == PositionVisibility::FULL)
++			status.dpd_valid_fg = 2;
++		else
++			status.dpd_valid_fg = -1;
++
++		const auto position = get_position();
++
++		const auto pos = (position * 2.0f) - 1.0f;
++		status.pos.x = pos.x;
++		status.pos.y = pos.y;
++
++		const auto delta = position - get_prev_position();
++		status.vec.x = delta.x;
++		status.vec.y = delta.y;
++		status.speed = glm::length(delta);
++	}
++	else if (WebWpad_GetIR(m_player_index, webIrX, webIrY, webPrevIrX, webPrevIrY))
++	{
++		status.dpd_valid_fg = 2;
++		glm::vec2 position{ webIrX, webIrY };
++		glm::vec2 prevPosition{ webPrevIrX, webPrevIrY };
++		const auto pos = (position * 2.0f) - 1.0f;
++		status.pos.x = pos.x;
++		status.pos.y = pos.y;
++		const auto delta = position - prevPosition;
++		status.vec.x = delta.x;
++		status.vec.y = delta.y;
++		status.speed = glm::length(delta);
++	}
++	else
++		status.dpd_valid_fg = 0;
++#else
+ 	if (has_position() && visibility != PositionVisibility::NONE)
+ 	{
+ 		if (visibility == PositionVisibility::FULL)
+@@ -330,6 +384,7 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
+ 	}
+ 	else
+ 		status.dpd_valid_fg = 0;
++#endif
+ 
+ 	switch (type())
+ 	{
+@@ -337,6 +392,32 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
+ 		status.ex_status.fs.stick.x = axis.x;
+ 		status.ex_status.fs.stick.y = axis.y;
+ 
++#ifdef CEMU_WEB
++		{
++			extern bool WebMotion_GetSecondSample(size_t player, MotionSample& outSample);
++			MotionSample secondSample;
++			bool hasSec = false;
++			if (has_second_motion())
++			{
++				secondSample = get_second_motion_data();
++				hasSec = true;
++			}
++			else if (WebMotion_GetSecondSample(m_player_index, secondSample))
++			{
++				hasSec = true;
++			}
++			if (hasSec)
++			{
++				glm::vec3 acc;
++				secondSample.getAccelerometer(&acc[0]);
++				status.ex_status.fs.acc.x = acc.x;
++				status.ex_status.fs.acc.y = acc.y;
++				status.ex_status.fs.acc.z = acc.z;
++				status.ex_status.fs.accValue = secondSample.getVPADAccMagnitude();
++				status.ex_status.fs.accSpeed = secondSample.getVPADAccAcceleration();
++			}
++		}
++#else
+ 		if(has_second_motion())
+ 		{
+ 			auto motion_sample = get_second_motion_data();
+@@ -350,6 +431,7 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
+ 			status.ex_status.fs.accValue = motion_sample.getVPADAccMagnitude();
+ 			status.ex_status.fs.accSpeed = motion_sample.getVPADAccAcceleration();
+ 		}
++#endif
+ 
+ 		break;
+ 	case Pro:
 diff --git a/src/util/Fiber/Fiber.h b/src/util/Fiber/Fiber.h
 index c72c62f..e1d1bcf 100644
 --- a/src/util/Fiber/Fiber.h

@@ -109,6 +109,56 @@ async function main() {
   console.log(`[build_netlify] Copying web/shell -> dist/`);
   copyShellFiles(SHELL_DIR, DIST_DIR);
 
+  // Bundle Cemu's 236 official default gameProfiles + 4 sharedFonts (from local Cemu/ or GitHub Release on CI)
+  const DIST_ASSETS_DIR = path.join(DIST_DIR, "assets");
+  fs.mkdirSync(DIST_ASSETS_DIR, { recursive: true });
+  const defaultProfilesSrc = path.join(ROOT, "Cemu", "bin", "gameProfiles", "default");
+  const outJson = path.join(DIST_ASSETS_DIR, "default-game-profiles.json");
+  if (fs.existsSync(defaultProfilesSrc)) {
+    const files = {};
+    for (const ent of fs.readdirSync(defaultProfilesSrc, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.toLowerCase().endsWith(".ini")) {
+        files[ent.name] = fs.readFileSync(path.join(defaultProfilesSrc, ent.name), "utf8");
+      }
+    }
+    const payload = JSON.stringify({ version: "cemu-2.6", count: Object.keys(files).length, files });
+    fs.writeFileSync(outJson, payload, "utf8");
+    console.log(`  + assets/default-game-profiles.json (${Object.keys(files).length} profiles, ${(payload.length / 1024).toFixed(1)} KiB)`);
+  } else if (!USE_LOCAL) {
+    try {
+      const sz = await downloadFromGitHubRelease("default-game-profiles.json", outJson);
+      console.log(`  + assets/default-game-profiles.json from release (${(sz / 1024).toFixed(1)} KiB)`);
+    } catch (err) {
+      console.warn(`[build_netlify] WARN: skipped default-game-profiles.json (${err.message})`);
+    }
+  }
+  const sharedFontsSrc = path.join(ROOT, "Cemu", "bin", "resources", "sharedFonts");
+  const fontsDst = path.join(DIST_ASSETS_DIR, "sharedFonts");
+  fs.mkdirSync(fontsDst, { recursive: true });
+  const FONT_FILES = ["CafeStd.ttf", "CafeCn.ttf", "CafeKr.ttf", "CafeTw.ttf"];
+  if (fs.existsSync(sharedFontsSrc)) {
+    for (const ent of fs.readdirSync(sharedFontsSrc, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.toLowerCase().endsWith(".ttf")) {
+        const src = path.join(sharedFontsSrc, ent.name);
+        const dst = path.join(fontsDst, ent.name);
+        fs.copyFileSync(src, dst);
+        const sz = fs.statSync(dst).size;
+        console.log(`  + assets/sharedFonts/${ent.name} (${(sz / 1024 / 1024).toFixed(2)} MiB)`);
+      }
+    }
+  } else if (!USE_LOCAL) {
+    await Promise.all(
+      FONT_FILES.map(async (fname) => {
+        try {
+          const sz = await downloadFromGitHubRelease(fname, path.join(fontsDst, fname));
+          console.log(`  + assets/sharedFonts/${fname} from release (${(sz / 1024 / 1024).toFixed(2)} MiB)`);
+        } catch (err) {
+          console.warn(`[build_netlify] WARN: skipped ${fname} (${err.message})`);
+        }
+      })
+    );
+  }
+
   if (USE_LOCAL) {
     console.log(`[build_netlify] Copying runtime assets from local build-web/`);
     for (const name of RUNTIME_ASSETS) {
@@ -178,6 +228,9 @@ async function main() {
 /build/*.wasm
   Content-Type: application/wasm
   Cache-Control: public, max-age=0, must-revalidate
+
+/assets/*
+  Cache-Control: public, max-age=86400
 `;
   fs.writeFileSync(path.join(DIST_DIR, "_headers"), headersContent, "utf8");
 

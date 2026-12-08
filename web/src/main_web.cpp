@@ -12,6 +12,9 @@
 #include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
+#include "config/NetworkSettings.h"
+#include "Cafe/HW/Espresso/Debugger/GDBStub.h"
+#include "Cafe/HW/MMU/MMU.h"
 #include "input/InputManager.h"
 #include "input/ControllerFactory.h"
 #include "input/emulated/VPADController.h"
@@ -104,9 +107,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_dump_threads() { s_dumpThreadsRequ
 // key per controller button (kWebVirtualKeyBase + playerIdx * kWebVirtualKeyStride + VPAD button id).
 static constexpr uint32 kWebVirtualKeyBase = 0x1000;
 static constexpr uint32 kWebVirtualKeyStride = 0x40;
-static constexpr int kWebMaxPlayers = 4;
+static constexpr int kWebMaxPlayers = 8;
 static constexpr int kWebVpadButtonCount = 28; // VPADController kButtonId_Max
 static std::atomic<float> s_webAnalog[kWebMaxPlayers][kWebVpadButtonCount];
+static std::atomic<int> s_webWiimoteExt[kWebMaxPlayers]{}; // bit0=Nunchuck, bit1=MotionPlus
 
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_key(int keyCode, int down)
 {
@@ -165,6 +169,17 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_mouse_right(int x, int y, int 
 	if (rightDown && !im.m_main_mouse.right_down)
 		im.m_main_mouse.right_down_toggle = true;
 	im.m_main_mouse.right_down = rightDown != 0;
+}
+
+// right-click drag on the Separate GamePad View canvas -> GamePad gyroscope/motion
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_pad_mouse_right(int x, int y, int rightDown)
+{
+	auto& im = InputManager::instance();
+	std::scoped_lock lock(im.m_pad_mouse.m_mutex);
+	im.m_pad_mouse.position = {x, y};
+	if (rightDown && !im.m_pad_mouse.right_down)
+		im.m_pad_mouse.right_down_toggle = true;
+	im.m_pad_mouse.right_down = rightDown != 0;
 }
 
 // scroll wheel while right-click dragging -> GamePad gyro Z-axis roll
@@ -293,6 +308,16 @@ static const char* ControllerTypeXmlName(int typeCode)
 	}
 }
 
+static WPADDeviceType WebWiimoteExtToDeviceType(int extBits)
+{
+	const bool nunchuk = (extBits & 1) != 0;
+	const bool mpls = (extBits & 2) != 0;
+	if (nunchuk && mpls) return kWAPDevMPLSFreeStyle;
+	if (mpls) return kWAPDevMPLS;
+	if (nunchuk) return kWAPDevFreestyle;
+	return kWAPDevCore;
+}
+
 // Runtime controller switch (in-memory, safe from browser main thread; no OPFS I/O)
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_controller(int playerIdx, int typeCode)
 {
@@ -327,6 +352,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_controller(int playerIdx, int 
 	{
 		for (const auto& m : kWiimoteToVpadMap)
 			emulated->set_mapping(m.emulatedId, kb, vkBase + m.vpadKeyOffset);
+		if (auto wm = std::dynamic_pointer_cast<WiimoteController>(emulated))
+			wm->set_device_type(WebWiimoteExtToDeviceType(s_webWiimoteExt[playerIdx].load(std::memory_order_relaxed)));
 	}
 	else
 	{
@@ -335,6 +362,21 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_controller(int playerIdx, int 
 	}
 	InputManager::instance().set_controller(emulated);
 	printf("[Cemu] controller %d -> %s\n", playerIdx, ControllerTypeXmlName(typeCode));
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_wiimote_ext(int playerIdx, int nunchuk, int motionPlus)
+{
+	if (playerIdx < 0 || playerIdx >= kWebMaxPlayers)
+		return;
+	int bits = (nunchuk ? 1 : 0) | (motionPlus ? 2 : 0);
+	s_webWiimoteExt[playerIdx].store(bits, std::memory_order_relaxed);
+	auto ctrl = InputManager::instance().get_controller((size_t)playerIdx);
+	if (auto wm = std::dynamic_pointer_cast<WiimoteController>(ctrl))
+	{
+		wm->set_device_type(WebWiimoteExtToDeviceType(bits));
+		printf("[Cemu] controller %d Wiimote ext -> nunchuk=%d motionPlus=%d (devType=%d)\n",
+			playerIdx, nunchuk ? 1 : 0, motionPlus ? 1 : 0, (int)wm->get_device_type());
+	}
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_controller_type(int isPro)
@@ -391,6 +433,55 @@ extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_log_flags(uint32 lo, uint32 hi
 	cemuLog_setActiveLoggingFlags(flags);
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_advanced_ppc_log(int on)
+{
+	GetConfig().advanced_ppc_logging = (on != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_audio_aux_only(int on)
+{
+	ActiveSettings::EnableAudioOnlyAux(on != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_dump_flags(int mask)
+{
+	ActiveSettings::EnableDumpTextures((mask & 1) != 0);
+	ActiveSettings::EnableDumpShaders((mask & 2) != 0);
+	ActiveSettings::EnableDumpRecompilerFunctions((mask & 4) != 0);
+	ActiveSettings::EnableDumpLibcurlRequests((mask & 8) != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int cemu_web_dump_ram()
+{
+	if (!CafeSystem::IsTitleRunning())
+		return 0;
+	std::error_code ec;
+	fs::path dir = ActiveSettings::GetUserDataPath("dump/ram");
+	fs::create_directories(dir, ec);
+	auto dumpRange = [&](const char* name, uint32 base, uint32 size) {
+		fs::path out = dir / fmt::format("{:016x}_{}.bin", CafeSystem::GetForegroundTitleId(), name);
+		if (FileStream* f = FileStream::createFile2(out))
+		{
+			if (memory_isAddressRangeAccessible(base, size))
+				f->writeData(memory_getPointerFromVirtualOffset(base), (sint32)size);
+			delete f;
+		}
+	};
+	dumpRange("mem1", mmuRange_MEM1.getBase(), mmuRange_MEM1.getSize());
+	dumpRange("mem2", mmuRange_MEM2.getBase(), std::min<uint32>(mmuRange_MEM2.getSize(), 64u * 1024u * 1024u));
+	printf("[Cemu] RAM dumped to %s\n", _pathToUtf8(dir).c_str());
+	return 1;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int cemu_web_dump_rpx()
+{
+	if (!CafeSystem::IsTitleRunning())
+		return 0;
+	CafeSystem::DumpCurrentRPX();
+	printf("[Cemu] RPX/RPL dumped to %s\n", _pathToUtf8(ActiveSettings::GetUserDataPath("dump/rpx")).c_str());
+	return 1;
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void cemu_web_set_upside_down(int on)
 {
 	GetConfig().render_upside_down = (on != 0);
@@ -420,10 +511,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE uint32 cemu_web_get_mem_mb()
 	return (uint32)((uint64)mi.uordblks / (1024ull * 1024ull));
 }
 
-// Default controller profiles (controller0..3.xml) driven by CEMU_WEB_CONTROLLERS / CEMU_WEB_CONTROLLER
+// Default controller profiles (controller0..7.xml) driven by CEMU_WEB_CONTROLLERS / CEMU_WEB_CONTROLLER
 static void WebWriteDefaultControllerProfile()
 {
-	int types[kWebMaxPlayers] = {1, 0, 0, 0};
+	int types[kWebMaxPlayers] = {1, 0, 0, 0, 0, 0, 0, 0};
 	if (const char* multiEnv = getenv("CEMU_WEB_CONTROLLERS"))
 	{
 		std::string_view sv(multiEnv);
@@ -444,6 +535,22 @@ static void WebWriteDefaultControllerProfile()
 		types[0] = ParseControllerTypeCode(ctrlEnv);
 	}
 
+	if (const char* extEnv = getenv("CEMU_WEB_WIIMOTE_EXT"))
+	{
+		std::string_view sv(extEnv);
+		int idx = 0;
+		size_t pos = 0;
+		while (idx < kWebMaxPlayers && pos <= sv.size())
+		{
+			size_t comma = sv.find(',', pos);
+			std::string_view tok = (comma == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+			s_webWiimoteExt[idx++].store(atoi(std::string(tok).c_str()) & 3, std::memory_order_relaxed);
+			if (comma == std::string_view::npos)
+				break;
+			pos = comma + 1;
+		}
+	}
+
 	std::error_code ec;
 	fs::path dir = ActiveSettings::GetConfigPath("controllerProfiles");
 	fs::create_directories(dir, ec);
@@ -457,7 +564,8 @@ static void WebWriteDefaultControllerProfile()
 			fs::remove(p, ec);
 			continue;
 		}
-		std::string marker = fmt::format("<!-- cemu-web input v4 t{} p{} -->", tc, pIdx);
+		int extBits = s_webWiimoteExt[pIdx].load(std::memory_order_relaxed);
+		std::string marker = fmt::format("<!-- cemu-web input v5 t{} p{} e{} -->", tc, pIdx, extBits);
 		if (FILE* f = fopen(_pathToUtf8(p).c_str(), "rb"))
 		{
 			char buf[256] = {};
@@ -467,10 +575,13 @@ static void WebWriteDefaultControllerProfile()
 				continue;
 		}
 		const uint32 vkBase = kWebVirtualKeyBase + (uint32)pIdx * kWebVirtualKeyStride;
+		std::string extraTags;
+		if (tc == 4)
+			extraTags = fmt::format("<device_type>{}</device_type>\n", (int)WebWiimoteExtToDeviceType(extBits));
 		std::string xml = fmt::format(
-			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}\n<emulated_controller>\n<type>{}</type>\n"
+			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}\n<emulated_controller>\n<type>{}</type>\n{}"
 			"<controller>\n<api>Keyboard</api>\n<uuid>keyboard</uuid>\n<display_name>Keyboard</display_name>\n<mappings>\n",
-			marker, ControllerTypeXmlName(tc));
+			marker, ControllerTypeXmlName(tc), extraTags);
 		if (tc == 2)
 		{
 			for (const auto& m : kProToVpadMap)
@@ -525,8 +636,61 @@ static void WebApplyEnvConfig()
 		int ns = std::clamp(atoi(v), 0, 3);
 		cfg.SetAccountSelectedService(cfg.account.m_persistent_id.GetValue(), (NetworkService)ns);
 	}
+	if (const char* v = getenv("CEMU_WEB_NET_ACCOUNTS"))
+	{
+		// Format: "80000001=2,80000002=1"
+		std::string_view sv(v);
+		size_t pos = 0;
+		while (pos < sv.size())
+		{
+			size_t comma = sv.find(',', pos);
+			std::string_view tok = (comma == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+			size_t eq = tok.find('=');
+			if (eq != std::string_view::npos)
+			{
+				uint32 pid = (uint32)strtoul(std::string(tok.substr(0, eq)).c_str(), nullptr, 16);
+				int ns = std::clamp(atoi(std::string(tok.substr(eq + 1)).c_str()), 0, 3);
+				if (pid >= 0x80000001u)
+					cfg.SetAccountSelectedService(pid, (NetworkService)ns);
+			}
+			if (comma == std::string_view::npos) break;
+			pos = comma + 1;
+		}
+	}
 	if (const char* v = getenv("CEMU_WEB_AUDIO_DELAY"))
 		cfg.audio_delay = std::clamp(atoi(v), 1, (int)IAudioAPI::kBlockCount - 1);
+	if (const char* v = getenv("CEMU_WEB_TV_CHANNELS"))
+		cfg.tv_channels = (AudioChannels)std::clamp(atoi(v), 0, 2);
+	if (const char* v = getenv("CEMU_WEB_PAD_CHANNELS"))
+		cfg.pad_channels = (AudioChannels)std::clamp(atoi(v), 0, 1);
+	if (const char* v = getenv("CEMU_WEB_TV_VOLUME"))
+		cfg.tv_volume = std::clamp(atoi(v), 0, 100);
+	if (const char* v = getenv("CEMU_WEB_PAD_VOLUME"))
+	{
+		cfg.pad_volume = std::clamp(atoi(v), 0, 100);
+		g_padVolume.store(cfg.pad_volume, std::memory_order_relaxed);
+	}
+	if (const char* v = getenv("CEMU_WEB_PORTAL_VOLUME"))
+		cfg.portal_volume = std::clamp(atoi(v), 0, 100);
+	if (const char* v = getenv("CEMU_WEB_BOOT_SOUND"))
+		cfg.play_boot_sound = (atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_PROXY_SERVER"))
+		cfg.proxy_server = std::string(v);
+	if (const char* v = getenv("CEMU_WEB_ADVANCED_PPC_LOG"))
+		cfg.advanced_ppc_logging = (atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_GDB_PORT"))
+		cfg.gdb_port = (uint16)std::clamp(atoi(v), 1, 65535);
+	if (const char* v = getenv("CEMU_WEB_EMULATED_USB"))
+	{
+		int mask = atoi(v);
+		cfg.emulated_usb_devices.emulate_skylander_portal = (mask & 1) != 0;
+		cfg.emulated_usb_devices.emulate_infinity_base = (mask & 2) != 0;
+		cfg.emulated_usb_devices.emulate_dimensions_toypad = (mask & 4) != 0;
+	}
+	if (const char* v = getenv("CEMU_WEB_AUDIO_AUX_ONLY"))
+		ActiveSettings::EnableAudioOnlyAux(atoi(v) != 0);
+	if (const char* v = getenv("CEMU_WEB_DUMP_FLAGS"))
+		cemu_web_set_dump_flags(atoi(v));
 	if (const char* v = getenv("CEMU_WEB_VSYNC"))
 		cfg.vsync = std::clamp(atoi(v), 0, 2);
 	if (const char* v = getenv("CEMU_WEB_UPSIDE_DOWN"))
@@ -600,11 +764,17 @@ static void CemuWebInit(const fs::path& userRoot)
 	WebDeterminePaths(userRoot);
 	GetConfigHandle().SetFilename(ActiveSettings::GetConfigPath("settings.xml").generic_wstring());
 	GetConfigHandle().Load();
+	NetworkConfig::LoadOnce();
 	if (const char* lf = getenv("CEMU_LOG_FLAGS"))
 		cemuLog_setActiveLoggingFlags(strtoull(lf, nullptr, 0));
 	if (!s_webMlcPath.empty() && GetConfig().mlc_path.GetValue().empty())
 		GetConfig().mlc_path = s_webMlcPath;
 	WebApplyEnvConfig();
+	if (const char* gdbEn = getenv("CEMU_WEB_GDB_ENABLE"); gdbEn && atoi(gdbEn) != 0 && !g_gdbstub)
+	{
+		g_gdbstub = std::make_unique<GDBServer>(GetConfig().gdb_port.GetValue());
+		printf("[Cemu] GDB stub enabled on port %u\n", (unsigned)GetConfig().gdb_port.GetValue());
+	}
 	ActiveSettings::Init();
 	Account::RefreshAccounts();
 	// headless defaults
@@ -644,7 +814,9 @@ static bool CemuWebLaunch(const fs::path& launchPathArg)
 	std::string launchStr = _pathToUtf8(launchPath);
 	std::string mlcStr = _pathToUtf8(mlcPath);
 	bool isMlcTitle = !mlcStr.empty() && launchStr.rfind(mlcStr + "/", 0) == 0;
-	bool isWua = launchPath.has_extension() && boost::iequals(_pathToUtf8(launchPath.extension()), ".wua");
+	std::string ext = launchPath.has_extension() ? _pathToUtf8(launchPath.extension()) : std::string();
+	bool isWua = boost::iequals(ext, ".wua");
+	bool isDiscOrPkg = isWua || boost::iequals(ext, ".wud") || boost::iequals(ext, ".wux") || boost::iequals(ext, ".wuhb") || boost::iequals(ext, ".iso");
 	const char* subPathEnv = getenv("CEMU_WEB_LAUNCH_SUBPATH");
 	const char* extraTitlesEnv = getenv("CEMU_WEB_EXTRA_TITLES");
 
@@ -653,10 +825,10 @@ static bool CemuWebLaunch(const fs::path& launchPathArg)
 		: std::make_unique<TitleInfo>(launchPath);
 	if (launchTitle->IsValid())
 	{
-		// For WUA archives or when paired update/DLC paths are explicitly supplied by the Web Shell,
+		// For archives (.wua/.wud/.wux/.wuhb/.iso) or when paired update/DLC paths are explicitly supplied by the Web Shell,
 		// avoid recursively crawling /game (which may hold dozens of titles + mlc01 over HttpFS).
 		bool hasExtra = extraTitlesEnv && *extraTitlesEnv;
-		bool skipParentScan = isMlcTitle || isWua || hasExtra;
+		bool skipParentScan = isMlcTitle || isDiscOrPkg || hasExtra;
 		if (!skipParentScan)
 			CafeTitleList::AddScanPath(launchPath.parent_path());
 		CafeTitleList::Refresh();
@@ -709,9 +881,11 @@ static bool CemuWebLaunch(const fs::path& launchPathArg)
 					return;
 				for (auto& entry : fs::directory_iterator(root, ec))
 				{
-					if (entry.is_regular_file(ec) && boost::iequals(_pathToUtf8(entry.path().extension()), ".wua"))
+					if (entry.is_regular_file(ec))
 					{
-						CafeTitleList::AddTitleFromPath(entry.path());
+						std::string eExt = entry.path().has_extension() ? _pathToUtf8(entry.path().extension()) : std::string();
+						if (boost::iequals(eExt, ".wua") || boost::iequals(eExt, ".wud") || boost::iequals(eExt, ".wux") || boost::iequals(eExt, ".wuhb") || boost::iequals(eExt, ".iso"))
+							CafeTitleList::AddTitleFromPath(entry.path());
 					}
 					else if (entry.is_directory(ec))
 					{
@@ -854,6 +1028,8 @@ static void WebSetupMlcAndCafeLibs(const fs::path& userRoot)
 }
 #endif
 
+extern "C" void cemu_web_mem_freeze_tick();
+
 int main(int argc, char* argv[])
 {
 	printf("[Cemu] Cemu Web starting\n");
@@ -886,7 +1062,11 @@ int main(int argc, char* argv[])
 	uint64 lastSwitches = 0;
 	while (true)
 	{
-		std::this_thread::sleep_for(std::chrono::seconds(1));
+		for (int sub = 0; sub < 10; sub++)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			cemu_web_mem_freeze_tick();
+		}
 		uint64 draws = 0;
 		uint64 swaps = 0;
 #if defined(CEMU_WEB_WEBGPU)

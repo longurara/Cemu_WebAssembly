@@ -112,6 +112,7 @@ file(GLOB_RECURSE WEB_PLATFORM_SRC ${WEB_SRC}/platform/*.cpp)
 list(FILTER WEB_PLATFORM_SRC EXCLUDE REGEX "HttpFS\.cpp$|WebNet\.cpp$")
 
 add_library(cemu_core OBJECT ${CEMU_ALL_SRC} ${WEB_PLATFORM_SRC}
+  ${WEB_SRC}/web_bridges.cpp
   ${CEMU_SRC}/util/SystemInfo/SystemInfoStub.cpp
   ${CEMU_SRC}/Common/unix/platform.cpp
   ${CEMU_SRC}/Common/unix/FileStream_unix.cpp
@@ -144,7 +145,7 @@ add_executable(cemu_node ${WEB_SRC}/main_web.cpp)
 target_link_libraries(cemu_node PRIVATE cemu_core)
 target_compile_options(cemu_node PRIVATE -flto=thin)
 target_precompile_headers(cemu_node REUSE_FROM cemu_core)
-target_link_options(cemu_node PRIVATE ${CEMU_LINK_FLAGS} -sNODERAWFS=1 -sENVIRONMENT=node --profiling-funcs)
+target_link_options(cemu_node PRIVATE ${CEMU_LINK_FLAGS} -sNODERAWFS=1 -sENVIRONMENT=node -sJSPI=1 --post-js ${WEB_SRC}/wasmjit_share.js --profiling-funcs)
 set_target_properties(cemu_node PROPERTIES SUFFIX ".js")
 
 # browser build

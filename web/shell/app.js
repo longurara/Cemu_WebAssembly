@@ -1,12 +1,13 @@
 // Cemu Web page: native Cemu main window (File/Options/Tools/CPU/NFC/Debug/Help, 6 settings tabs,
-// 4-player Input settings with HTML5 Gamepad API, Separate GamePad view, Graphic Packs, Game Profiles,
-// Hotkeys, Title & Save Manager, Amiibo/NFC, Screenshots), emulator launch, and WebAudio.
-import { CemuAudioOutput } from "./audio.js";
+// 8-player Input settings with HTML5 Gamepad API, Separate GamePad view, Graphic Packs, Game Profiles,
+// Hotkeys, Title & Save Manager, Amiibo/NFC, Screenshots, Memory Searcher, USB Portals & Debug Tools).
+import { CemuAudioOutput, enumerateAudioDevices } from "./audio.js";
 import { CemuNetBridge } from "./net.js";
 import { buildLibrary, collectPicked, importFiles, importWuaFiles, regionName } from "./library.js";
 import { openWuaFromFile } from "./wua.js";
 import {
   ensureLocalSwReady, supportsDirectMount, addLocalDirectoryMount, addLocalFileMount,
+  listLocalMounts, removeLocalMount,
   clearAllLocalMounts, getMountPermissionSummary, requestPermissionForMounts,
   ensureMountGrantedById, buildScopedLocalListing, clearScopedListingCaches,
   prepareLocalFsBridge,
@@ -15,16 +16,18 @@ import { MotionManager } from "./motion.js";
 import { t, applyI18n, getLang, setLang, LANGUAGES, CONSOLE_LANGUAGES } from "./i18n.js";
 import { icon, applyIcons } from "./icons.js";
 import {
-  InputMapper, CTRL_TYPE_CODE, layoutForType, codeName, defaultProfile,
+  InputMapper, MAX_PLAYERS, CTRL_TYPE_CODE, layoutForType, codeName, defaultProfile,
   loadProfiles, saveProfiles, loadControllers, saveControllers,
   getActiveName, setActiveName, listConnectedGamepads,
 } from "./input.js";
 import {
-  loadGameProfile, clearShaderCache, clearSpotPassCache, getRecentNfc, stageNfcFile,
-  exportFullBackupZip, importFullBackupZip,
+  loadGameProfile, clearShaderCache, clearSpotPassCache, getRecentNfc, stageNfcFile, exportNfcFile,
+  exportFullBackupZip, importFullBackupZip, readOpfsText,
+  ensureDefaultGameProfilesInstalled, ensureSharedFontsInstalled,
 } from "./opfs_tools.js";
 import { buildGfxPacksEnv } from "./gfxpacks.js";
-import { initDialogs, matchHotkey } from "./dialogs.js";
+import { initDialogs, matchHotkey, readCString, downloadBlob } from "./dialogs.js";
+import { initToolsUi } from "./tools_ui.js";
 import { createVirtualGamePad } from "./vpad.js";
 
 const $ = (id) => document.getElementById(id);
@@ -44,12 +47,17 @@ const DEFAULTS = {
   loadMode: "ask", // "ask" | "direct" | "opfs"
   confirmStop: true,
   fullscreenMenubar: true,
+  rememberPadPos: true,
   saveScreenshot: true,
   keepAwake: true,
+  bootSound: true,
   consoleLang: 1, // English
   accountId: "80000001",
   netService: 0, // Offline
+  netRelayUrl: "",
+  proxyServer: "",
   renderer: "webgpu",
+  powerPref: "default",
   vsync: 1,
   asyncCompile: true,
   drawdoneSync: false,
@@ -68,14 +76,18 @@ const DEFAULTS = {
   controllerType: "gamepad",
   audioDelay: 4,
   audioChannels: "stereo",
+  audioOutDevice: "",
+  micInDevice: "",
   padAudioEnabled: true,
   padVolume: 70,
   padMuted: false,
+  portalVolume: 70,
   realMic: false,
   micVolume: 100,
   overlayPos: "off",
   overlayColor: "#ffffff",
   overlayScale: "100",
+  overlayAlpha: 100,
   ovFps: true,
   ovDraws: false,
   ovCpu: true,
@@ -83,14 +95,25 @@ const DEFAULTS = {
   ovJit: false,
   ovAudio: false,
   notifyPos: "bl",
+  notifyColor: "#ffffff",
+  notifyScale: "100",
+  notifyAlpha: 100,
   notify: true,
   notifyProfile: true,
   notifyShader: true,
+  notifyFriends: true,
   cpuMode: 4, // Auto
   timerShift: 3, // 1x
   jit: true,
   upsideDown: false,
+  logEnabled: true,
+  advancedPpcLog: false,
   logFlagsHex: "0",
+  dumpFlags: 0,
+  audioAuxOnly: false,
+  gdbEnable: false,
+  gdbPort: 1337,
+  usbMask: 0,
 };
 const rawSavedSettings = JSON.parse(localStorage.getItem("cemu.settings") || "{}");
 const settings = { ...DEFAULTS, ...rawSavedSettings };
@@ -104,7 +127,7 @@ if (!rawSavedSettings.vsyncV2 && rawSavedSettings.vsync === 0) {
   settings.vsyncV2 = true;
   localStorage.setItem("cemu.settings", JSON.stringify(settings));
 }
-if (query.has("vsync")) settings.vsync = Math.max(0, Math.min(2, +query.get("vsync") || 0));
+if (query.has("vsync")) settings.vsync = Math.max(0, Math.min(3, +query.get("vsync") || 0));
 if (localStorage.getItem("cemu.nojit") === "1") settings.jit = false;
 if (localStorage.getItem("cemu.perfOverlay") === "1" && settings.overlayPos === "off") settings.overlayPos = "tl";
 
@@ -130,12 +153,13 @@ function applyTheme() {
 }
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
 
-// ---------- log ----------
+// ---------- log (20,000-line ring buffer + channel/text filter + download + pop-out) ----------
 
-const LOG_MAX = 600;
+const LOG_MAX = 20000;
 window.cemuErrors = [];
 window.cemuLogLines = [];
 let logDirty = false;
+let logPopoutWin = null;
 
 function log(msg) {
   if (typeof msg !== "string") msg = String(msg);
@@ -154,14 +178,62 @@ function log(msg) {
   }
 }
 
+function getFilteredLogLines() {
+  const ch = $("logChannelFilter")?.value || "";
+  const q = ($("logSearch")?.value || "").trim().toLowerCase();
+  let list = window.cemuLogLines;
+  if (ch === "error") {
+    list = list.filter((l) => /error|warn|fail|invalid|crash|exception/i.test(l));
+  } else if (ch) {
+    list = list.filter((l) => l.includes(ch));
+  }
+  if (q) list = list.filter((l) => l.toLowerCase().includes(q));
+  return list;
+}
+
 function flushLog() {
   logDirty = false;
-  if ($("logDrawer").hidden) return;
-  const el = $("log");
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
-  el.textContent = window.cemuLogLines.join("\n");
-  if (atBottom) el.scrollTop = el.scrollHeight;
+  const drawerOpen = !$("logDrawer").hidden;
+  const popOpen = !!(logPopoutWin && !logPopoutWin.closed);
+  if (!drawerOpen && !popOpen) return;
+  const lines = getFilteredLogLines();
+  const tail = lines.length > 2500 ? lines.slice(lines.length - 2500) : lines;
+  const text = tail.join("\n");
+  if ($("logCountSpan")) $("logCountSpan").textContent = `${lines.length} / ${window.cemuLogLines.length}`;
+  if (drawerOpen) {
+    const el = $("log");
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+    el.textContent = text;
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  }
+  if (popOpen) {
+    const pre = logPopoutWin.document.getElementById("popLog");
+    if (pre) {
+      const atBot = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+      pre.textContent = text;
+      if (atBot) pre.scrollTop = pre.scrollHeight;
+    }
+  }
 }
+
+$("logChannelFilter")?.addEventListener("change", flushLog);
+$("logSearch")?.addEventListener("input", flushLog);
+$("logClearBtn")?.addEventListener("click", () => {
+  window.cemuLogLines.length = 0;
+  flushLog();
+});
+$("logDownloadBtn")?.addEventListener("click", () => {
+  downloadBlob(new Blob([window.cemuLogLines.join("\n") + "\n"], { type: "text/plain" }), "log.txt");
+});
+$("logPopoutBtn")?.addEventListener("click", () => {
+  if (logPopoutWin && !logPopoutWin.closed) { logPopoutWin.focus(); return; }
+  logPopoutWin = window.open("", "cemu_web_log", "width=860,height=520");
+  if (!logPopoutWin) return;
+  logPopoutWin.document.title = "Cemu Web — Log";
+  logPopoutWin.document.body.style.cssText = "margin:0;background:#191919;color:#d4d4d4;font:11.5px/1.35 Consolas,monospace;";
+  logPopoutWin.document.body.innerHTML = `<pre id="popLog" style="margin:0;padding:8px;height:100vh;box-sizing:border-box;overflow:auto;white-space:pre-wrap;"></pre>`;
+  flushLog();
+});
 
 // status text is stored as key+vars so a language switch can re-render it
 let statusMsg = ["status.ready"];
@@ -248,7 +320,130 @@ function favStar() {
   return s;
 }
 
+// ---------- game list columns (resizable, reorderable, hideable) ----------
+
+const DEFAULT_COLS = {
+  order: ["icon", "name", "version", "dlc", "played", "last", "region", "titleId"],
+  hidden: {},
+  widths: {},
+};
+
+let colCfg = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem("cemu.cols") || "{}");
+    const order = Array.isArray(raw.order) && raw.order.length === DEFAULT_COLS.order.length
+      ? raw.order : [...DEFAULT_COLS.order];
+    return { order, hidden: { ...(raw.hidden || {}) }, widths: { ...(raw.widths || {}) } };
+  } catch {
+    return { order: [...DEFAULT_COLS.order], hidden: {}, widths: {} };
+  }
+})();
+
+function saveColCfg() {
+  localStorage.setItem("cemu.cols", JSON.stringify(colCfg));
+}
+
+function applyGameTableColumns() {
+  const headRow = $("gameTableHead");
+  if (!headRow) return;
+  const thByCol = {};
+  headRow.querySelectorAll("th[data-col]").forEach((th) => { thByCol[th.dataset.col] = th; });
+  for (const col of colCfg.order) {
+    const th = thByCol[col];
+    if (!th) continue;
+    headRow.append(th);
+    th.hidden = !!colCfg.hidden[col];
+    th.style.width = colCfg.widths[col] ? colCfg.widths[col] + "px" : "";
+    if (col !== "icon" && !th.querySelector(".col-resizer")) {
+      const rz = document.createElement("div");
+      rz.className = "col-resizer";
+      rz.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const startX = e.clientX;
+        const startW = th.getBoundingClientRect().width;
+        const onMove = (ev) => {
+          const w = Math.max(48, Math.round(startW + (ev.clientX - startX)));
+          th.style.width = w + "px";
+          colCfg.widths[col] = w;
+        };
+        const onUp = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          saveColCfg();
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+      th.append(rz);
+    }
+    if (col !== "icon") {
+      th.draggable = true;
+      th.ondragstart = (e) => { e.dataTransfer.setData("text/plain", col); };
+      th.ondragover = (e) => { e.preventDefault(); th.classList.add("col-drag-over"); };
+      th.ondragleave = () => th.classList.remove("col-drag-over");
+      th.ondrop = (e) => {
+        e.preventDefault();
+        th.classList.remove("col-drag-over");
+        const srcCol = e.dataTransfer.getData("text/plain");
+        if (!srcCol || srcCol === col || srcCol === "icon") return;
+        const from = colCfg.order.indexOf(srcCol);
+        const to = colCfg.order.indexOf(col);
+        if (from >= 0 && to >= 0) {
+          colCfg.order.splice(from, 1);
+          colCfg.order.splice(to, 0, srcCol);
+          saveColCfg();
+          applyGameTableColumns();
+          renderLibrary();
+        }
+      };
+    }
+  }
+  if (thByCol.fill) headRow.append(thByCol.fill);
+}
+
+$("gameTableHead")?.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const menu = $("colCtxMenu");
+  if (!menu) return;
+  menu.innerHTML = "";
+  const colNames = {
+    version: "col.version", dlc: "col.dlc", played: "col.played",
+    last: "col.last", region: "col.region", titleId: "col.titleId",
+  };
+  for (const [col, i18nKey] of Object.entries(colNames)) {
+    const b = document.createElement("button");
+    const vis = !colCfg.hidden[col];
+    b.innerHTML = `<i></i><span>${esc(t(i18nKey))}</span><span class="check">${check(vis)}</span>`;
+    b.onclick = () => {
+      colCfg.hidden[col] = vis;
+      saveColCfg();
+      applyGameTableColumns();
+      renderLibrary();
+      menu.hidden = true;
+    };
+    menu.append(b);
+  }
+  menu.append(document.createElement("hr"));
+  const rst = document.createElement("button");
+  rst.innerHTML = `<i data-icon="undo"></i><span>${esc(t("cols.reset"))}</span>`;
+  applyIcons(rst);
+  rst.onclick = () => {
+    colCfg = { order: [...DEFAULT_COLS.order], hidden: {}, widths: {} };
+    saveColCfg();
+    applyGameTableColumns();
+    renderLibrary();
+    menu.hidden = true;
+  };
+  menu.append(rst);
+  menu.hidden = false;
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.min(e.clientX, innerWidth - r.width - 4) + "px";
+  menu.style.top = Math.min(e.clientY, innerHeight - r.height - 4) + "px";
+});
+
 function renderLibrary() {
+  applyGameTableColumns();
   const list = sortedFiltered();
   const tbody = $("games");
   tbody.innerHTML = "";
@@ -278,38 +473,56 @@ function renderLibrary() {
     }
     const tr = document.createElement("tr");
     if (g.key === selectedKey) tr.classList.add("selected");
-    const cells = ["", "", String(g.version), g.dlc ? t("yes") : "", playTimeText(td.playMin), lastPlayedText(td.last), regionText(g.base.meta.region), g.titleId.toUpperCase(), ""];
-    for (const c of cells) {
+    if (td.fav) tr.classList.add("fav-row");
+
+    const dlcText = g.dlc ? (g.dlcVersion > 0 ? `v${g.dlcVersion}` : t("yes")) : "";
+    for (const col of colCfg.order) {
       const cell = document.createElement("td");
-      cell.textContent = c;
+      cell.hidden = !!colCfg.hidden[col];
+      if (col === "icon") {
+        cell.className = "icon";
+        cell.append(iconEl(g));
+      } else if (col === "name") {
+        if (td.fav) cell.append(favStar());
+        const nm = document.createElement("span");
+        nm.className = "game-name";
+        nm.textContent = displayName(g);
+        cell.append(nm);
+        const fmtUpper = (g.format || "").toUpperCase();
+        if (fmtUpper && fmtUpper !== "FOLDER") {
+          const badge = document.createElement("span");
+          badge.className = "wua-badge";
+          badge.textContent = fmtUpper;
+          cell.append(badge);
+        }
+        if (g.source === "local") {
+          const badge = document.createElement("span");
+          badge.className = "local-badge";
+          badge.textContent = t("fromLocal");
+          cell.append(badge);
+        } else if (g.source === "http") {
+          const src = document.createElement("span");
+          src.className = "src";
+          src.textContent = t("fromServer");
+          cell.append(src);
+        }
+      } else if (col === "version") {
+        cell.textContent = String(g.version);
+      } else if (col === "dlc") {
+        cell.textContent = dlcText;
+      } else if (col === "played") {
+        cell.textContent = playTimeText(td.playMin);
+      } else if (col === "last") {
+        cell.textContent = lastPlayedText(td.last);
+      } else if (col === "region") {
+        cell.textContent = regionText(g.base.meta.region);
+      } else if (col === "titleId") {
+        cell.className = "mono";
+        cell.textContent = g.titleId.toUpperCase();
+      }
       tr.append(cell);
     }
-    tr.children[0].className = "icon";
-    tr.children[0].append(iconEl(g));
-    const nameCell = tr.children[1];
-    if (td.fav) nameCell.append(favStar());
-    const nm = document.createElement("span");
-    nm.className = "game-name";
-    nm.textContent = displayName(g);
-    nameCell.append(nm);
-    if (g.format === "wua") {
-      const badge = document.createElement("span");
-      badge.className = "wua-badge";
-      badge.textContent = "WUA";
-      nameCell.append(badge);
-    }
-    if (g.source === "local") {
-      const badge = document.createElement("span");
-      badge.className = "local-badge";
-      badge.textContent = t("fromLocal");
-      nameCell.append(badge);
-    } else if (g.source === "http") {
-      const src = document.createElement("span");
-      src.className = "src";
-      src.textContent = t("fromServer");
-      nameCell.append(src);
-    }
-    tr.children[7].className = "mono";
+    tr.append(document.createElement("td"));
     bindItem(tr, g);
     tbody.append(tr);
   }
@@ -392,7 +605,7 @@ async function refreshGames() {
   setStatus("status.scanning");
   try {
     const includeHttp = settings.httpSource || query.has("gameurl");
-    library = await buildLibrary({ httpBase: query.get("gameurl") || "/rom", includeHttp });
+    library = await buildLibrary({ httpBase: query.get("gameurl") || "/rom", includeHttp, consoleLang: +settings.consoleLang ?? 1 });
   } catch (e) {
     log("game scan failed: " + e);
     library = [];
@@ -421,11 +634,14 @@ let ctxGame = null;
 function openContextMenu(g, x, y) {
   ctxGame = g;
   const m = $("ctxMenu");
-  $("ctxFav").innerHTML = tdata(g.titleId).fav ? icon("check") : "";
-  const canRemove = g.source === "opfs" || g.source === "local";
-  $("ctxRemove").disabled = !canRemove;
-  const rmSpan = $("ctxRemove").querySelector("span");
-  if (rmSpan) rmSpan.textContent = g.source === "local" ? t("ctx.unlink") : t("ctx.remove");
+  m.querySelectorAll(".ctx-game-only").forEach((el) => { el.hidden = !g; });
+  if (g) {
+    $("ctxFav").innerHTML = tdata(g.titleId).fav ? icon("check") : "";
+    const canRemove = g.source === "opfs" || g.source === "local";
+    $("ctxRemove").disabled = !canRemove;
+    const rmSpan = $("ctxRemove").querySelector("span");
+    if (rmSpan) rmSpan.textContent = g.source === "local" ? t("ctx.unlink") : t("ctx.remove");
+  }
   $("ctxStyleList").innerHTML = check(settings.view === "list");
   $("ctxStyleIcons").innerHTML = check(settings.view === "icons");
   $("ctxStyleSmall").innerHTML = check(settings.view === "small");
@@ -433,6 +649,51 @@ function openContextMenu(g, x, y) {
   const r = m.getBoundingClientRect();
   m.style.left = Math.min(x, innerWidth - r.width - 4) + "px";
   m.style.top = Math.min(y, innerHeight - r.height - 4) + "px";
+}
+
+// Right-click empty area of game list / icon grid shows Refresh & Style
+for (const el of [$("listWrap"), $("iconGrid")]) {
+  el?.addEventListener("contextmenu", (e) => {
+    if (e.target.closest("[data-key]") || e.target.closest("thead")) return;
+    e.preventDefault();
+    openContextMenu(null, e.clientX, e.clientY);
+  });
+}
+
+// Styled Rename modal
+let renameTargetGame = null;
+function openRenameDialog(g) {
+  renameTargetGame = g;
+  $("renameInput").value = displayName(g);
+  $("renameDlg").showModal();
+  requestAnimationFrame(() => { $("renameInput").focus(); $("renameInput").select(); });
+}
+$("renameOk")?.addEventListener("click", () => {
+  if (!renameTargetGame) return;
+  const g = renameTargetGame;
+  const td = tdata(g.titleId);
+  const val = ($("renameInput").value || "").trim();
+  td.name = val === g.metaName ? "" : val;
+  saveTitleData();
+  renderLibrary();
+  $("renameDlg").close();
+});
+$("renameInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("renameOk").click(); }
+});
+
+async function copyTitleImage(g) {
+  if (!g?.icon) return;
+  try {
+    const resp = await fetch(g.icon);
+    const blob = await resp.blob();
+    if (navigator.clipboard?.write && window.ClipboardItem) {
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+      setStatus("status.copiedImg");
+    }
+  } catch (err) {
+    log("copy image failed: " + err);
+  }
 }
 
 function openWikiForGame(g) {
@@ -448,59 +709,76 @@ function openWikiForGame(g) {
 
 $("ctxMenu").addEventListener("click", async (e) => {
   const b = e.target.closest("[data-ctx]");
-  if (!b || b.disabled || !ctxGame) return;
+  if (!b || b.disabled) return;
   const g = ctxGame;
-  const td = tdata(g.titleId);
+  const td = g ? tdata(g.titleId) : null;
   $("ctxMenu").hidden = true;
   switch (b.dataset.ctx) {
     case "start":
-      launchGame(g);
+      if (g) launchGame(g);
       break;
     case "favorite":
+      if (!g) break;
       td.fav = !td.fav;
       saveTitleData();
       renderLibrary();
       break;
-    case "rename": {
-      const n = prompt(t("rename.prompt"), displayName(g));
-      if (n !== null) {
-        td.name = n.trim() === g.metaName ? "" : n.trim();
-        saveTitleData();
-        renderLibrary();
-      }
+    case "rename":
+      if (g) openRenameDialog(g);
       break;
-    }
     case "wiki":
-      openWikiForGame(g);
+      if (g) openWikiForGame(g);
       break;
     case "gfxPacks":
-      dialogs.openGfxPacks(g.titleId);
+      if (g) dialogs.openGfxPacks(g.titleId);
       break;
     case "gameProfile":
-      dialogs.openGameProfile(g);
+      if (g) dialogs.openGameProfile(g);
       break;
     case "saveMgr":
-      dialogs.openTitleMgr("saves", g.titleId);
+      if (g) dialogs.openTitleMgr("saves", g.titleId);
+      break;
+    case "verifyTitle":
+      if (g) dialogs.runVerifyTitle(g);
       break;
     case "clearCache": {
+      if (!g) break;
+      if (!confirm(t("ctx.clearCacheConfirm", { name: displayName(g) }))) break;
       const n = await clearShaderCache(g.titleId);
       setStatus("status.cacheCleared", { n });
       break;
     }
     case "copyName":
+      if (!g) break;
       navigator.clipboard.writeText(displayName(g));
       setStatus("status.copiedName");
       break;
     case "copyid":
+      if (!g) break;
       navigator.clipboard.writeText(g.titleId.toUpperCase());
       setStatus("status.copiedId");
       break;
+    case "copyImg":
+      if (g) await copyTitleImage(g);
+      break;
+    case "copyLink": {
+      if (!g) break;
+      const u = new URL(location.href);
+      u.search = "";
+      u.searchParams.set("autostart", g.base.e.launchPath);
+      if (g.base.e.gameUrl) u.searchParams.set("gameurl", g.base.e.gameUrl);
+      await navigator.clipboard.writeText(u.toString());
+      setStatus("status.copiedLink");
+      break;
+    }
     case "resetTime":
+      if (!g) break;
       td.playMin = 0;
       saveTitleData();
       renderLibrary();
       break;
     case "remove": {
+      if (!g) break;
       if (g.source === "local") {
         const rawParts = [g.base, g.update, g.dlc].filter((p) => p && p.e.source === "local");
         const unique = [];
@@ -643,20 +921,22 @@ async function mountWuaDirectHandles(handles) {
     const linked = [];
     const errors = [];
     for (const fh of handles) {
-      if (!/\.wua$/i.test(fh.name)) {
+      if (!/\.(wua|wud|wux|wuhb|iso|rpx|elf)$/i.test(fh.name)) {
         errors.push({ name: fh.name, reason: "ext" });
         continue;
       }
       try {
-        const file = await fh.getFile();
-        const archive = await openWuaFromFile(file);
-        if (!archive) {
-          errors.push({ name: fh.name, reason: "invalid" });
-          continue;
-        }
-        if (!archive.listTitles().length) {
-          errors.push({ name: fh.name, reason: "empty" });
-          continue;
+        if (/\.wua$/i.test(fh.name)) {
+          const file = await fh.getFile();
+          const archive = await openWuaFromFile(file);
+          if (!archive) {
+            errors.push({ name: fh.name, reason: "invalid" });
+            continue;
+          }
+          if (!archive.listTitles().length) {
+            errors.push({ name: fh.name, reason: "empty" });
+            continue;
+          }
         }
         await addLocalFileMount(fh);
         linked.push(fh.name);
@@ -696,7 +976,7 @@ async function pickWuaDirect() {
   try {
     handles = await window.showOpenFilePicker({
       multiple: true,
-      types: [{ description: "Wii U Archive (.wua)", accept: { "application/octet-stream": [".wua"] } }],
+      types: [{ description: "Wii U Game Files (.wua/.wud/.wux/.wuhb/.iso/.rpx/.elf)", accept: { "application/octet-stream": [".wua", ".wud", ".wux", ".wuhb", ".iso", ".rpx", ".elf"] } }],
     });
   } catch {
     return;
@@ -881,7 +1161,7 @@ function handleOutput(line) {
   log(line);
 }
 
-// Cemu-style notifications
+// Cemu-style notifications (with color, opacity, scale, friend-list gating)
 const notes = new Map();
 function notify(id, text, { img = null, iconName = null, ttl = 0 } = {}) {
   if (!settings.notify || settings.notifyPos === "off") return;
@@ -894,6 +1174,9 @@ function notify(id, text, { img = null, iconName = null, ttl = 0 } = {}) {
     notes.set(id, n);
   }
   n.classList.remove("fade");
+  n.style.color = settings.notifyColor || "#ffffff";
+  n.style.opacity = String((+settings.notifyAlpha || 100) / 100);
+  n.style.fontSize = Math.round(13 * (+settings.notifyScale || 100) / 100) + "px";
   n.innerHTML = "";
   if (img) {
     const im = document.createElement("img");
@@ -912,6 +1195,26 @@ function dismissNote(id) {
   setTimeout(() => n.remove(), 600);
 }
 
+let cachedGpuName = "";
+function updateWindowTitle() {
+  if (!running) return;
+  if (!cachedGpuName && module?._cemu_web_get_gpu_name) {
+    const gn = readCString(module, module._cemu_web_get_gpu_name());
+    if (gn && gn !== "WebGPU") cachedGpuName = gn;
+  }
+  const parts = [running.name];
+  if (running.titleId) parts.push(`[${running.titleId.toUpperCase()}]`);
+  if (running.regionLabel || running.version != null) {
+    parts.push(`[${[running.regionLabel, running.version != null ? "v" + running.version : ""].filter(Boolean).join(" ")}]`);
+  }
+  parts.push(`[${perf.fps} FPS]`);
+  if (cachedGpuName) parts.push(`[${cachedGpuName}]`);
+  const full = parts.join(" ");
+  $("titleInfo").textContent = full;
+  document.title = `${running.name} [${perf.fps} FPS] — Cemu Web`;
+  if ($("padFpsSpan")) $("padFpsSpan").textContent = settings.padView ? `(${perf.fps} FPS)` : "";
+}
+
 function updatePerf() {
   if (!running) return;
   if (!perf.booted && perf.draws > 0 && perf.fps > 0) {
@@ -924,6 +1227,7 @@ function updatePerf() {
   fps.textContent = `FPS: ${perf.fps}`;
   fps.className = "sb-field " + (perf.fps >= 50 ? "good" : perf.fps >= 25 || !perf.booted ? "" : "warn");
   $("cpuLabel").textContent = `CPU: ${perf.mhz.toFixed(0)} MHz`;
+  updateWindowTitle();
   renderOverlay();
   updateAudioLabel();
 }
@@ -934,6 +1238,7 @@ function renderOverlay() {
   if (ov.hidden) return;
   ov.className = "perf-overlay " + settings.overlayPos;
   ov.style.color = settings.overlayColor || "#ffffff";
+  ov.style.opacity = String((+settings.overlayAlpha || 100) / 100);
   ov.style.fontSize = Math.round(13 * (+settings.overlayScale || 100) / 100) + "px";
   const lines = [];
   if (settings.ovFps) lines.push(`${t("ov.fps")}: ${perf.fps}`);
@@ -989,9 +1294,38 @@ function togglePadView() {
   if (running) notify("padView", t(msgKey), { iconName: "dualScreen", ttl: 2200 });
 }
 
-// Draggable floating PiP GamePad dock
+// Draggable & resizable floating PiP GamePad dock (+ persisted rect + Pop-out mirror window)
+let padPopoutWin = null;
+function restorePadRect() {
+  if (!settings.rememberPadPos || settings.padLayout === "side") return;
+  try {
+    const r = JSON.parse(localStorage.getItem("cemu.padRect") || "null");
+    if (!r) return;
+    const dock = $("padDock");
+    if (r.width >= 240 && r.width <= 1600) dock.style.width = r.width + "px";
+    if (typeof r.left === "number" && typeof r.top === "number") {
+      dock.style.left = Math.max(0, r.left) + "px";
+      dock.style.top = Math.max(0, r.top) + "px";
+      dock.style.right = "auto";
+      dock.style.bottom = "auto";
+    }
+  } catch {}
+}
+function savePadRect() {
+  if (!settings.rememberPadPos || settings.padLayout === "side") return;
+  const dock = $("padDock");
+  if (!dock || dock.hidden) return;
+  const rect = {
+    left: parseFloat(dock.style.left),
+    top: parseFloat(dock.style.top),
+    width: Math.round(dock.getBoundingClientRect().width),
+  };
+  localStorage.setItem("cemu.padRect", JSON.stringify(rect));
+}
+
 (() => {
   let drag = null;
+  let resize = null;
   $("padDockBar").addEventListener("mousedown", (e) => {
     if (e.target.closest("button") || settings.padLayout === "side") return;
     const dock = $("padDock");
@@ -1000,24 +1334,87 @@ function togglePadView() {
     drag = { ox: e.clientX - r.left, oy: e.clientY - r.top, sr };
     e.preventDefault();
   });
-  window.addEventListener("mousemove", (e) => {
-    if (!drag) return;
+  $("padResizeHandle")?.addEventListener("mousedown", (e) => {
+    if (settings.padLayout === "side") return;
     const dock = $("padDock");
-    const left = Math.max(0, Math.min(drag.sr.width - dock.offsetWidth, e.clientX - drag.sr.left - drag.ox));
-    const top = Math.max(0, Math.min(drag.sr.height - dock.offsetHeight, e.clientY - drag.sr.top - drag.oy));
-    dock.style.left = left + "px";
-    dock.style.top = top + "px";
-    dock.style.right = "auto";
-    dock.style.bottom = "auto";
+    resize = { startX: e.clientX, startW: dock.getBoundingClientRect().width };
+    e.preventDefault();
+    e.stopPropagation();
   });
-  window.addEventListener("mouseup", () => { drag = null; });
+  window.addEventListener("mousemove", (e) => {
+    if (drag) {
+      const dock = $("padDock");
+      const left = Math.max(0, Math.min(drag.sr.width - dock.offsetWidth, e.clientX - drag.sr.left - drag.ox));
+      const top = Math.max(0, Math.min(drag.sr.height - dock.offsetHeight, e.clientY - drag.sr.top - drag.oy));
+      dock.style.left = left + "px";
+      dock.style.top = top + "px";
+      dock.style.right = "auto";
+      dock.style.bottom = "auto";
+    } else if (resize) {
+      const dock = $("padDock");
+      const w = Math.max(240, Math.min(window.innerWidth - 32, Math.round(resize.startW + (e.clientX - resize.startX))));
+      dock.style.width = w + "px";
+    }
+  });
+  window.addEventListener("mouseup", () => {
+    if (drag || resize) { drag = null; resize = null; savePadRect(); }
+  });
   $("padLayoutBtn").onclick = () => {
     settings.padLayout = settings.padLayout === "side" ? "pip" : "side";
     saveSettings();
     applyScreenMode();
+    if (settings.padLayout === "pip") restorePadRect();
   };
   $("padShotBtn").onclick = () => takeScreenshot(true);
+  $("padPopoutBtn")?.addEventListener("click", () => {
+    if (padPopoutWin && !padPopoutWin.closed) { padPopoutWin.focus(); return; }
+    const pad = $("padCanvas");
+    if (!pad || typeof pad.captureStream !== "function") return;
+    padPopoutWin = window.open("", "cemu_web_gamepad", "width=854,height=480");
+    if (!padPopoutWin) return;
+    padPopoutWin.document.title = "Wii U GamePad — Cemu Web";
+    padPopoutWin.document.body.style.cssText = "margin:0;background:#000;overflow:hidden;display:grid;place-items:center;height:100vh;";
+    const vid = padPopoutWin.document.createElement("video");
+    vid.autoplay = true; vid.muted = true; vid.playsInline = true;
+    vid.style.cssText = "width:100%;height:100%;object-fit:contain;cursor:pointer;";
+    vid.srcObject = pad.captureStream(60);
+    // Forward touch/mouse events from pop-out window back to GamePad touch input!
+    const sendTouch = (ev, down) => {
+      const r = vid.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const x = Math.round(((ev.clientX - r.left) / r.width) * 854);
+      const y = Math.round(((ev.clientY - r.top) / r.height) * 480);
+      module?._cemu_web_set_pad_mouse?.(x, y, down ? 1 : 0);
+    };
+    let down = false;
+    vid.addEventListener("mousedown", (ev) => { if (ev.button === 0) { down = true; sendTouch(ev, true); } });
+    vid.addEventListener("mousemove", (ev) => { if (down) sendTouch(ev, true); });
+    padPopoutWin.addEventListener("mouseup", (ev) => { if (down) { down = false; sendTouch(ev, false); } });
+    padPopoutWin.document.body.append(vid);
+  });
 })();
+
+// Dynamic TV WebGPU swapchain resize observer (quantized to clean 16:9 tiers to avoid log-drawer churn)
+if (typeof ResizeObserver !== "undefined") {
+  let tvRzTimer = 0;
+  let lastTvW = 1280, lastTvH = 720;
+  new ResizeObserver(() => {
+    if (!running || !module?._cemu_web_set_window_size) return;
+    clearTimeout(tvRzTimer);
+    tvRzTimer = setTimeout(() => {
+      const c = $("canvas");
+      const r = c?.getBoundingClientRect();
+      if (!r || r.width < 100 || r.height < 100) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const effW = Math.round(r.width * dpr);
+      const [w, h] = effW >= 2200 ? [2560, 1440] : (effW >= 1500 ? [1920, 1080] : [1280, 720]);
+      if (w !== lastTvW || h !== lastTvH) {
+        lastTvW = w; lastTvH = h;
+        module._cemu_web_set_window_size(w, h, dpr);
+      }
+    }, 200);
+  }).observe($("stage"));
+}
 
 function applyLiveVideoSettings() {
   $("stage").classList.toggle("fill", settings.scaling === "fill");
@@ -1161,31 +1558,57 @@ function setTimerShift(shift) {
   if (running) notify("speed", t("status.timerSpeed", { s: label }), { iconName: "speed", ttl: 2000 });
 }
 
-const LOG_CHANNELS = [
-  [2, "Unsupported API calls"],
-  [61, "Invalid API usage"],
-  [17, "Coreinit Logging (OSReport)"],
-  [0, "coreinit File-Access API"],
-  [1, "GX2 API"],
-  [7, "nn_save API"],
-  [4, "Audio API"],
-  [5, "Input API"],
-  [6, "Socket / nsysnet API"],
-  [13, "nn_nfp (Amiibo) API"],
-  [43, "NFC API"],
-  [14, "Graphic pack patches"],
-  [11, "Texture cache warnings"],
-  [29, "Texture readback"],
-  [45, "SWKBD API"],
+// All 28 native Cemu log channels grouped like desktop Cemu (Cemu/src/Common/Logging.h)
+const LOG_GROUPS = [
+  ["COS / Core", [
+    [2, "Unsupported API calls"],
+    [61, "Invalid API usage"],
+    [17, "Coreinit Logging (OSReport)"],
+    [0, "coreinit File-Access API"],
+    [8, "coreinit Thread-Synchronization API"],
+    [9, "coreinit Memory API"],
+    [12, "coreinit MP API"],
+    [15, "coreinit Thread API"],
+    [1, "GX2 API"],
+    [4, "Audio (AX/SND) API"],
+    [5, "Input (VPAD/KPAD) API"],
+    [6, "Socket / nsysnet API"],
+    [7, "nn_save API"],
+    [13, "nn_nfp (Amiibo) API"],
+    [18, "nn_fp (Friends) API"],
+    [19, "nn_boss (SpotPass) API"],
+    [20, "nn_ngc API"],
+    [43, "NFC API"],
+    [44, "ProcUI API"],
+    [45, "SWKBD API"],
+    [46, "H264 Decoder API"],
+  ]],
+  ["IOSU", [
+    [32, "IOSU General"],
+    [33, "IOSU ACP"],
+    [34, "IOSU ACT"],
+    [35, "IOSU BOSS"],
+    [36, "IOSU FPD"],
+    [37, "IOSU NIM / MCP"],
+    [38, "IOSU ODM / USB"],
+  ]],
+  ["Latte / GPU", [
+    [11, "Texture cache warnings"],
+    [14, "Graphic pack patches"],
+    [29, "Texture readback"],
+    [30, "Vulkan / WebGPU validation"],
+  ]],
 ];
 
 function getLogFlagsBigInt() {
+  if (!settings.logEnabled) return 0n;
   try { return BigInt("0x" + (settings.logFlagsHex || "0")); } catch { return 0n; }
 }
 function applyLogFlags() {
   if (!module?._cemu_web_set_log_flags) return;
   const v = getLogFlagsBigInt();
   module._cemu_web_set_log_flags(Number(v & 0xffffffffn), Number((v >> 32n) & 0xffffffffn));
+  module._cemu_web_set_advanced_ppc_log?.(settings.advancedPpcLog ? 1 : 0);
 }
 
 // ---------- Launch Game ----------
@@ -1240,6 +1663,8 @@ async function launchGame(g) {
       name: displayName(g),
       icon: g.icon,
       titleId: g.titleId,
+      version: g.version,
+      regionLabel: regionText(g.base.meta.region),
       gameProfile: gp,
       subPath: g.base.e.subPath || "",
       extraTitles,
@@ -1257,26 +1682,38 @@ async function startEmulator(path, gameUrl, info = {}) {
   const gp = info.gameProfile || null;
   if (gp?.startWithPadView) settings.onlyGamepad = true;
 
-  // Apply per-game controller overrides if set
-  const activeSlots = controllers.map((c) => ({ ...c }));
-  if (gp?.controllerType) activeSlots[0].type = gp.controllerType;
-  if (gp?.controllerProfile && profiles[gp.controllerProfile]) activeSlots[0].profile = gp.controllerProfile;
+  // Auto-install bundled open-source Wii U system fonts into OPFS if not present
+  ensureSharedFontsInstalled().catch(() => {});
+
+  // Apply per-game controller overrides (all 8 players) if set
+  const activeSlots = controllers.map((c) => ({ ...c, extraDevices: [...(c.extraDevices || [])] }));
+  let hasProfileCtrlOverride = false;
+  if (Array.isArray(gp?.controllers)) {
+    for (let i = 0; i < Math.min(MAX_PLAYERS, gp.controllers.length); i++) {
+      const ov = gp.controllers[i];
+      if (ov?.type) { activeSlots[i].type = ov.type; hasProfileCtrlOverride = true; }
+      if (ov?.profile && profiles[ov.profile]) { activeSlots[i].profile = ov.profile; hasProfileCtrlOverride = true; }
+    }
+  } else {
+    if (gp?.controllerType) { activeSlots[0].type = gp.controllerType; hasProfileCtrlOverride = true; }
+    if (gp?.controllerProfile && profiles[gp.controllerProfile]) { activeSlots[0].profile = gp.controllerProfile; hasProfileCtrlOverride = true; }
+  }
   input.setControllers(activeSlots, profiles);
 
   const gfxEnv = await buildGfxPacksEnv();
-
-  running = { path, ...info };
+  cachedGpuName = "";
+  running = { path, ...info, hasProfileCtrlOverride };
   ensureAudio();
   log(`start ${path}`);
   $("libraryView").hidden = true;
   $("gameView").hidden = false;
   const name = info.name || decodeURIComponent(path.split("/").pop());
   running.name = name;
-  $("titleInfo").textContent = name;
-  document.title = `${name} — Cemu Web`;
+  updateWindowTitle();
   $("fpsLabel").hidden = false;
   $("cpuLabel").hidden = false;
   applyLiveVideoSettings();
+  if (settings.padView) restorePadRect();
   paused = false;
   updatePauseUi();
   applyVpadUi();
@@ -1298,9 +1735,15 @@ async function startEmulator(path, gameUrl, info = {}) {
   }
 
   const noJit = !settings.jit || +settings.cpuMode === 0 || gp?.cpuMode === "Single-core interpreter" || query.has("nojit");
+  const useNullGpu = settings.renderer !== "webgpu" || gp?.graphicsApi === 0 || query.has("nogpu");
   const ctrlListEnv = query.get("controller") === "pro"
-    ? "pro,none,none,none"
+    ? "pro,none,none,none,none,none,none,none"
     : activeSlots.map((s) => s.type || "none").join(",");
+  const wiimoteExtEnv = activeSlots.map((s) => {
+    const pr = profiles[s.profile] || profiles.default || defaultProfile();
+    return (pr.wiimoteNunchuk ? 1 : 0) | (pr.wiimoteMotionPlus !== false ? 2 : 0);
+  }).join(",");
+  const chCode = settings.audioChannels === "mono" ? 0 : (settings.audioChannels === "surround" ? 2 : 1);
   const logFlagsBig = getLogFlagsBigInt();
 
   module = await CemuModule({
@@ -1313,17 +1756,26 @@ async function startEmulator(path, gameUrl, info = {}) {
       if (gameUrl) m.ENV.CEMU_GAME_URL = gameUrl;
       if (info.subPath) m.ENV.CEMU_WEB_LAUNCH_SUBPATH = info.subPath;
       if (info.extraTitles?.length) m.ENV.CEMU_WEB_EXTRA_TITLES = info.extraTitles.join("\n");
-      if (navigator.gpu && settings.renderer === "webgpu" && !query.has("nogpu")) {
+      if (navigator.gpu && !useNullGpu) {
         m.ENV.CEMU_WEB_CANVAS = "1";
         m.ENV.CEMU_WEB_PAD_CANVAS = "1";
       }
+      if (settings.powerPref && settings.powerPref !== "default") m.ENV.CEMU_WEB_POWER_PREF = settings.powerPref;
       if (noJit) m.ENV.CEMU_NOJIT = "1";
       m.ENV.CEMU_WEB_CONTROLLERS = ctrlListEnv;
+      m.ENV.CEMU_WEB_WIIMOTE_EXT = wiimoteExtEnv;
       m.ENV.CEMU_WEB_CONSOLE_LANG = String(+settings.consoleLang ?? 1);
       m.ENV.CEMU_WEB_CPU_MODE = String(+settings.cpuMode ?? 4);
       m.ENV.CEMU_WEB_ACCOUNT_ID = settings.accountId || "80000001";
       m.ENV.CEMU_WEB_NET_SERVICE = String(+settings.netService || 0);
+      if (settings.proxyServer) m.ENV.CEMU_WEB_PROXY_SERVER = settings.proxyServer;
       m.ENV.CEMU_WEB_AUDIO_DELAY = String(+settings.audioDelay || 4);
+      m.ENV.CEMU_WEB_TV_CHANNELS = String(chCode);
+      m.ENV.CEMU_WEB_TV_VOLUME = String(getVolume());
+      m.ENV.CEMU_WEB_PAD_VOLUME = String(+settings.padVolume ?? 70);
+      m.ENV.CEMU_WEB_PORTAL_VOLUME = String(+settings.portalVolume ?? 70);
+      m.ENV.CEMU_WEB_BOOT_SOUND = settings.bootSound !== false ? "1" : "0";
+      m.ENV.CEMU_WEB_AUDIO_AUX_ONLY = settings.audioAuxOnly ? "1" : "0";
       m.ENV.CEMU_WEB_VSYNC = String(+settings.vsync || 0);
       m.ENV.CEMU_WEB_UPSIDE_DOWN = settings.upsideDown ? "1" : "0";
       m.ENV.CEMU_WEB_DRAWDONE_SYNC = (settings.drawdoneSync || query.has("drawdonesync")) ? "1" : "0";
@@ -1332,6 +1784,13 @@ async function startEmulator(path, gameUrl, info = {}) {
       m.ENV.CEMU_WEB_SCALE_FILTER = `${+settings.upscaleFilter || 0},${+settings.downscaleFilter || 0}`;
       m.ENV.CEMU_WEB_TIMER_SHIFT = String(+settings.timerShift ?? 3);
       m.ENV.CEMU_WEB_PAD_OPEN = settings.padView ? "1" : "0";
+      m.ENV.CEMU_WEB_ADVANCED_PPC_LOG = settings.advancedPpcLog ? "1" : "0";
+      if (settings.dumpFlags) m.ENV.CEMU_WEB_DUMP_FLAGS = String(+settings.dumpFlags);
+      if (settings.usbMask) m.ENV.CEMU_WEB_EMULATED_USB = String(+settings.usbMask);
+      if (settings.gdbEnable) {
+        m.ENV.CEMU_WEB_GDB_ENABLE = "1";
+        m.ENV.CEMU_WEB_GDB_PORT = String(+settings.gdbPort || 1337);
+      }
       if (gfxEnv) m.ENV.CEMU_WEB_GFX_PACKS = gfxEnv;
       if (logFlagsBig > 0n && !query.has("logflags")) m.ENV.CEMU_LOG_FLAGS = "0x" + logFlagsBig.toString(16);
 
@@ -1361,8 +1820,9 @@ async function startEmulator(path, gameUrl, info = {}) {
   motion.attach(module);
   applyLiveVideoSettings();
   const netBridge = new CemuNetBridge();
-  if (!query.has("nonet") && (isLocalDevHost || query.has("wsnet"))) {
-    netBridge.attach(module);
+  const relayUrl = (settings.netRelayUrl || "").trim();
+  if (!query.has("nonet") && (isLocalDevHost || query.has("wsnet") || relayUrl)) {
+    netBridge.attach(module, relayUrl || null);
   } else {
     netBridge.markOffline(module);
   }
@@ -1520,7 +1980,23 @@ window.__cemuOnErrEulaDisappear = () => {
 
 window.__cemuPushNotification = (text, durationMs) => {
   if (!text) return;
-  notify("cemu_" + Date.now(), String(text), { iconName: "info", ttl: Math.max(1500, Math.min(10000, Number(durationMs) || 3500)) });
+  const s = String(text);
+  if (!settings.notifyFriends && /friend|online|playing/i.test(s)) return;
+  notify("cemu_" + Date.now(), s, { iconName: "info", ttl: Math.max(1500, Math.min(10000, Number(durationMs) || 3500)) });
+};
+
+window.__cemuOnBootProgress = (stage, cur, total) => {
+  if (!running || perf.booted) return;
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((cur / total) * 100));
+    notify("boot", `${stage}: ${cur}/${total} (${pct}%)`, { img: running.icon, iconName: running.icon ? null : "hourglass" });
+  } else if (stage) {
+    notify("boot", String(stage), { img: running.icon, iconName: running.icon ? null : "hourglass" });
+  }
+};
+
+window.__cemuRefreshGameList = () => {
+  if (!running) refreshGames();
 };
 
 window.__cemuShowSystemError = (title, msg) => {
@@ -1631,6 +2107,7 @@ window.addEventListener("keydown", (e) => {
   // Configurable native Cemu hotkeys
   if (!isTyping(e) && !e.repeat) {
     const hks = dialogs.getHotkeys();
+    if (matchHotkey(e, hks.exitFullscreen) && document.fullscreenElement) return e.preventDefault(), document.exitFullscreen();
     if ((e.key === "F11" || matchHotkey(e, hks.fullscreen)) && running) return e.preventDefault(), toggleFullscreen();
     if (matchHotkey(e, hks.pause) && running) return e.preventDefault(), togglePause();
     if (matchHotkey(e, hks.screenshot) && running) return e.preventDefault(), takeScreenshot(false);
@@ -1644,11 +2121,23 @@ window.addEventListener("keydown", (e) => {
   if (!running) {
     if (isTyping(e)) return;
     const list = sortedFiltered();
+    if (!list.length) return;
     const i = list.findIndex((g) => g.key === selectedKey);
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const n = list[Math.max(0, Math.min(list.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))];
+      const n = list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i) + (e.key === "ArrowDown" ? 1 : -1)))];
       if (n) select(n.key);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      select(list[0].key);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      select(list[list.length - 1].key);
+    } else if (e.key === "PageDown" || e.key === "PageUp") {
+      e.preventDefault();
+      const step = 8 * (e.key === "PageDown" ? 1 : -1);
+      const idx = Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i) + step));
+      select(list[idx].key);
     } else if (e.key === "Enter" && i >= 0) launchGame(list[i]);
     return;
   }
@@ -1691,12 +2180,18 @@ function ensureAudio() {
   if (!running) return;
   if (!audio) {
     audio = new CemuAudioOutput(module);
-    audio.setMono(settings.audioChannels === "mono");
+    audio.setChannelMode(settings.audioChannels || "stereo");
     audio.setDelayBlocks(+settings.audioDelay || 4);
     audio.setPadEnabled(settings.padAudioEnabled !== false);
     audio.setPadVolume(+settings.padVolume ?? 70);
     audio.setPadMuted(!!settings.padMuted);
+    audio.setPortalVolume(+settings.portalVolume ?? 70);
     audio.setMicVolume(+settings.micVolume || 100);
+    if (settings.audioOutDevice) audio.setOutputDevice(settings.audioOutDevice).catch(() => {});
+    if (settings.micInDevice) audio.setMicDevice(settings.micInDevice);
+    audio.onMicRequestedChange = (req) => {
+      if ($("micReqBadge")) $("micReqBadge").hidden = !req;
+    };
     audio.setPaused(paused);
     window.cemuAudio = audio;
     syncVolumeUi();
@@ -1748,8 +2243,11 @@ function syncVolumeUi() {
   const delay = +settings.audioDelay || 4;
   $("audioDelayOut").textContent = `${delay * 12} ms`;
   if ($("padVolOut")) $("padVolOut").textContent = `${+settings.padVolume ?? 70}%`;
+  if ($("portalVolOut")) $("portalVolOut").textContent = `${+settings.portalVolume ?? 70}%`;
   if ($("micVolOut")) $("micVolOut").textContent = `${+settings.micVolume || 100}%`;
   if ($("vpadOpacityOut")) $("vpadOpacityOut").textContent = `${+settings.vpadOpacity || 60}%`;
+  if ($("ovAlphaOut")) $("ovAlphaOut").textContent = `${+settings.overlayAlpha || 100}%`;
+  if ($("notifyAlphaOut")) $("notifyAlphaOut").textContent = `${+settings.notifyAlpha || 100}%`;
 }
 
 $("volume").addEventListener("input", (e) => setVolume(+e.target.value));
@@ -1781,6 +2279,7 @@ document.querySelectorAll(".menu-title").forEach((ti) => {
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".has-sub")) closeMenus();
   if (!e.target.closest("#ctxMenu")) $("ctxMenu").hidden = true;
+  if (!e.target.closest("#colCtxMenu") && $("colCtxMenu")) $("colCtxMenu").hidden = true;
 });
 document.addEventListener("contextmenu", (e) => {
   if (!e.target.closest("[data-key]") && !e.target.closest("input")) e.preventDefault();
@@ -1854,31 +2353,81 @@ function renderCpuMenus() {
 function renderDebugLogMenu() {
   const m = $("debugLogMenu");
   m.innerHTML = "";
-  const cur = getLogFlagsBigInt();
-  for (const [bit, label] of LOG_CHANNELS) {
-    const mask = 1n << BigInt(bit);
-    const on = (cur & mask) !== 0n;
-    const b = document.createElement("button");
-    b.innerHTML = `<i></i><span>${esc(label)}</span><span class="check">${check(on)}</span>`;
-    b.onclick = () => {
-      const next = on ? (cur & ~mask) : (cur | mask);
-      settings.logFlagsHex = next.toString(16);
-      saveSettings();
-      applyLogFlags();
-      renderDebugLogMenu();
-    };
-    m.append(b);
+
+  const bEn = document.createElement("button");
+  bEn.innerHTML = `<i></i><span>Enable logging</span><span class="check">${check(settings.logEnabled !== false)}</span>`;
+  bEn.onclick = () => {
+    settings.logEnabled = settings.logEnabled === false;
+    saveSettings();
+    applyLogFlags();
+    renderDebugLogMenu();
+  };
+  m.append(bEn);
+
+  const bAdv = document.createElement("button");
+  bAdv.innerHTML = `<i></i><span>Advanced PPC logging</span><span class="check">${check(!!settings.advancedPpcLog)}</span>`;
+  bAdv.onclick = () => {
+    settings.advancedPpcLog = !settings.advancedPpcLog;
+    saveSettings();
+    applyLogFlags();
+    renderDebugLogMenu();
+  };
+  m.append(bAdv, document.createElement("hr"));
+
+  let cur = 0n;
+  try { cur = BigInt("0x" + (settings.logFlagsHex || "0")); } catch {}
+  for (const [groupName, items] of LOG_GROUPS) {
+    const host = document.createElement("div");
+    host.className = "submenu-host";
+    const trig = document.createElement("button");
+    trig.className = "has-sub";
+    trig.innerHTML = `<i></i><span>${esc(groupName)}</span><span class="arrow">${icon("chevron")}</span>`;
+    const sub = document.createElement("div");
+    sub.className = "menu-items submenu";
+    for (const [bit, label] of items) {
+      const mask = 1n << BigInt(bit);
+      const on = (cur & mask) !== 0n;
+      const b = document.createElement("button");
+      b.innerHTML = `<i></i><span>${esc(label)}</span><span class="check">${check(on)}</span>`;
+      b.onclick = () => {
+        const next = on ? (cur & ~mask) : (cur | mask);
+        settings.logFlagsHex = next.toString(16);
+        saveSettings();
+        applyLogFlags();
+        renderDebugLogMenu();
+      };
+      sub.append(b);
+    }
+    host.append(trig, sub);
+    m.append(host);
   }
 }
 
+$("debugDumpMenu")?.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dump-bit]");
+  if (!b) return;
+  const bit = +b.dataset.dumpBit;
+  settings.dumpFlags = (+settings.dumpFlags || 0) ^ bit;
+  saveSettings();
+  module?._cemu_web_set_dump_flags?.(+settings.dumpFlags);
+  updateMenus();
+});
+
 function updateMenus() {
   document.querySelectorAll(".needs-run").forEach((b) => (b.disabled = !running));
+  document.querySelectorAll(".needs-idle").forEach((b) => (b.disabled = !!running));
   document.querySelectorAll('[data-action="import"], [data-action="importWua"], [data-action="refresh"], [data-action="backupImport"]').forEach((b) => (b.disabled = !!running));
   $("jitCheck").innerHTML = check(settings.jit);
   $("statsCheck").innerHTML = check(settings.overlayPos !== "off");
   $("onlyGamepadCheck").innerHTML = check(settings.onlyGamepad);
   $("padViewCheck").innerHTML = check(settings.padView);
   if ($("vpadCheck")) $("vpadCheck").innerHTML = check(settings.vpad);
+  if ($("audioAuxCheck")) $("audioAuxCheck").innerHTML = check(!!settings.audioAuxOnly);
+  const df = +settings.dumpFlags || 0;
+  if ($("dumpTexCheck")) $("dumpTexCheck").innerHTML = check(!!(df & 1));
+  if ($("dumpShaderCheck")) $("dumpShaderCheck").innerHTML = check(!!(df & 2));
+  if ($("dumpRecompCheck")) $("dumpRecompCheck").innerHTML = check(!!(df & 4));
+  if ($("dumpHttpCheck")) $("dumpHttpCheck").innerHTML = check(!!(df & 8));
   updatePauseUi();
   applyVpadUi();
   $("upsideDownCheck").innerHTML = check(settings.upsideDown);
@@ -1905,6 +2454,19 @@ function toggleLog() {
   }
 }
 
+let fsCursorTimer = 0;
+function resetFsCursorTimer() {
+  document.body.classList.remove("fs-hide-cursor");
+  clearTimeout(fsCursorTimer);
+  if (document.fullscreenElement) {
+    fsCursorTimer = setTimeout(() => {
+      if (document.fullscreenElement && !document.querySelector(".menu.open")) {
+        document.body.classList.add("fs-hide-cursor");
+      }
+    }, 3000);
+  }
+}
+
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();
   else (settings.fullscreenMenubar ? document.documentElement : $("stage")).requestFullscreen().catch(() => {});
@@ -1912,12 +2474,20 @@ function toggleFullscreen() {
 document.addEventListener("fullscreenchange", () => {
   const isFs = !!document.fullscreenElement;
   document.body.classList.toggle("fs-hide-chrome", isFs);
-  if (!isFs) document.body.classList.remove("fs-show-menu");
+  if (!isFs) {
+    document.body.classList.remove("fs-show-menu", "fs-hide-cursor");
+    clearTimeout(fsCursorTimer);
+  } else {
+    resetFsCursorTimer();
+  }
+  module?._cemu_web_set_fullscreen?.(isFs ? 1 : 0);
 });
 window.addEventListener("mousemove", (e) => {
-  if (!document.fullscreenElement || !settings.fullscreenMenubar) return;
-  if (e.clientY <= 4) document.body.classList.add("fs-show-menu");
-  else if (e.clientY > 40 && !document.querySelector(".menu.open")) document.body.classList.remove("fs-show-menu");
+  if (!document.fullscreenElement) return;
+  resetFsCursorTimer();
+  if (!settings.fullscreenMenubar) return;
+  if (e.clientY <= 28) document.body.classList.add("fs-show-menu");
+  else if (e.clientY > 52 && !document.querySelector(".menu.open")) document.body.classList.remove("fs-show-menu");
 });
 $("canvas").addEventListener("dblclick", () => {
   if (!input.profile.mouseLook) toggleFullscreen();
@@ -1955,13 +2525,23 @@ document.querySelectorAll("dialog").forEach((d) =>
 function showAbout() {
   const yn = (b) => t(b ? "about.yes" : "about.no");
   const hasJspi = typeof WebAssembly !== "undefined" && typeof WebAssembly.Suspending === "function";
+  const licenses = [
+    "Cemu (Mozilla Public License 2.0) — https://github.com/cemu-project/Cemu",
+    "ZArchive (MIT) — Wii U Archive (.wua) compression",
+    "naga (Apache-2.0 / MIT) — GLSL/SPIR-V to WGSL shader translator",
+    "Dear ImGui (MIT) — Overlay & debug primitives",
+    "fmt (MIT), pugixml (MIT), zstd (BSD-3-Clause), libcurl (curl), OpenSSL (Apache-2.0)",
+    "libih264d (Apache-2.0) — Android AOSP H.264 Software Decoder (NOTICE preserved)",
+    "Google Noto Sans / Roboto (SIL OFL / Apache-2.0) — Bundled Wii U shared fonts",
+  ].join("\n");
   showDialog(
     t("about.title"),
     `<div class="about-head"><div class="about-logo"></div>
-       <div><b style="font-size:15px">Cemu Web</b><br><span class="muted">${esc(t("about.subtitle"))}</span></div></div>
+       <div><b style="font-size:15px">Cemu Web (Cemu 2.6)</b><br><span class="muted">${esc(t("about.subtitle"))}</span></div></div>
      <p>${esc(t("about.tech"))}</p>
      <p class="muted">${esc(t("about.legal"))}</p>
-     <p class="muted">${esc(t("about.env", { gpu: yn(navigator.gpu), coi: yn(crossOriginIsolated), jspi: yn(hasJspi), cpu: navigator.hardwareConcurrency }))}</p>`
+     <p class="muted">${esc(t("about.env", { gpu: yn(navigator.gpu), coi: yn(crossOriginIsolated), jspi: yn(hasJspi), cpu: navigator.hardwareConcurrency }))}</p>
+     <details style="margin-top:8px"><summary style="cursor:pointer">${esc(t("about.licenses"))}</summary><div class="license-box">${esc(licenses)}</div></details>`
   );
 }
 
@@ -2040,16 +2620,72 @@ $("backupZipInput")?.addEventListener("change", async (e) => {
 
 let currentTab = "general";
 
+async function renderGamePathsList() {
+  const host = $("gamePathsList");
+  if (!host) return;
+  host.innerHTML = "";
+  const mounts = await listLocalMounts();
+  if (!mounts.length) {
+    host.innerHTML = `<div class="path-item muted">${esc(t("set.noGamePaths"))}</div>`;
+    return;
+  }
+  for (const m of mounts) {
+    const row = document.createElement("div");
+    row.className = "path-item";
+    row.innerHTML = `<span>${esc(m.name)} <span class="muted">(${esc(m.kind)})</span></span>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "win-btn sm";
+    btn.textContent = t("set.removePath");
+    btn.disabled = !!running;
+    btn.onclick = async () => {
+      await removeLocalMount(m.id);
+      await renderGamePathsList();
+      await refreshGames();
+    };
+    row.append(btn);
+    host.append(row);
+  }
+}
+
+$("addGamePathBtn")?.addEventListener("click", () => {
+  if (running) return;
+  $("settingsDlg").close();
+  importFolder();
+});
+
+async function refreshAudioDeviceSelects() {
+  const outSel = $("audioOutDevice");
+  const inSel = $("micInDevice");
+  if (!outSel && !inSel) return;
+  const { outputs, inputs } = await enumerateAudioDevices();
+  if (outSel) {
+    outSel.innerHTML = `<option value="">${esc(t("set.deviceDefault"))}</option>`;
+    for (const d of outputs) {
+      outSel.append(new Option(d.label || `Output ${d.deviceId.slice(0, 8)}`, d.deviceId, false, settings.audioOutDevice === d.deviceId));
+    }
+  }
+  if (inSel) {
+    inSel.innerHTML = `<option value="">${esc(t("set.deviceDefault"))}</option>`;
+    for (const d of inputs) {
+      inSel.append(new Option(d.label || `Mic ${d.deviceId.slice(0, 8)}`, d.deviceId, false, settings.micInDevice === d.deviceId));
+    }
+  }
+}
+
 function openSettings(tab = "general") {
   const dlg = $("settingsDlg");
   dlg.querySelectorAll("[data-set]").forEach((el) => {
     const k = el.dataset.set;
     if (k === "volume" || k === "muted" || k === "lang") return;
     if (el.type === "checkbox") el.checked = !!settings[k];
-    else el.value = settings[k];
+    else el.value = settings[k] ?? "";
   });
+  if ($("displayGammaInput")) $("displayGammaInput").disabled = !!settings.displaySrgb;
   renderLangMenu();
   renderConsoleLangMenus();
+  renderGamePathsList();
+  refreshAudioDeviceSelects();
   dialogs.refreshAccountsUi();
   syncVolumeUi();
   selectTab(tab);
@@ -2085,25 +2721,34 @@ $("settingsDlg").addEventListener("input", (e) => {
   else if (el.type === "number" || el.type === "range") settings[k] = +el.value;
   else settings[k] = el.value;
 
+  if (k === "displaySrgb" && $("displayGammaInput")) $("displayGammaInput").disabled = !!settings.displaySrgb;
   if (k === "cpuMode") settings.jit = +settings.cpuMode !== 0;
   if (k === "jit") settings.cpuMode = settings.jit ? (+settings.cpuMode || 4) : 0;
   if (k === "audioDelay") {
     $("audioDelayOut").textContent = `${+settings.audioDelay * 12} ms`;
     audio?.setDelayBlocks(+settings.audioDelay);
   }
-  if (k === "audioChannels") audio?.setMono(settings.audioChannels === "mono");
+  if (k === "audioChannels") audio?.setChannelMode(settings.audioChannels);
+  if (k === "audioOutDevice") audio?.setOutputDevice(settings.audioOutDevice).catch(() => {});
+  if (k === "micInDevice") audio?.setMicDevice(settings.micInDevice);
   if (k === "padAudioEnabled") audio?.setPadEnabled(settings.padAudioEnabled);
   if (k === "padVolume") {
     if ($("padVolOut")) $("padVolOut").textContent = `${+settings.padVolume}%`;
     audio?.setPadVolume(+settings.padVolume);
   }
   if (k === "padMuted") audio?.setPadMuted(settings.padMuted);
+  if (k === "portalVolume") {
+    if ($("portalVolOut")) $("portalVolOut").textContent = `${+settings.portalVolume}%`;
+    audio?.setPortalVolume(+settings.portalVolume);
+  }
   if (k === "micVolume") {
     if ($("micVolOut")) $("micVolOut").textContent = `${+settings.micVolume}%`;
     audio?.setMicVolume(+settings.micVolume);
   }
   if (k === "realMic") applyRealMicSetting(settings.realMic);
   if (k === "vpad" || k === "vpadOpacity") applyVpadUi();
+  if (k === "overlayAlpha" && $("ovAlphaOut")) $("ovAlphaOut").textContent = `${+settings.overlayAlpha}%`;
+  if (k === "notifyAlpha" && $("notifyAlphaOut")) $("notifyAlphaOut").textContent = `${+settings.notifyAlpha}%`;
   if (k === "keepAwake") syncWakeLock();
 
   saveSettings();
@@ -2111,8 +2756,8 @@ $("settingsDlg").addEventListener("input", (e) => {
   applyLiveVideoSettings();
   renderOverlay();
   updateMenus();
-  if (!running && (k === "view" || k === "httpSource")) k === "httpSource" ? refreshGames() : renderLibrary();
-  if (running && (k === "jit" || k === "cpuMode" || k === "renderer" || k === "drawdoneSync" || k === "consoleLang") && before !== settings[k]) setStatus("status.nextRun");
+  if (!running && (k === "view" || k === "httpSource" || k === "consoleLang")) (k === "httpSource" || k === "consoleLang") ? refreshGames() : renderLibrary();
+  if (running && (k === "jit" || k === "cpuMode" || k === "renderer" || k === "powerPref" || k === "drawdoneSync" || k === "consoleLang" || k === "gdbEnable" || k === "gdbPort") && before !== settings[k]) setStatus("status.nextRun");
 });
 
 // ---------- input settings window (Controllers 1..4 + Keyboard/Mouse + Gamepad API) ----------
@@ -2155,7 +2800,7 @@ function renderGamepadDeviceList() {
   const pads = listConnectedGamepads();
   const sel = $("inGpIndex");
   sel.innerHTML = "";
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < MAX_PLAYERS; i++) {
     const p = pads.find((x) => x.index === i);
     const label = p ? `#${i + 1}: ${p.id.slice(0, 34)}` : t("in.gpSlot", { n: i + 1 });
     sel.append(new Option(label, String(i), false, slot.gamepadIndex === i));
@@ -2163,16 +2808,64 @@ function renderGamepadDeviceList() {
   const activePad = pads.find((x) => x.index === slot.gamepadIndex) || (activeSlot === 0 ? pads[0] : null);
   const st = $("inGpStatus");
   if (activePad) {
-    st.innerHTML = `<span class="gp-dot on"></span><span>${esc(activePad.id.slice(0, 46))}</span>`;
+    const hasVib = !!(activePad.vibrationActuator || activePad.hapticActuators?.length);
+    st.innerHTML = `<span class="gp-dot on"></span><span>${esc(activePad.id.slice(0, 42))}${hasVib ? " · Rumble" : ""}</span>`;
   } else {
     st.innerHTML = `<span class="gp-dot"></span><span>${esc(t("in.gpNone"))}</span>`;
   }
+  // Extra combined devices bar
+  const extraEl = $("inExtraDevices");
+  if (extraEl) {
+    extraEl.innerHTML = `<span class="muted" style="font-size:11.5px">${esc(t("in.extraDevices"))}:</span>`;
+    const extras = slot.extraDevices || [];
+    extras.forEach((d, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "dev-chip";
+      const lbl = d.api === "kbm" ? "Keyboard / Mouse" : `Gamepad #${(d.gamepadIndex || 0) + 1}`;
+      chip.innerHTML = `<span>${esc(lbl)}</span><button type="button" data-rm-extra="${idx}" title="Remove">×</button>`;
+      extraEl.append(chip);
+    });
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "win-btn sm";
+    addBtn.textContent = t("in.addDevice");
+    addBtn.onclick = () => {
+      if (!Array.isArray(slot.extraDevices)) slot.extraDevices = [];
+      const wantKbm = slot.api === "gamepad" && !slot.extraDevices.some((x) => x.api === "kbm");
+      if (wantKbm) {
+        slot.extraDevices.push({ api: "kbm", gamepadIndex: 0 });
+      } else {
+        const nextIdx = (slot.gamepadIndex + slot.extraDevices.length + 1) % 4;
+        slot.extraDevices.push({ api: "gamepad", gamepadIndex: nextIdx });
+      }
+      commitControllers();
+      renderGamepadDeviceList();
+    };
+    extraEl.append(addBtn);
+  }
+}
+
+$("inExtraDevices")?.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-rm-extra]");
+  if (!b) return;
+  const slot = currentSlot();
+  slot.extraDevices?.splice(+b.dataset.rmExtra, 1);
+  commitControllers();
+  renderGamepadDeviceList();
+});
+
+function syncDeadzoneRings(p) {
+  const dzL = Math.max(0, Math.min(50, p.deadzoneL ?? p.deadzone ?? 15));
+  const dzR = Math.max(0, Math.min(50, p.deadzoneR ?? p.deadzone ?? 15));
+  if ($("stickLDzRing")) { $("stickLDzRing").style.width = (dzL * 1.6) + "%"; $("stickLDzRing").style.height = (dzL * 1.6) + "%"; }
+  if ($("stickRDzRing")) { $("stickRDzRing").style.width = (dzR * 1.6) + "%"; $("stickRDzRing").style.height = (dzR * 1.6) + "%"; }
 }
 
 function renderMapping() {
   const slot = currentSlot();
   const p = profile();
   $("controllerTabs").querySelectorAll("button").forEach((b) => b.classList.toggle("active", +b.dataset.slot === activeSlot));
+  if ($("inGameOverrideWarn")) $("inGameOverrideWarn").hidden = !running?.hasProfileCtrlOverride;
   $("inControllerType").value = slot.type;
   $("inApi").value = slot.api;
   renderGamepadDeviceList();
@@ -2209,12 +2902,32 @@ function renderMapping() {
       grid.append(g);
     }
 
-    $("inDeadzone").value = p.deadzone ?? 15;
-    $("inDeadzoneOut").textContent = (p.deadzone ?? 15) + "%";
-    $("inRange").value = p.range ?? 100;
-    $("inRangeOut").textContent = (p.range ?? 100) + "%";
+    const setSld = (id, outId, val, unit = "%") => {
+      if ($(id)) $(id).value = val;
+      if ($(outId)) $(outId).textContent = val + unit;
+    };
+    setSld("inDeadzoneL", "inDeadzoneLOut", p.deadzoneL ?? p.deadzone ?? 15);
+    setSld("inRangeL", "inRangeLOut", p.rangeL ?? p.range ?? 100);
+    setSld("inDeadzoneR", "inDeadzoneROut", p.deadzoneR ?? p.deadzone ?? 15);
+    setSld("inRangeR", "inRangeROut", p.rangeR ?? p.range ?? 100);
+    setSld("inDeadzoneTrig", "inDeadzoneTrigOut", p.deadzoneTrigger ?? 10);
+    setSld("inRangeTrig", "inRangeTrigOut", p.rangeTrigger ?? 100);
+    setSld("inRumbleStrength", "inRumbleStrengthOut", p.rumbleStrength ?? 70);
+    syncDeadzoneRings(p);
+
     $("inSwapAB").checked = !!p.swapAB;
     $("inRumble").checked = p.rumble !== false;
+    if ($("inToggleScreenWrap")) $("inToggleScreenWrap").hidden = slot.type !== "gamepad";
+    if ($("inToggleScreen")) $("inToggleScreen").checked = !!p.toggleScreen;
+
+    if ($("inWiimoteBox")) {
+      $("inWiimoteBox").hidden = slot.type !== "wiimote";
+      $("inWmMpls").checked = p.wiimoteMotionPlus !== false;
+      $("inWmNunchuk").checked = !!p.wiimoteNunchuk;
+      $("inWmIrMouse").checked = p.wiimoteIrMouse !== false;
+      setSld("inPacketDelay", "inPacketDelayOut", p.packetDelay ?? 0, " ms");
+    }
+
     $("inMouseBox").hidden = activeSlot !== 0;
     $("inMouseLook").checked = !!p.mouseLook;
     $("inSens").value = p.sensitivity;
@@ -2222,7 +2935,8 @@ function renderMapping() {
     $("inInvertY").checked = !!p.invertY;
     $("inTouch").checked = p.touch !== false;
     $("inGyro").checked = p.gyro !== false;
-    $("inMotionBox").hidden = activeSlot !== 0;
+    $("inMotionBox").hidden = false;
+    if ($("inMotionPlayer")) $("inMotionPlayer").value = String(motion.targetPlayer || 0);
     renderMotionUi();
   }
   renderProfiles();
@@ -2280,6 +2994,15 @@ $("inMotionSensor")?.addEventListener("change", async (e) => {
   }
 });
 
+$("inMotionCalibrate")?.addEventListener("click", async () => {
+  await motion.calibrateGyro(35);
+  setStatus("in.calibrated");
+});
+
+$("inMotionPlayer")?.addEventListener("change", (e) => {
+  motion.setTargetPlayer(+e.target.value || 0);
+});
+
 function updateStickPreview() {
   if (!$("inputDlg").open) { stickRaf = 0; return; }
   stickRaf = requestAnimationFrame(updateStickPreview);
@@ -2320,6 +3043,8 @@ function startBindCapture(el) {
   if (captureEl) cancelBindCapture();
   captureEl = el;
   const id = +el.dataset.bind;
+  const allIds = [...$("mapGrid").querySelectorAll("[data-bind]")].map((x) => +x.dataset.bind);
+  const curIdx = allIds.indexOf(id);
   let left = 5;
   el.classList.add("waiting");
   el.textContent = t("in.waiting", { s: left });
@@ -2341,6 +3066,10 @@ function startBindCapture(el) {
     }
     commitControllers();
     renderMapping();
+    if ($("inAutoAdvance")?.checked && curIdx >= 0 && curIdx + 1 < allIds.length) {
+      const nextBtn = $("mapGrid").querySelector(`[data-bind="${allIds[curIdx + 1]}"]`);
+      if (nextBtn) setTimeout(() => startBindCapture(nextBtn), 80);
+    }
   });
 }
 
@@ -2395,10 +3124,53 @@ $("inControllerType").onchange = (e) => {
 };
 $("inApi").onchange = (e) => { currentSlot().api = e.target.value; commitControllers(); };
 $("inGpIndex").onchange = (e) => { currentSlot().gamepadIndex = +e.target.value; commitControllers(); renderGamepadDeviceList(); };
-$("inDeadzone").oninput = (e) => { profile().deadzone = +e.target.value; $("inDeadzoneOut").textContent = e.target.value + "%"; commitControllers(); };
-$("inRange").oninput = (e) => { profile().range = +e.target.value; $("inRangeOut").textContent = e.target.value + "%"; commitControllers(); };
+
+const bindStickSlider = (id, outId, prop, unit = "%", legacyProp = null) => {
+  $(id)?.addEventListener("input", (e) => {
+    const v = +e.target.value;
+    profile()[prop] = v;
+    if (legacyProp) profile()[legacyProp] = v;
+    if ($(outId)) $(outId).textContent = v + unit;
+    syncDeadzoneRings(profile());
+    commitControllers();
+  });
+};
+bindStickSlider("inDeadzoneL", "inDeadzoneLOut", "deadzoneL", "%", "deadzone");
+bindStickSlider("inRangeL", "inRangeLOut", "rangeL", "%", "range");
+bindStickSlider("inDeadzoneR", "inDeadzoneROut", "deadzoneR", "%");
+bindStickSlider("inRangeR", "inRangeROut", "rangeR", "%");
+bindStickSlider("inDeadzoneTrig", "inDeadzoneTrigOut", "deadzoneTrigger", "%");
+bindStickSlider("inRangeTrig", "inRangeTrigOut", "rangeTrigger", "%");
+bindStickSlider("inRumbleStrength", "inRumbleStrengthOut", "rumbleStrength", "%");
+bindStickSlider("inPacketDelay", "inPacketDelayOut", "packetDelay", " ms");
+
 $("inSwapAB").onchange = (e) => { profile().swapAB = e.target.checked; commitControllers(); };
 $("inRumble").onchange = (e) => { profile().rumble = e.target.checked; commitControllers(); };
+$("inToggleScreen")?.addEventListener("change", (e) => { profile().toggleScreen = e.target.checked; commitControllers(); });
+$("inTestRumble")?.addEventListener("click", () => { input.testRumble(activeSlot); });
+$("inClearAll")?.addEventListener("click", () => {
+  if (captureEl) cancelBindCapture();
+  const targetMap = bindMode === "gp" ? profile().gpMap : profile().map;
+  for (const k of Object.keys(targetMap)) delete targetMap[k];
+  commitControllers();
+  renderMapping();
+});
+$("inCalibrate")?.addEventListener("click", async () => {
+  input.calibrateSlot(activeSlot);
+  commitControllers();
+  await motion.calibrateGyro(25);
+  setStatus("in.calibrated");
+});
+
+const syncWiimoteExt = () => {
+  const p = profile();
+  commitControllers();
+  module?._cemu_web_set_wiimote_ext?.(activeSlot, p.wiimoteNunchuk ? 1 : 0, p.wiimoteMotionPlus !== false ? 1 : 0);
+};
+$("inWmMpls")?.addEventListener("change", (e) => { profile().wiimoteMotionPlus = e.target.checked; syncWiimoteExt(); });
+$("inWmNunchuk")?.addEventListener("change", (e) => { profile().wiimoteNunchuk = e.target.checked; syncWiimoteExt(); });
+$("inWmIrMouse")?.addEventListener("change", (e) => { profile().wiimoteIrMouse = e.target.checked; commitControllers(); });
+
 $("inMouseLook").onchange = (e) => { profile().mouseLook = e.target.checked; commitControllers(); };
 $("inSens").oninput = (e) => { profile().sensitivity = +e.target.value; $("inSensOut").textContent = e.target.value + "%"; commitControllers(); };
 $("inInvertY").onchange = (e) => { profile().invertY = e.target.checked; commitControllers(); };
@@ -2409,6 +3181,10 @@ $("profileSelect").onchange = (e) => {
   commitControllers();
   renderMapping();
 };
+$("profileSave")?.addEventListener("click", () => {
+  commitControllers();
+  setStatus("prof.saved");
+});
 $("profileSaveAs").onclick = () => {
   const cur = profileName();
   const n = (prompt(t("in.saveAsPrompt"), cur === "default" ? "" : cur) || "").trim();
@@ -2444,7 +3220,7 @@ function openInput() {
   if (!stickRaf) stickRaf = requestAnimationFrame(updateStickPreview);
 }
 
-// ---------- initialize secondary native Cemu dialogs ----------
+// ---------- initialize secondary native Cemu dialogs & Desktop/Debug Tools ----------
 
 const dialogs = initDialogs({
   settings,
@@ -2453,17 +3229,119 @@ const dialogs = initDialogs({
   displayName,
   getProfiles: () => profiles,
   isRunning: () => !!running,
+  getModule: () => module,
+  launchGame,
+  showDialog,
   setStatus,
   notify,
   updateMenus,
   refreshGames,
 });
 
+const tools = initToolsUi({
+  settings,
+  saveSettings,
+  isRunning: () => !!running,
+  getModule: () => module,
+  getRunningInfo: () => running,
+  getAccounts: () => dialogs.getAccounts(),
+  importFolder,
+  importWua,
+  openGfxPacks: () => dialogs.openGfxPacks(running?.titleId || ""),
+  openInput,
+  openSettings,
+  changeLanguage,
+  applyTheme,
+  setStatus,
+  notify,
+  showDialog,
+  refreshOnlineBadge: () => dialogs.refreshOnlineBadge(),
+});
+
+// Controller Hotkeys (Gamepad button + optional Modifier)
+input.onControllerHotkey = (code, downNow) => {
+  if (input.capture || dialogs.isCapturingHotkey() || document.querySelector("dialog[open]")) return;
+  const modBtn = dialogs.getCtrlHotkeyMod();
+  if (modBtn && !downNow.has(modBtn)) return;
+  if (modBtn && code === modBtn) return;
+  const chks = dialogs.getCtrlHotkeys();
+  for (const [act, bound] of Object.entries(chks)) {
+    if (bound && bound === code) {
+      if (act === "fullscreen" && running) toggleFullscreen();
+      else if (act === "exitFullscreen" && document.fullscreenElement) document.exitFullscreen();
+      else if (act === "pause" && running) togglePause();
+      else if (act === "screenshot" && running) takeScreenshot(false);
+      else if (act === "fastForward" && running) setTimerShift(settings.timerShift < 3 ? 3 : 1);
+      else if (act === "onlyGamepad") toggleOnlyGamepad();
+      else if (act === "padView") togglePadView();
+      else if (act === "mute") setMuted(!getMuted());
+      else if (act === "stop" && running) stopEmulator();
+      break;
+    }
+  }
+};
+
+async function exportCrashlogFile() {
+  let content = "";
+  if (module?._cemu_web_dump_crashlog) {
+    try {
+      module._cemu_web_dump_crashlog();
+      const txt = await readOpfsText("cemu/crashlog.txt");
+      if (txt) content = txt;
+    } catch {}
+  }
+  if (!content) {
+    content = [
+      `Cemu Web Crashlog / Diagnostic Report (${new Date().toISOString()})`,
+      `UA: ${navigator.userAgent}`,
+      `COI: ${crossOriginIsolated} | WebGPU: ${!!navigator.gpu} | Threads: ${navigator.hardwareConcurrency}`,
+      `Running: ${running ? `${running.name} (${running.titleId || ""})` : "Idle"}`,
+      "",
+      "--- Recent Log ---",
+      ...window.cemuLogLines.slice(-1500),
+    ].join("\n");
+  }
+  downloadBlob(new Blob([content], { type: "text/plain" }), `cemu_web_crashlog_${Date.now()}.txt`);
+}
+
 // ---------- actions ----------
 
 const actions = {
   importWua,
   import: importFolder,
+  installMlc: () => { if (!running) $("mlcInstallInput")?.click(); },
+  onlineFiles: () => tools.openOnlineFiles(),
+  memSearcher: () => tools.openMemSearcher(),
+  usbDevices: () => tools.openUsbDevices(),
+  dlMgr: () => tools.openDlMgr(),
+  ppcThreads: () => tools.openPpcThreads(),
+  audioDbg: () => tools.openAudioDbg(),
+  texCache: () => tools.openTexCache(),
+  ppcDbg: () => tools.openPpcDbg(),
+  gettingStarted: () => tools.openGettingStarted(),
+  exportCrashlog: exportCrashlogFile,
+  dumpRam: () => {
+    if (module?._cemu_web_dump_ram?.()) {
+      notify("dumpRam", "RAM (MEM1/MEM2) dumped to /opfs/cemu/dump/ram", { iconName: "memory", ttl: 3200 });
+    }
+  },
+  dumpRpx: () => {
+    if (module?._cemu_web_dump_rpx?.()) {
+      notify("dumpRpx", "Current RPX dumped to /opfs/cemu/dump/rpx", { iconName: "package", ttl: 3200 });
+    }
+  },
+  audioAuxOnly: () => {
+    settings.audioAuxOnly = !settings.audioAuxOnly;
+    saveSettings();
+    module?._cemu_web_set_audio_aux_only?.(settings.audioAuxOnly ? 1 : 0);
+    updateMenus();
+  },
+  exportNfc: async () => {
+    const rec = getRecentNfc();
+    if (!rec.length) { showDialog("NFC", "<p>No staged Amiibo / NFC file found yet.</p>"); return; }
+    const bytes = await exportNfcFile(rec[0].wasmPath);
+    if (bytes) downloadBlob(new Blob([bytes], { type: "application/octet-stream" }), rec[0].name || "amiibo.bin");
+  },
   refresh: refreshGames,
   pause: togglePause,
   stop: stopEmulator,
@@ -2477,10 +3355,12 @@ const actions = {
   screenshot: () => takeScreenshot(false),
   scanNfc: () => $("nfcFileInput").click(),
   clearCache: async () => {
+    if (!confirm(t("file.clearCache") + "?")) return;
     const n = await clearShaderCache(null);
     setStatus("status.cacheCleared", { n });
   },
   clearSpotPass: async () => {
+    if (running) return;
     await clearSpotPassCache();
     setStatus("status.spotPassCleared");
   },
@@ -2546,6 +3426,8 @@ document.addEventListener("click", (e) => {
   applyTheme();
   applyScreenMode();
   ensureLocalSwReady();
+  // Install bundled default gameProfiles (236 titles) into OPFS once in background
+  ensureDefaultGameProfilesInstalled().catch(() => {});
   await dialogs.refreshAccountsUi();
   updateMenus();
   setStatus("status.ready");
@@ -2558,4 +3440,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   await refreshGames();
+  if (!localStorage.getItem("cemu.firstRunDone") && library.length === 0 && !isLocalDevHost) {
+    tools.openGettingStarted();
+  }
 })();

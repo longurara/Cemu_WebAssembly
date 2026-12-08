@@ -643,3 +643,171 @@ dialog.sys-modal { width: 460px; max-width: calc(100vw - 24px); }
   font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted);
   margin-top: 4px; padding: 4px 8px; border-radius: 4px; background: var(--input); border: 1px solid var(--input-line);
 }
+
+/* ---------- Fullscreen auto-hide cursor ---------- */
+body.fs-hide-cursor, body.fs-hide-cursor * { cursor: none !important; }
+
+/* ---------- Game list polish: favorite tint, resizable columns, drag reorder ---------- */
+.game-list tbody tr.fav-row { background: rgba(245, 197, 24, 0.06); }
+.game-list tbody tr.fav-row:hover { background: var(--list-hover); }
+.game-list tbody tr.fav-row.selected { background: var(--list-sel); }
+.game-list th { position: sticky; top: 0; user-select: none; }
+.game-list th .col-resizer {
+  position: absolute; top: 0; right: -3px; width: 6px; height: 100%; cursor: col-resize; z-index: 2;
+}
+.game-list th.col-drag-over { border-left: 2px solid var(--accent); }
+.mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+
+/* ---------- GamePad PiP resize handle & FPS ---------- */
+.pad-dock { min-width: 240px; max-width: 90vw; }
+.pad-fps { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pad-resize-handle {
+  position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; z-index: 6;
+  background: linear-gradient(135deg, transparent 50%, rgba(255,255,255,0.35) 50%);
+}
+.stage.side-pad .pad-resize-handle { display: none; }
+
+/* ---------- Input Settings: 8 tabs, deadzone ring, extra devices, override banner ---------- */
+.tabs.wrap-tabs { flex-wrap: wrap; }
+.tabs.compact-tabs button { padding: 4px 8px; font-size: 11.5px; }
+.stick-pad { overflow: hidden; }
+.stick-dz-ring {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  border-radius: 50%; border: 1px dashed rgba(252, 185, 60, 0.7);
+  background: rgba(252, 185, 60, 0.08); pointer-events: none;
+}
+.in-warn-banner {
+  padding: 6px 10px; margin-bottom: 8px; border-radius: 4px; font-size: 11.5px;
+  background: rgba(252, 185, 60, 0.14); border: 1px solid rgba(252, 185, 60, 0.45); color: var(--warn);
+}
+.extra-dev-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
+.dev-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 999px;
+  font-size: 11px; background: var(--input); border: 1px solid var(--input-line);
+}
+.dev-chip button { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0 2px; line-height: 1; }
+.dev-chip button:hover { color: #f87171; }
+.stick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 4px 14px; }
+
+/* ---------- Graphic Packs: active green, incompatible red, resizable split, restart banner ---------- */
+.gfx-split { display: flex; height: 440px; background: var(--list); }
+.gfx-tree { width: 52%; min-width: 200px; max-width: 75%; border-right: 0; }
+.gfx-split-handle {
+  width: 5px; cursor: col-resize; background: var(--menu-line); flex: none; transition: background .12s;
+}
+.gfx-split-handle:hover, .gfx-split-handle.dragging { background: var(--accent); }
+.gfx-detail { flex: 1; min-width: 220px; }
+.tree-pack.pack-active { color: var(--good); }
+.tree-pack.pack-incompat { color: #f87171; opacity: 0.85; }
+.gfx-banner {
+  padding: 6px 12px; font-size: 11.5px; border-bottom: 1px solid var(--menu-line);
+  background: rgba(252, 185, 60, 0.14); color: var(--warn);
+}
+.gfx-compat-warn {
+  padding: 6px 8px; border-radius: 4px; font-size: 11.5px;
+  background: rgba(248, 113, 113, 0.14); border: 1px solid rgba(248, 113, 113, 0.4); color: #f87171;
+}
+
+/* ---------- Game Paths list & Online validator ---------- */
+.path-list {
+  border: 1px solid var(--input-line); border-radius: 4px; background: var(--input);
+  max-height: 110px; overflow: auto;
+}
+.path-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px; border-bottom: 1px solid var(--list-grid); font-size: 11.5px;
+}
+.path-item:last-child { border-bottom: 0; }
+.status-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; background: var(--input); border: 1px solid var(--input-line);
+}
+.status-pill.ok { color: var(--good); border-color: rgba(108, 203, 95, 0.45); background: rgba(108, 203, 95, 0.12); }
+.status-pill.err { color: #f87171; border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.12); }
+.status-pill.warn { color: var(--warn); border-color: rgba(252, 185, 60, 0.45); background: rgba(252, 185, 60, 0.12); }
+
+/* ---------- Log drawer filters ---------- */
+.drawer-head select, .drawer-head input[type="search"] {
+  background: var(--input); border: 1px solid var(--input-line); border-radius: 4px;
+  padding: 1px 6px; font-size: 11.5px; height: 22px; outline: 0;
+}
+.drawer-head input[type="search"] { width: 170px; }
+
+/* ---------- Desktop Tools & Debug Dialogs ---------- */
+dialog.xl-dlg { width: 960px; max-width: calc(100vw - 24px); }
+dialog.xxl-dlg { width: 1100px; max-width: calc(100vw - 20px); }
+.tool-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 8px 12px; background: var(--window); border-bottom: 1px solid var(--menu-line);
+}
+.tool-bar input[type="text"], .tool-bar input[type="search"], .tool-bar input[type="number"], .tool-bar select {
+  background: var(--input); border: 1px solid var(--input-line); border-radius: 4px; padding: 3px 7px; outline: 0;
+}
+.tool-body { padding: 10px 12px; background: var(--list); max-height: 70vh; overflow: auto; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.data-table th, .data-table td {
+  padding: 4px 7px; border-bottom: 1px solid var(--list-grid); text-align: left; white-space: nowrap;
+}
+.data-table th { background: var(--header); position: sticky; top: 0; z-index: 1; font-weight: 500; }
+.data-table tbody tr:nth-child(even) { background: var(--list-alt); }
+.data-table tbody tr:hover { background: var(--list-hover); }
+.data-table tbody tr.selected { background: var(--list-sel); }
+.data-table th[data-tmsort] { cursor: pointer; }
+.data-table th[data-tmsort]:hover { background: var(--menu-hover); }
+
+/* Memory searcher two-column layout */
+.mem-grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 10px; height: 420px; }
+.mem-pane { display: flex; flex-direction: column; border: 1px solid var(--menu-line); border-radius: 4px; overflow: hidden; background: var(--list); }
+.mem-pane-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px; background: var(--header); border-bottom: 1px solid var(--menu-line); font-weight: 600; font-size: 11.5px; }
+.mem-pane-scroll { flex: 1; overflow: auto; }
+
+/* USB Portal slots grid */
+.usb-slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+.usb-slot-card {
+  display: grid; gap: 6px; padding: 8px 10px; border-radius: 5px;
+  background: var(--window); border: 1px solid var(--menu-line);
+}
+.usb-slot-card.occupied { border-color: rgba(76, 194, 255, 0.5); }
+.usb-slot-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 12px; }
+.usb-slot-val { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* PPC Debugger layout */
+.dbg-layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 8px; height: 460px; }
+.dbg-col { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.dbg-box { flex: 1; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--menu-line); border-radius: 4px; overflow: hidden; background: var(--list); }
+.dbg-box-head { display: flex; align-items: center; gap: 6px; padding: 4px 8px; background: var(--header); border-bottom: 1px solid var(--menu-line); font-size: 11.5px; font-weight: 600; }
+.dbg-scroll { flex: 1; overflow: auto; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+.disasm-row { display: grid; grid-template-columns: 20px 76px 76px 1fr; gap: 6px; padding: 1px 6px; cursor: pointer; align-items: center; }
+.disasm-row:hover { background: var(--list-hover); }
+.disasm-row.is-pc { background: rgba(76, 194, 255, 0.22); }
+.disasm-row.has-bp .bp-dot { background: #ef4444; }
+.disasm-row.has-patch { color: var(--warn); }
+.bp-dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--muted); display: inline-block; }
+.reg-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 8px; padding: 6px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+.reg-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 1px 4px; border-radius: 3px; }
+.reg-row:hover { background: var(--list-hover); }
+.reg-row input { width: 78px; font-family: inherit; font-size: 11px; padding: 0 4px; background: var(--input); border: 1px solid var(--input-line); border-radius: 2px; }
+.hex-pre { margin: 0; padding: 6px 8px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; line-height: 1.45; white-space: pre; user-select: text; }
+
+/* Code editor textarea (keys.txt / licenses) */
+.code-area {
+  width: 100%; min-height: 180px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
+  background: var(--input); color: var(--text); border: 1px solid var(--input-line); border-radius: 4px;
+  padding: 8px; resize: vertical; outline: 0;
+}
+.code-area:focus { border-color: var(--accent); }
+
+/* Getting Started wizard */
+.wizard-steps { display: flex; gap: 8px; margin-bottom: 12px; }
+.wizard-step-pill {
+  flex: 1; padding: 6px 10px; border-radius: 5px; text-align: center; font-size: 12px;
+  background: var(--input); border: 1px solid var(--input-line); color: var(--muted);
+}
+.wizard-step-pill.active { background: rgba(76, 194, 255, 0.16); border-color: var(--accent); color: var(--text); font-weight: 600; }
+.wizard-card { padding: 10px 12px; border-radius: 5px; border: 1px solid var(--menu-line); background: var(--list); display: grid; gap: 8px; }
+
+/* About licenses collapsible */
+.license-box { max-height: 180px; overflow: auto; font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; white-space: pre-wrap; padding: 8px; background: var(--input); border: 1px solid var(--input-line); border-radius: 4px; margin-top: 6px; }
+
+/* Column visibility menu */
+.col-ctx-menu { display: block; position: fixed; min-width: 190px; z-index: 60; }

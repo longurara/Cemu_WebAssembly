@@ -31,11 +31,13 @@ export function createVirtualGamePad(container, inputMapper) {
     </div>
 
     <div class="vp-bottom-center">
+      <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.StickL}">L3</button>
       <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.Minus}">−</button>
       <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.Screen}">TV/Pad</button>
       <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.Home}">Home</button>
       <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.Mic}">Mic</button>
       <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.Plus}">+</button>
+      <button type="button" class="vp-btn vp-pill" data-vp-btn="${BTN.StickR}">R3</button>
     </div>
 
     <div class="vp-bottom-right">

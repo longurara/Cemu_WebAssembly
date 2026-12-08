@@ -1923,6 +1923,49 @@ struct hostent* gethostbyname(const char* name) {
 	return gethostbyname2(name, AF_INET);
 }
 
+int gethostbyaddr_r(const void* addr, socklen_t len, int af, struct hostent* h, char* buf, size_t buflen, struct hostent** res, int* err) {
+	if (res) *res = nullptr;
+	if (!addr || !h || !buf || af != AF_INET || len < 4) {
+		if (err) *err = HOST_NOT_FOUND;
+		return EINVAL;
+	}
+	char ipStr[INET_ADDRSTRLEN] = {};
+	if (!inet_ntop(AF_INET, addr, ipStr, sizeof(ipStr))) {
+		if (err) *err = HOST_NOT_FOUND;
+		return EINVAL;
+	}
+	const size_t nameLen = strlen(ipStr) + 1;
+	const size_t need = sizeof(char*) * 3 + 4 + nameLen + 32;
+	if (buflen < need) {
+		if (err) *err = NO_RECOVERY;
+		return ERANGE;
+	}
+	uintptr_t p = ((uintptr_t)buf + 7u) & ~7u;
+	char** aliases = (char**)p; aliases[0] = nullptr; p += sizeof(char*);
+	char** addrList = (char**)p; p += sizeof(char*) * 2;
+	addrList[0] = (char*)p; memcpy((void*)p, addr, 4); p += 4;
+	addrList[1] = nullptr;
+	char* nameDst = (char*)p; memcpy(nameDst, ipStr, nameLen);
+	h->h_name = nameDst;
+	h->h_aliases = aliases;
+	h->h_addrtype = AF_INET;
+	h->h_length = 4;
+	h->h_addr_list = addrList;
+	if (res) *res = h;
+	if (err) *err = 0;
+	return 0;
+}
+
+struct hostent* gethostbyaddr(const void* addr, socklen_t len, int af) {
+	thread_local struct hostent tlsHe;
+	thread_local char tlsBuf[512];
+	struct hostent* res = nullptr;
+	int herr = 0;
+	gethostbyaddr_r(addr, len, af, &tlsHe, tlsBuf, sizeof(tlsBuf), &res, &herr);
+	h_errno = herr;
+	return res;
+}
+
 int getnameinfo(const struct sockaddr* sa, socklen_t salen, char* node, socklen_t nodelen, char* service, socklen_t servicelen, int flags) {
 	if (!sa || sa->sa_family != AF_INET || salen < (socklen_t)sizeof(struct sockaddr_in))
 		return EAI_FAMILY;

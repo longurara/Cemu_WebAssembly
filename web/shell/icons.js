@@ -49,6 +49,17 @@ const P = {
   database: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
   flip: '<path d="M7 16V4m0 0L4 7m3-3 3 3M17 8v12m0 0-3-3m3 3 3-3"/>',
   speed: '<path d="M4.5 16a8.5 8.5 0 1 1 15 0"/><path d="m12 14 4.5-5"/>',
+  usb: '<path d="M12 2v15M12 2l-2.5 3h5zM12 13l5-3V7m-5 8-5-3V9"/><circle cx="7" cy="8" r="1.5"/><rect x="15.5" y="5.5" width="3" height="3" rx=".5"/><circle cx="12" cy="19" r="2"/>',
+  bug: '<path d="M8 8a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0z"/><path d="M9 4 7 2m8 2 2-2M4 10h4m8 0h4M4 14h4m8 0h4M5 18l3-2m11 2-3-2"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 2.5 2.5m-4.5-.5 2 2"/>',
+  shield: '<path d="M12 3 4.5 6v6c0 4.5 3.2 7.8 7.5 9 4.3-1.2 7.5-4.5 7.5-9V6z"/><path d="m9 12 2 2 4-4"/>',
+  external: '<path d="M14 4h6v6M10 14 20 4M18 14v5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V7.5A1.5 1.5 0 0 1 5.5 6H10"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  activity: '<path d="M3 12h4l2.5-7 5 14 2.5-7H21"/>',
+  terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/>',
+  memory: '<rect x="5" y="4" width="14" height="16" rx="2"/><path d="M9 8h6M9 12h6M9 16h4M2 8h3M2 12h3M2 16h3M19 8h3M19 12h3M19 16h3"/>',
+  compass: '<circle cx="12" cy="12" r="9"/><polygon points="16.2 7.8 14.1 14.1 7.8 16.2 9.9 9.9"/>',
 };
 
 export function icon(name, cls = "ico") {

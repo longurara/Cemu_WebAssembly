@@ -96,6 +96,36 @@ function packFrameToNV12(frame, raw, layout) {
     return { width: w, height: h, nv12: out };
   }
 
+  if (fmt === "RGBA" || fmt === "RGBX" || fmt === "BGRA" || fmt === "BGRX") {
+    const isBgr = fmt === "BGRA" || fmt === "BGRX";
+    const baseOff = layout[0].offset;
+    const stride = layout[0].stride;
+    for (let row = 0; row < h; row++) {
+      const srcRow = baseOff + (y0 + row) * stride + x0 * 4;
+      const dstY = row * w;
+      for (let col = 0; col < w; col++) {
+        const p = srcRow + col * 4;
+        const r = raw[p + (isBgr ? 2 : 0)];
+        const g = raw[p + 1];
+        const b = raw[p + (isBgr ? 0 : 2)];
+        out[dstY + col] = Math.max(0, Math.min(255, ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16));
+      }
+    }
+    for (let row = 0; row < uvH; row++) {
+      const srcRow = baseOff + (y0 + row * 2) * stride + x0 * 4;
+      const dstUV = ySize + row * w;
+      for (let col = 0; col < w; col += 2) {
+        const p = srcRow + col * 4;
+        const r = raw[p + (isBgr ? 2 : 0)];
+        const g = raw[p + 1];
+        const b = raw[p + (isBgr ? 0 : 2)];
+        out[dstUV + col] = Math.max(0, Math.min(255, ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128));
+        out[dstUV + col + 1] = Math.max(0, Math.min(255, ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128));
+      }
+    }
+    return { width: w, height: h, nv12: out };
+  }
+
   return null;
 }
 
@@ -104,7 +134,10 @@ function enqueueFrameCopy(frame) {
   copyChain = copyChain.then(async () => {
     try {
       const fmt = frame.format;
-      if (fmt !== "NV12" && fmt !== "NV21" && fmt !== "I420" && fmt !== "I420A") {
+      if (
+        fmt !== "NV12" && fmt !== "NV21" && fmt !== "I420" && fmt !== "I420A" &&
+        fmt !== "RGBA" && fmt !== "RGBX" && fmt !== "BGRA" && fmt !== "BGRX"
+      ) {
         hadError = true;
         return;
       }

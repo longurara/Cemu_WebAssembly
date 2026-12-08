@@ -23,6 +23,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SHELL_DIR = path.resolve(__dirname, "shell");
 const BUILD_DIR = path.resolve(__dirname, "..", "build-web");
+const CEMU_BIN_DIR = path.resolve(__dirname, "..", "Cemu", "bin");
+const DEFAULT_PROFILES_DIR = path.join(CEMU_BIN_DIR, "gameProfiles", "default");
+const SHARED_FONTS_DIR = path.join(CEMU_BIN_DIR, "resources", "sharedFonts");
 
 // ---------- CLI args ----------
 
@@ -70,6 +73,9 @@ const MIME = {
   ".ico": "image/x-icon",
   ".xml": "application/xml; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
+  ".ini": "text/plain; charset=utf-8",
+  ".ttf": "font/ttf",
+  ".zip": "application/zip",
 };
 
 function commonHeaders(extra = {}) {
@@ -102,6 +108,9 @@ function translateUrlPath(rawPathname) {
   }
   if (pathname.startsWith("/build/")) {
     return safeResolve(BUILD_DIR, pathname.slice("/build/".length));
+  }
+  if (pathname.startsWith("/assets/sharedFonts/")) {
+    return safeResolve(SHARED_FONTS_DIR, pathname.slice("/assets/sharedFonts/".length));
   }
   if (pathname.startsWith("/rom/") && OPTS.romDir) {
     return safeResolve(OPTS.romDir, pathname.slice("/rom/".length));
@@ -196,6 +205,26 @@ async function fetchCommunityGraphicPacks() {
   return cachedCommunityPacks;
 }
 
+let cachedDefaultProfilesBuf = null;
+function getDefaultGameProfilesBuf() {
+  if (cachedDefaultProfilesBuf) return cachedDefaultProfilesBuf;
+  const files = {};
+  try {
+    if (fs.existsSync(DEFAULT_PROFILES_DIR)) {
+      for (const ent of fs.readdirSync(DEFAULT_PROFILES_DIR, { withFileTypes: true })) {
+        if (ent.isFile() && ent.name.toLowerCase().endsWith(".ini")) {
+          files[ent.name] = fs.readFileSync(path.join(DEFAULT_PROFILES_DIR, ent.name), "utf8");
+        }
+      }
+    }
+  } catch {}
+  cachedDefaultProfilesBuf = Buffer.from(
+    JSON.stringify({ version: "cemu-2.6", count: Object.keys(files).length, files }),
+    "utf8"
+  );
+  return cachedDefaultProfilesBuf;
+}
+
 function handleHttp(req, res) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405, commonHeaders());
@@ -214,6 +243,12 @@ function handleHttp(req, res) {
 
   if (u.pathname === "/rom/" && u.search === "?list") {
     return sendRomListing(res);
+  }
+  if (u.pathname === "/assets/default-game-profiles.json") {
+    const body = getDefaultGameProfilesBuf();
+    res.writeHead(200, commonHeaders({ "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length }));
+    res.end(req.method === "HEAD" ? undefined : body);
+    return;
   }
   if (u.pathname === "/api/graphic-packs-latest.json" || u.pathname === "/api/graphic-packs-latest.zip") {
     const wantZip = u.pathname.endsWith(".zip");

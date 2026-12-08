@@ -281,6 +281,22 @@ function parseAccountDat(text, fallbackId) {
   };
 }
 
+function patchMiiDataName(miiHex, miiName) {
+  if (!miiHex || miiHex.length !== 192) return buildDefaultMiiData(miiName);
+  const data = new Uint8Array(96);
+  for (let i = 0; i < 96; i++) data[i] = parseInt(miiHex.slice(i * 2, i * 2 + 2), 16) || 0;
+  const dv = new DataView(data.buffer);
+  const s = (miiName || "default").slice(0, 10);
+  for (let i = 0; i < 10; i++) dv.setUint16(0x1a + i * 2, i < s.length ? s.charCodeAt(i) : 0, true);
+  // Zero trailing CRC bytes and recompute FFL CRC-16 at 0x5E..0x5F
+  data[94] = 0;
+  data[95] = 0;
+  const crc = fflCrc16(data);
+  data[94] = (crc >> 8) & 0xff;
+  data[95] = crc & 0xff;
+  return hexBytes(data);
+}
+
 function serializeAccountDat(acc) {
   const kv = { ...(acc.raw || {}) };
   kv.PersistentId = acc.persistentId.toLowerCase().padStart(8, "0");
@@ -291,7 +307,7 @@ function serializeAccountDat(acc) {
     kv.TransferableIdBase = "02000004" + kv.Uuid.slice(24, 32);
   }
   kv.MiiName = encodeMiiNameHex(acc.miiName);
-  if (!kv.MiiData || kv.MiiData.length !== 192) kv.MiiData = buildDefaultMiiData(acc.miiName);
+  kv.MiiData = patchMiiDataName(kv.MiiData, acc.miiName);
   kv.BirthYear = (acc.birthYear || 1995).toString(16).padStart(4, "0");
   kv.BirthMonth = (acc.birthMonth || 1).toString(16).padStart(2, "0");
   kv.BirthDay = (acc.birthDay || 1).toString(16).padStart(2, "0");
@@ -318,7 +334,7 @@ export async function listAccounts() {
       if (text) accounts.push(parseAccountDat(text, name));
     }
   } catch {}
-  if (!accounts.some((a) => a.persistentId === "80000001")) {
+  if (accounts.length === 0) {
     const def = {
       persistentId: "80000001", miiName: "default", birthYear: 1995, birthMonth: 1, birthDay: 1,
       gender: 1, email: "", country: 0x31, accountId: "", raw: {},
@@ -329,11 +345,24 @@ export async function listAccounts() {
   return accounts.sort((a, b) => a.persistentId.localeCompare(b.persistentId));
 }
 
-export async function createAccount(miiName) {
+export async function createAccount(miiName, customPersistentId = null) {
   const list = await listAccounts();
-  let nextId = 0x80000001;
   const used = new Set(list.map((a) => parseInt(a.persistentId, 16)));
-  while (used.has(nextId)) nextId++;
+  let nextId = 0x80000001;
+  if (customPersistentId !== null && customPersistentId !== "") {
+    const parsed = typeof customPersistentId === "number"
+      ? customPersistentId
+      : parseInt(String(customPersistentId).replace(/^0x/i, ""), 16);
+    if (!Number.isFinite(parsed) || parsed < 0x80000001 || parsed > 0xffffffff) {
+      throw new Error("Persistent ID must be in hex range 80000001..FFFFFFFF");
+    }
+    if (used.has(parsed >>> 0)) {
+      throw new Error(`Account ${parsed.toString(16).padStart(8, "0")} already exists`);
+    }
+    nextId = parsed >>> 0;
+  } else {
+    while (used.has(nextId)) nextId++;
+  }
   const pid = nextId.toString(16).padStart(8, "0");
   const acc = {
     persistentId: pid,
@@ -349,8 +378,72 @@ export async function saveAccount(acc) {
 }
 
 export async function deleteAccount(persistentId) {
-  if (persistentId === "80000001") return false;
+  const list = await listAccounts();
+  if (list.length <= 1) return false;
   return removeOpfsEntry(`${ACT_BASE}/${persistentId}`);
+}
+
+// ---------- Bundled Native Assets: 236 Default GameProfiles & 4 Shared Fonts ----------
+
+const DEFAULT_PROFILES_VER_KEY = "cemu.defaultProfiles.ver";
+const DEFAULT_PROFILES_VER = "cemu-2.6-v1";
+const SHARED_FONT_FILES = ["CafeStd.ttf", "CafeKr.ttf", "CafeTw.ttf", "CafeCn.ttf"];
+
+export async function ensureDefaultGameProfilesInstalled() {
+  try {
+    if (localStorage.getItem(DEFAULT_PROFILES_VER_KEY) === DEFAULT_PROFILES_VER) {
+      const check = await readOpfsBytes("cemu/gameProfiles/default/00050000101c9400.ini");
+      if (check && check.byteLength > 0) return { installed: 0, cached: true };
+    }
+    const r = await fetch("/assets/default-game-profiles.json");
+    if (!r.ok) return { installed: 0, cached: false };
+    const data = await r.json();
+    const files = data?.files || {};
+    const names = Object.keys(files);
+    const dir = await getOpfsDir("cemu/gameProfiles/default", true);
+    const enc = new TextEncoder();
+    const BATCH = 24;
+    for (let i = 0; i < names.length; i += BATCH) {
+      await Promise.all(
+        names.slice(i, i + BATCH).map(async (name) => {
+          const fh = await dir.getFileHandle(name, { create: true });
+          const w = await fh.createWritable();
+          await w.write(enc.encode(files[name]));
+          await w.close();
+        })
+      );
+    }
+    localStorage.setItem(DEFAULT_PROFILES_VER_KEY, DEFAULT_PROFILES_VER);
+    return { installed: names.length, cached: false };
+  } catch {
+    return { installed: 0, cached: false };
+  }
+}
+
+export async function ensureSharedFontsInstalled(onProgress = null) {
+  try {
+    const existing = await readOpfsBytes("cemu/resources/sharedFonts/CafeStd.ttf");
+    if (existing && existing.byteLength > 100000) return { installed: 0, cached: true };
+    const dir = await getOpfsDir("cemu/resources/sharedFonts", true);
+    let installed = 0;
+    for (let i = 0; i < SHARED_FONT_FILES.length; i++) {
+      const name = SHARED_FONT_FILES[i];
+      onProgress?.(`Downloading shared font ${name}...`, i, SHARED_FONT_FILES.length);
+      const r = await fetch(`/assets/sharedFonts/${name}`);
+      if (!r.ok) continue;
+      const buf = new Uint8Array(await r.arrayBuffer());
+      const fh = await dir.getFileHandle(name, { create: true });
+      const w = await fh.createWritable();
+      await w.write(buf);
+      await w.close();
+      installed++;
+    }
+    onProgress?.("", 0, 0);
+    return { installed, cached: false };
+  } catch {
+    onProgress?.("", 0, 0);
+    return { installed: 0, cached: false };
+  }
 }
 
 // ---------- Per-Game Profiles (gameProfiles/{titleId}.ini + web overrides) ----------
@@ -370,39 +463,62 @@ export function defaultGameProfile() {
     startWithPadView: false,
     cpuMode: "Auto",
     threadQuantum: "45000",
-    accurateShaderMul: "true",
+    graphicsApi: "Default", // Default | WebGPU (Vulkan)
+    accurateShaderMul: "true", // true | min | false
     controllerType: "", // "" = global default, or "gamepad"|"pro"|"classic"|"wiimote"
-    controllerProfile: "", // "" = global default, or profile name
+    controllerProfile: "", // "" = global default, or profile name (Controller 1)
+    controllers: ["", "", "", "", "", "", "", ""], // Controller 1..8 overrides
   };
+}
+
+function parseGameProfileIniInto(text, out) {
+  if (!text) return;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("[")) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const k = line.slice(0, eq).trim().toLowerCase();
+    const v = line.slice(eq + 1).trim();
+    if (k === "loadsharedlibraries") out.loadSharedLibraries = v !== "false" && v !== "0";
+    else if (k === "startwithpadview") out.startWithPadView = v === "true" || v === "1";
+    else if (k === "cpumode") out.cpuMode = v;
+    else if (k === "threadquantum") out.threadQuantum = v;
+    else if (k === "graphics_api") out.graphicsApi = v;
+    else if (k === "accurateshadermul") {
+      const lv = v.toLowerCase();
+      out.accurateShaderMul = lv === "min" ? "min" : (lv === "false" || lv === "0" ? "false" : "true");
+    } else if (/^controller([1-8])$/.test(k)) {
+      const idx = parseInt(k.slice(10), 10) - 1;
+      out.controllers[idx] = v;
+      if (idx === 0) out.controllerProfile = v;
+    }
+  }
 }
 
 export async function loadGameProfile(titleId) {
   const id = titleId.toLowerCase();
   const out = defaultGameProfile();
-  const text = await readOpfsText(`cemu/gameProfiles/${id}.ini`);
-  if (text) {
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#") || line.startsWith("[")) continue;
-      const eq = line.indexOf("=");
-      if (eq < 0) continue;
-      const k = line.slice(0, eq).trim().toLowerCase();
-      const v = line.slice(eq + 1).trim();
-      if (k === "loadsharedlibraries") out.loadSharedLibraries = v !== "false" && v !== "0";
-      else if (k === "startwithpadview") out.startWithPadView = v === "true" || v === "1";
-      else if (k === "cpumode") out.cpuMode = v;
-      else if (k === "threadquantum") out.threadQuantum = v;
-      else if (k === "accurateshadermul") out.accurateShaderMul = v === "false" || v === "0" ? "false" : "true";
-      else if (k === "controller1") out.controllerProfile = v;
+  const defText = await readOpfsText(`cemu/gameProfiles/default/${id}.ini`);
+  parseGameProfileIniInto(defText, out);
+  const userText = await readOpfsText(`cemu/gameProfiles/${id}.ini`);
+  parseGameProfileIniInto(userText, out);
+  const webAll = loadWebGameProfiles();
+  if (webAll[id]) {
+    Object.assign(out, webAll[id]);
+    if (!Array.isArray(out.controllers) || out.controllers.length !== 8) {
+      out.controllers = [out.controllerProfile || "", "", "", "", "", "", "", ""];
     }
   }
-  const webAll = loadWebGameProfiles();
-  if (webAll[id]) Object.assign(out, webAll[id]);
   return out;
 }
 
 export async function saveGameProfile(titleId, gp, gameName = "") {
   const id = titleId.toLowerCase();
+  const ctrls = Array.isArray(gp.controllers) && gp.controllers.length === 8
+    ? [...gp.controllers]
+    : [gp.controllerProfile || "", "", "", "", "", "", "", ""];
+  if (gp.controllerProfile !== undefined && !ctrls[0]) ctrls[0] = gp.controllerProfile;
   const lines = [];
   if (gameName) lines.push(`# ${gameName}`, "");
   lines.push("[General]");
@@ -414,10 +530,13 @@ export async function saveGameProfile(titleId, gp, gameName = "") {
   lines.push(`threadQuantum = ${gp.threadQuantum || "45000"}`);
   lines.push("");
   lines.push("[Graphics]");
-  lines.push(`accurateShaderMul = ${gp.accurateShaderMul === "false" ? "false" : "true"}`);
+  if (gp.graphicsApi && gp.graphicsApi !== "Default") lines.push(`graphics_api = ${gp.graphicsApi}`);
+  lines.push(`accurateShaderMul = ${gp.accurateShaderMul === "false" ? "false" : gp.accurateShaderMul === "min" ? "min" : "true"}`);
   lines.push("");
   lines.push("[Controller]");
-  if (gp.controllerProfile) lines.push(`controller1 = ${gp.controllerProfile}`);
+  for (let i = 0; i < 8; i++) {
+    if (ctrls[i]) lines.push(`controller${i + 1} = ${ctrls[i]}`);
+  }
   lines.push("");
   await writeOpfsText(`cemu/gameProfiles/${id}.ini`, lines.join("\n"));
 
@@ -425,8 +544,11 @@ export async function saveGameProfile(titleId, gp, gameName = "") {
   webAll[id] = {
     startWithPadView: !!gp.startWithPadView,
     cpuMode: gp.cpuMode || "Auto",
+    graphicsApi: gp.graphicsApi || "Default",
+    accurateShaderMul: gp.accurateShaderMul || "true",
     controllerType: gp.controllerType || "",
-    controllerProfile: gp.controllerProfile || "",
+    controllerProfile: ctrls[0] || "",
+    controllers: ctrls,
   };
   saveWebGameProfiles(webAll);
 }
@@ -435,14 +557,26 @@ export async function saveGameProfile(titleId, gp, gameName = "") {
 
 export async function listSaves() {
   const out = [];
-  for (const high of ["00050000", "00050010"]) {
+  for (const high of ["00050000", "00050002", "00050010", "00050030"]) {
     let dir;
     try { dir = await getOpfsDir(`cemu/mlc01/usr/save/${high}`, false); } catch { continue; }
     for await (const [low, handle] of dir.entries()) {
       if (handle.kind !== "directory" || !/^[0-9a-f]{8}$/i.test(low)) continue;
       const files = await collectOpfsFiles(handle);
       const size = files.reduce((s, f) => s + f.size, 0);
-      out.push({ titleId: (high + low).toLowerCase(), high, low: low.toLowerCase(), fileCount: files.length, size });
+      const accountIds = new Set();
+      for (const f of files) {
+        const m = f.path.match(/^user\/([0-9a-f]{8})\//i);
+        if (m) accountIds.add(m[1].toLowerCase());
+      }
+      out.push({
+        titleId: (high + low).toLowerCase(),
+        high,
+        low: low.toLowerCase(),
+        fileCount: files.length,
+        size,
+        accounts: [...accountIds].sort(),
+      });
     }
   }
   return out;
@@ -461,23 +595,44 @@ export async function exportSaveZip(titleId) {
   return makeZip(entries);
 }
 
-export async function importSaveZip(titleId, buf) {
+export async function importSaveZip(titleId, buf, { targetAccountId = "" } = {}) {
   const id = titleId.toLowerCase();
   const high = id.slice(0, 8), low = id.slice(8, 16);
   const entries = await unzipEntries(buf);
+  const normTarget = targetAccountId && /^[0-9a-f]{8}$/i.test(targetAccountId) ? targetAccountId.toLowerCase() : "";
   let count = 0;
   for (const e of entries) {
-    // Strip leading titleId folder if user zipped the folder itself
     let rel = e.path.replace(/^\/+/, "");
     const lowPrefix = low + "/";
     const fullPrefix = id + "/";
     if (rel.toLowerCase().startsWith(fullPrefix)) rel = rel.slice(fullPrefix.length);
     else if (rel.toLowerCase().startsWith(lowPrefix)) rel = rel.slice(lowPrefix.length);
     if (!rel) continue;
+    if (normTarget) {
+      rel = rel.replace(/^user\/[0-9a-f]{8}\//i, `user/${normTarget}/`);
+    }
     await writeOpfsBytes(`cemu/mlc01/usr/save/${high}/${low}/${rel}`, e.bytes);
     count++;
   }
   return count;
+}
+
+export async function transferSaveBetweenAccounts(titleId, fromAccId, toAccId, { copy = false } = {}) {
+  const id = titleId.toLowerCase();
+  const high = id.slice(0, 8), low = id.slice(8, 16);
+  const from = fromAccId.toLowerCase(), to = toAccId.toLowerCase();
+  if (!from || !to || from === to) return 0;
+  const srcRel = `cemu/mlc01/usr/save/${high}/${low}/user/${from}`;
+  const dstRel = `cemu/mlc01/usr/save/${high}/${low}/user/${to}`;
+  const srcDir = await getOpfsDir(srcRel, false);
+  const files = await collectOpfsFiles(srcDir);
+  if (!files.length) return 0;
+  await removeOpfsEntry(dstRel);
+  for (const f of files) {
+    await writeOpfsBytes(`${dstRel}/${f.path}`, new Uint8Array(await f.file.arrayBuffer()));
+  }
+  if (!copy) await removeOpfsEntry(srcRel);
+  return files.length;
 }
 
 export async function deleteSave(titleId) {
@@ -510,22 +665,214 @@ export function getRecentNfc() {
   try { return JSON.parse(localStorage.getItem(NFC_RECENT_KEY) || "[]"); } catch { return []; }
 }
 
-export function stageNfcFile(name, arrayBuffer) {
-  return _stageNfcFile(name, arrayBuffer);
+export function stageNfcFile(name, arrayBuffer, { preserveExisting = true } = {}) {
+  return _stageNfcFile(name, arrayBuffer, preserveExisting);
 }
 
-async function _stageNfcFile(name, arrayBuffer) {
+async function _stageNfcFile(name, arrayBuffer, preserveExisting) {
   const safe = (name || "amiibo.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
   const rel = `cemu/nfc/${safe}`;
-  await writeOpfsBytes(rel, new Uint8Array(arrayBuffer));
+  const existing = preserveExisting ? await readOpfsBytes(rel) : null;
+  if (!existing || existing.byteLength === 0) {
+    await writeOpfsBytes(rel, new Uint8Array(arrayBuffer));
+  }
   const wasmPath = `/opfs/${rel}`;
   const recent = getRecentNfc().filter((r) => r.wasmPath !== wasmPath);
   recent.unshift({ name: name || safe, wasmPath });
-  localStorage.setItem(NFC_RECENT_KEY, JSON.stringify(recent.slice(0, 10)));
+  localStorage.setItem(NFC_RECENT_KEY, JSON.stringify(recent.slice(0, 12)));
   return wasmPath;
 }
 
-// ---------- Full Backup & Restore (Settings + Input Profiles + Game Profiles + Accounts + Saves) ----------
+export async function exportNfcFile(wasmPath) {
+  if (!wasmPath || !wasmPath.startsWith("/opfs/")) return null;
+  return readOpfsBytes(wasmPath.slice("/opfs/".length));
+}
+
+// ---------- keys.txt & Online Files Manager ----------
+
+export async function readKeysTxt() {
+  return (await readOpfsText("cemu/keys.txt")) || "";
+}
+
+export async function writeKeysTxt(text) {
+  await writeOpfsText("cemu/keys.txt", text || "");
+}
+
+export const ONLINE_FILE_DEFS = [
+  { key: "otp", label: "otp.bin (1024 B)", opfsPath: "cemu/otp.bin", expectedSize: 1024 },
+  { key: "seeprom", label: "seeprom.bin (512 B)", opfsPath: "cemu/seeprom.bin", expectedSize: 512 },
+  { key: "network_services", label: "network_services.xml", opfsPath: "cemu/network_services.xml", expectedSize: 0 },
+  { key: "offlinedb", label: "OfflineDB.zar", opfsPath: "cemu/OfflineDB.zar", expectedSize: 0 },
+  { key: "keys", label: "keys.txt (WUD/WUX keys)", opfsPath: "cemu/keys.txt", expectedSize: 0 },
+];
+
+export async function listOnlineFiles() {
+  const out = [];
+  for (const def of ONLINE_FILE_DEFS) {
+    const b = await readOpfsBytes(def.opfsPath);
+    out.push({
+      ...def,
+      present: !!(b && b.byteLength > 0),
+      size: b ? b.byteLength : 0,
+      validSize: !def.expectedSize || (b && b.byteLength === def.expectedSize),
+    });
+  }
+  return out;
+}
+
+export async function writeOnlineFile(key, bytes) {
+  const def = ONLINE_FILE_DEFS.find((d) => d.key === key);
+  if (!def) throw new Error("Unknown online file key");
+  await writeOpfsBytes(def.opfsPath, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+}
+
+export async function deleteOnlineFile(key) {
+  const def = ONLINE_FILE_DEFS.find((d) => d.key === key);
+  if (!def) return false;
+  return removeOpfsEntry(def.opfsPath);
+}
+
+// ---------- Checksum / Integrity Verifier & Safe Title Installer ----------
+
+export async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function verifyTitleIntegrity(gameEntry, onProgress = null) {
+  const checks = [];
+  const critical = ["meta/meta.xml", "code/app.xml", "code/cos.xml", "meta/iconTex.tga"];
+  let okCount = 0;
+  let totalBytes = 0;
+  for (let i = 0; i < critical.length; i++) {
+    const rel = critical[i];
+    onProgress?.(rel, i, critical.length);
+    const buf = await gameEntry.base.e.read(rel);
+    if (buf && buf.byteLength > 0) {
+      const hash = await sha256Hex(buf);
+      checks.push({ path: rel, ok: true, size: buf.byteLength, sha256: hash });
+      okCount++;
+      totalBytes += buf.byteLength;
+    } else {
+      checks.push({ path: rel, ok: false, size: 0, sha256: "" });
+    }
+  }
+  let rpxName = "";
+  const cosBuf = await gameEntry.base.e.read("code/cos.xml");
+  if (cosBuf) {
+    const m = new TextDecoder().decode(cosBuf).match(/<argstr[^>]*>([^<]+)<\/argstr>/i);
+    if (m) rpxName = m[1].trim();
+  }
+  if (rpxName) {
+    const rpxRel = `code/${rpxName}`;
+    onProgress?.(rpxRel, critical.length, critical.length + 1);
+    const rpxBuf = await gameEntry.base.e.read(rpxRel);
+    if (rpxBuf && rpxBuf.byteLength > 0) {
+      const hash = await sha256Hex(rpxBuf);
+      checks.push({ path: rpxRel, ok: true, size: rpxBuf.byteLength, sha256: hash });
+      okCount++;
+      totalBytes += rpxBuf.byteLength;
+    } else {
+      checks.push({ path: rpxRel, ok: false, size: 0, sha256: "" });
+    }
+  }
+  onProgress?.("", 1, 1);
+  return {
+    passed: checks.filter((c) => c.path !== "meta/iconTex.tga").every((c) => c.ok),
+    okCount,
+    totalChecks: checks.length,
+    totalBytes,
+    checks,
+  };
+}
+
+export async function installTitleToMlc(files, { onProgress = null, overwrite = true } = {}) {
+  // Detect meta/meta.xml and code/app.xml to classify Base/Update/DLC
+  const findRel = (suffix) => files.find((f) => f.path.toLowerCase().endsWith(suffix));
+  const metaFile = findRel("meta/meta.xml");
+  const appFile = findRel("code/app.xml");
+  let titleId = "";
+  const parseId = async (f) => {
+    if (!f) return "";
+    const r = await (await f.open()).getReader();
+    const chunks = [];
+    while (true) {
+      const { value, done } = await r.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(chunks.reduce((a, c) => a + c.byteLength, 0));
+    let off = 0;
+    for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+    const txt = new TextDecoder().decode(merged);
+    const m = txt.match(/<title_id[^>]*>\s*([0-9a-f]{16})\s*<\/title_id>/i);
+    return m ? m[1].toLowerCase() : "";
+  };
+  titleId = (await parseId(appFile)) || (await parseId(metaFile));
+  if (!titleId || titleId.length !== 16) throw new Error("Missing meta/meta.xml or code/app.xml with valid title_id");
+  const high = titleId.slice(0, 8), low = titleId.slice(8, 16);
+  const targetRel = `cemu/mlc01/usr/title/${high}/${low}`;
+  const backupRel = `cemu/mlc01/usr/title/${high}/${low}.__backup`;
+  // Check conflict
+  let hasExisting = false;
+  try { await getOpfsDir(targetRel, false); hasExisting = true; } catch {}
+  if (hasExisting && !overwrite) {
+    return { conflict: true, titleId, targetRel };
+  }
+  // Strip common top folder prefix before code/content/meta
+  const rootPrefix = metaFile ? metaFile.path.slice(0, metaFile.path.toLowerCase().lastIndexOf("meta/meta.xml")) : "";
+  let backupFiles = [];
+  if (hasExisting) {
+    try {
+      const oldDir = await getOpfsDir(targetRel, false);
+      backupFiles = await collectOpfsFiles(oldDir);
+      for (const bf of backupFiles) {
+        await writeOpfsBytes(`${backupRel}/${bf.path}`, new Uint8Array(await bf.file.arrayBuffer()));
+      }
+      await removeOpfsEntry(targetRel);
+    } catch {}
+  }
+  const totalBytes = files.reduce((s, f) => s + (f.size || 0), 0);
+  let doneBytes = 0;
+  try {
+    for (const f of files) {
+      let rel = f.path;
+      if (rootPrefix && rel.startsWith(rootPrefix)) rel = rel.slice(rootPrefix.length);
+      rel = rel.replace(/^\/+/, "");
+      if (!rel || rel.includes("..")) continue;
+      const parts = `${targetRel}/${rel}`.split("/").filter(Boolean);
+      const dir = await getOpfsDir(parts.slice(0, -1).join("/"), true);
+      const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+      const w = await fh.createWritable();
+      const reader = (await f.open()).getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        await w.write(value);
+        doneBytes += value.byteLength;
+        onProgress?.(doneBytes, totalBytes, rel);
+      }
+      await w.close();
+    }
+    if (hasExisting) await removeOpfsEntry(backupRel);
+    return { conflict: false, installed: true, titleId, targetRel, fileCount: files.length, totalBytes };
+  } catch (err) {
+    // Rollback from backup
+    await removeOpfsEntry(targetRel);
+    if (hasExisting && backupFiles.length) {
+      try {
+        const bkDir = await getOpfsDir(backupRel, false);
+        for (const bf of await collectOpfsFiles(bkDir)) {
+          await writeOpfsBytes(`${targetRel}/${bf.path}`, new Uint8Array(await bf.file.arrayBuffer()));
+        }
+        await removeOpfsEntry(backupRel);
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+// ---------- Full Backup & Restore (Settings + Input Profiles + Game Profiles + Accounts + Saves + NFC + Online) ----------
 
 const BACKUP_LS_KEYS = [
   "cemu.settings",
@@ -535,7 +882,11 @@ const BACKUP_LS_KEYS = [
   "cemu.hotkeys",
   "cemu.gfxpacks",
   "cemu.gameProfiles",
+  "cemu.gameProfiles.web",
   "cemu.lang",
+  "cemu.nfc.recent",
+  "cemu.padRect",
+  "cemu.cols",
 ];
 
 async function collectOpfsDirIntoZip(relDir, zipPrefix, entries) {
@@ -582,11 +933,21 @@ export async function exportFullBackupZip({ includeSaves = true } = {}) {
   let opfsFiles = 0;
   opfsFiles += await collectOpfsDirIntoZip("cemu/gameProfiles", "opfs/cemu/gameProfiles", entries);
   opfsFiles += await collectOpfsDirIntoZip("cemu/mlc01/usr/save/system/act", "opfs/cemu/mlc01/usr/save/system/act", entries);
+  opfsFiles += await collectOpfsDirIntoZip("cemu/nfc", "opfs/cemu/nfc", entries);
+  opfsFiles += await collectOpfsDirIntoZip("cemu/memorySearcher", "opfs/cemu/memorySearcher", entries);
+  for (const def of ONLINE_FILE_DEFS) {
+    const b = await readOpfsBytes(def.opfsPath);
+    if (b && b.byteLength) {
+      entries.push({ path: `opfs/${def.opfsPath}`, bytes: b });
+      opfsFiles++;
+    }
+  }
 
   let saveFiles = 0;
   if (includeSaves) {
-    saveFiles += await collectOpfsDirIntoZip("cemu/mlc01/usr/save/00050000", "opfs/cemu/mlc01/usr/save/00050000", entries);
-    saveFiles += await collectOpfsDirIntoZip("cemu/mlc01/usr/save/00050010", "opfs/cemu/mlc01/usr/save/00050010", entries);
+    for (const hi of ["00050000", "00050002", "00050010", "00050030"]) {
+      saveFiles += await collectOpfsDirIntoZip(`cemu/mlc01/usr/save/${hi}`, `opfs/cemu/mlc01/usr/save/${hi}`, entries);
+    }
   }
 
   const blob = makeZip(entries);
@@ -603,7 +964,10 @@ function isSafeBackupOpfsPath(rel) {
   if (!rel || rel.includes("..") || rel.includes("\\") || rel.startsWith("/")) return false;
   return (
     rel.startsWith("cemu/gameProfiles/") ||
-    rel.startsWith("cemu/mlc01/usr/save/")
+    rel.startsWith("cemu/mlc01/usr/save/") ||
+    rel.startsWith("cemu/nfc/") ||
+    rel.startsWith("cemu/memorySearcher/") ||
+    ONLINE_FILE_DEFS.some((d) => d.opfsPath === rel)
   );
 }
 

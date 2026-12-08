@@ -17,6 +17,18 @@ export class CemuNetBridge {
     this.drainTimer = 0;
     this.reconnectTimer = 0;
     this.closed = false;
+    this.status = "offline";
+    this.onStatusChange = null;
+  }
+
+  _setStatus(st) {
+    if (this.status === st) return;
+    this.status = st;
+    this.onStatusChange?.(st);
+  }
+
+  getStatus() {
+    return this.status;
   }
 
   attach(module, url) {
@@ -31,10 +43,15 @@ export class CemuNetBridge {
     this.txCap = i32[this.shmIdx + 7] >>> 0;
     this.rxBufPtr = i32[this.shmIdx + 8] >>> 0;
     this.rxCap = i32[this.shmIdx + 9] >>> 0;
+    let customUrl = (url || "").trim();
+    if (customUrl && !/^wss?:\/\//i.test(customUrl)) {
+      customUrl = (location.protocol === "https:" ? "wss://" : "ws://") + customUrl;
+    }
     this.url =
-      url ||
+      customUrl ||
       `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws-net`;
 
+    this._setStatus("connecting");
     window.__cemuNetFlush = () => this.flushTx();
     this._connect();
   }
@@ -77,6 +94,7 @@ export class CemuNetBridge {
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.everOpened = true;
+      this._setStatus("connected");
       this._setBridgeState(1);
       this.flushTx();
     };
@@ -101,9 +119,11 @@ export class CemuNetBridge {
       this.ws = null;
       if (!this.everOpened) {
         // Bridge endpoint not available (e.g. static server without /ws-net)
+        this._setStatus("offline");
         this._setBridgeState(2);
         return;
       }
+      this._setStatus("connecting");
       // Notify Wasm that all remote sockets dropped, then try reconnecting
       const resetMsg = new Uint8Array([0xff]);
       if (this.pendingRx.length > 0 || !this._pushRxFrame(resetMsg)) {

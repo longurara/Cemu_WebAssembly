@@ -54,6 +54,73 @@ async function hasMetaXml(dirHandle) {
   }
 }
 
+const STANDALONE_ROM_RE = /\.(wud|wux|wuhb|iso|rpx|elf)$/i;
+
+function makeStandaloneRomEntry({ name, relPath, source, mountId = null, launchPath, gameUrl, fileSize = 0, remove = null }) {
+  const ext = (name.match(/\.([a-z0-9]+)$/i)?.[1] || "rom").toLowerCase();
+  const baseName = name.replace(/\.[^.]+$/, "");
+  const idMatch = name.match(/([0-9a-f]{16})/i);
+  // Deterministic fallback ID so standalone .wud/.wux/.wuhb/.rpx appear cleanly in the list
+  let synthId = idMatch ? idMatch[1].toLowerCase() : "";
+  if (!synthId) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < relPath.length; i++) {
+      h = Math.imul(h ^ relPath.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    synthId = "00050000" + h.toString(16).padStart(8, "0");
+  }
+  return {
+    folder: relPath,
+    archiveName: name,
+    format: ext,
+    standalone: true,
+    standaloneMeta: {
+      titleId: synthId,
+      version: 0,
+      name: baseName,
+      region: 0,
+      productCode: ext.toUpperCase(),
+      companyCode: "",
+      publisher: "",
+    },
+    source,
+    mountId,
+    launchPath,
+    gameUrl,
+    fileSize,
+    read: async () => null,
+    remove,
+  };
+}
+
+async function scanMlcSystemTitlesInDir(mlcHandle, mlcPrefix, mountId, removeFn, out) {
+  for (const sub of ["sys", "usr"]) {
+    try {
+      const rootSub = await mlcHandle.getDirectoryHandle(sub);
+      const titleDir = await rootSub.getDirectoryHandle("title");
+      for await (const [hiName, hiHandle] of titleDir.entries()) {
+        if (hiHandle.kind !== "directory" || !/^[0-9a-f]{8}$/i.test(hiName)) continue;
+        for await (const [loName, loHandle] of hiHandle.entries()) {
+          if (loHandle.kind !== "directory" || !/^[0-9a-f]{8}$/i.test(loName)) continue;
+          if (!(await hasMetaXml(loHandle))) continue;
+          const rel = `${mlcPrefix}/${sub}/title/${hiName}/${loName}`;
+          out.push({
+            folder: rel,
+            format: "dir",
+            source: "local",
+            isSystem: sub === "sys",
+            mountId,
+            launchPath: `/game/${rel}`,
+            gameUrl: "/local",
+            read: (r) => opfsReadFile(loHandle, r),
+            remove: removeFn,
+          });
+        }
+      }
+    } catch {}
+  }
+}
+
 async function listLocalTitles() {
   const out = [];
   const wuaTasks = [];
@@ -66,26 +133,41 @@ async function listLocalTitles() {
     };
 
     if (m.kind === "file") {
-      if (!/\.wua$/i.test(m.name)) continue;
-      wuaTasks.push(
-        (async () => {
-          try {
-            const file = await m.handle.getFile();
-            const archive = await openWuaFromFile(file);
-            return expandWuaEntries(archive, {
-              folder: m.name,
-              source: "local",
-              mountId: m.id,
-              launchPath: `/game/${m.name}`,
-              gameUrl: "/local",
-              fileSize: file.size,
-              remove: removeFn,
-            });
-          } catch {
-            return [];
-          }
-        })()
-      );
+      if (/\.wua$/i.test(m.name)) {
+        wuaTasks.push(
+          (async () => {
+            try {
+              const file = await m.handle.getFile();
+              const archive = await openWuaFromFile(file);
+              return expandWuaEntries(archive, {
+                folder: m.name,
+                source: "local",
+                mountId: m.id,
+                launchPath: `/game/${m.name}`,
+                gameUrl: "/local",
+                fileSize: file.size,
+                remove: removeFn,
+              });
+            } catch {
+              return [];
+            }
+          })()
+        );
+      } else if (STANDALONE_ROM_RE.test(m.name)) {
+        try {
+          const file = await m.handle.getFile();
+          out.push(makeStandaloneRomEntry({
+            name: m.name,
+            relPath: m.name,
+            source: "local",
+            mountId: m.id,
+            launchPath: `/game/${m.name}`,
+            gameUrl: "/local",
+            fileSize: file.size,
+            remove: removeFn,
+          }));
+        } catch {}
+      }
       continue;
     }
 
@@ -106,7 +188,7 @@ async function listLocalTitles() {
       continue;
     }
 
-    // Parent folder containing multiple unpacked game folders, .wua files, and/or mlc01
+    // Parent folder containing multiple unpacked game folders, .wua/.wud/.wux/.wuhb/.rpx files, and/or mlc01
     try {
       for await (const [childName, child] of m.handle.entries()) {
         if (child.kind === "file" && /\.wua$/i.test(childName)) {
@@ -129,30 +211,23 @@ async function listLocalTitles() {
               }
             })()
           );
+        } else if (child.kind === "file" && STANDALONE_ROM_RE.test(childName)) {
+          try {
+            const file = await child.getFile();
+            out.push(makeStandaloneRomEntry({
+              name: childName,
+              relPath: childName,
+              source: "local",
+              mountId: m.id,
+              launchPath: `/game/${childName}`,
+              gameUrl: "/local",
+              fileSize: file.size,
+              remove: removeFn,
+            }));
+          } catch {}
         } else if (child.kind === "directory") {
           if (childName.toLowerCase() === "mlc01") {
-            // Check for Wii U Menu inside mlc01/sys/title/00050010/10040[012]00
-            for (const menuLow of ["10040000", "10040100", "10040200"]) {
-              try {
-                const sys = await child.getDirectoryHandle("sys");
-                const titleDir = await sys.getDirectoryHandle("title");
-                const hi = await titleDir.getDirectoryHandle("00050010");
-                const lo = await hi.getDirectoryHandle(menuLow);
-                if (await hasMetaXml(lo)) {
-                  const sub = `${childName}/sys/title/00050010/${menuLow}`;
-                  out.push({
-                    folder: sub,
-                    format: "dir",
-                    source: "local",
-                    mountId: m.id,
-                    launchPath: `/game/${sub}`,
-                    gameUrl: "/local",
-                    read: (rel) => opfsReadFile(lo, rel),
-                    remove: removeFn,
-                  });
-                }
-              } catch {}
-            }
+            await scanMlcSystemTitlesInDir(child, childName, m.id, removeFn, out);
             continue;
           }
           if (await hasMetaXml(child)) {
@@ -167,10 +242,12 @@ async function listLocalTitles() {
               remove: removeFn,
             });
           } else {
-            // Also scan 1 level deeper for .wua files inside a subfolder
+            // Also scan 1 level deeper for .wua/.wud/.wux/.wuhb/.rpx or mlc01 inside a subfolder
             try {
               for await (const [subName, subHandle] of child.entries()) {
-                if (subHandle.kind === "file" && /\.wua$/i.test(subName)) {
+                if (subHandle.kind === "directory" && subName.toLowerCase() === "mlc01") {
+                  await scanMlcSystemTitlesInDir(subHandle, `${childName}/${subName}`, m.id, removeFn, out);
+                } else if (subHandle.kind === "file" && /\.wua$/i.test(subName)) {
                   wuaTasks.push(
                     (async () => {
                       try {
@@ -190,6 +267,20 @@ async function listLocalTitles() {
                       }
                     })()
                   );
+                } else if (subHandle.kind === "file" && STANDALONE_ROM_RE.test(subName)) {
+                  try {
+                    const file = await subHandle.getFile();
+                    out.push(makeStandaloneRomEntry({
+                      name: subName,
+                      relPath: `${childName}/${subName}`,
+                      source: "local",
+                      mountId: m.id,
+                      launchPath: `/game/${childName}/${subName}`,
+                      gameUrl: "/local",
+                      fileSize: file.size,
+                      remove: removeFn,
+                    }));
+                  } catch {}
                 }
               }
             } catch {}
@@ -207,13 +298,25 @@ async function listLocalTitles() {
 async function listOpfsTitles() {
   const out = [];
   const wuaTasks = [];
-  let games;
+  let games = null;
   try {
     games = await getDir(await opfsRoot(), "games", false);
-  } catch {
-    return out;
-  }
+  } catch {}
+  if (games) {
   for await (const [groupName, group] of games.entries()) {
+    if (group.kind === "file" && STANDALONE_ROM_RE.test(groupName)) {
+      const file = await group.getFile();
+      out.push(makeStandaloneRomEntry({
+        name: groupName,
+        relPath: groupName,
+        source: "opfs",
+        launchPath: `/opfs/games/${groupName}`,
+        gameUrl: null,
+        fileSize: file.size,
+        remove: async () => { await games.removeEntry(groupName); },
+      }));
+      continue;
+    }
     if (group.kind === "file" && /\.wua$/i.test(groupName)) {
       wuaTasks.push(
         (async () => {
@@ -291,8 +394,36 @@ async function listOpfsTitles() {
       }
     }
   }
+  }
   const wuaLists = await Promise.all(wuaTasks);
   for (const list of wuaLists) out.push(...list);
+
+  // Also scan titles installed inside /opfs/cemu/mlc01/usr/title/{high}/{low}
+  try {
+    const mlcTitle = await getDir(
+      await getDir(await getDir(await getDir(await opfsRoot(), "cemu", false), "mlc01", false), "usr", false),
+      "title",
+      false
+    );
+    for await (const [hiName, hiHandle] of mlcTitle.entries()) {
+      if (hiHandle.kind !== "directory" || !/^[0-9a-f]{8}$/i.test(hiName)) continue;
+      for await (const [loName, loHandle] of hiHandle.entries()) {
+        if (loHandle.kind !== "directory" || !/^[0-9a-f]{8}$/i.test(loName)) continue;
+        if (!(await hasMetaXml(loHandle))) continue;
+        out.push({
+          folder: `mlc01/usr/title/${hiName}/${loName}`,
+          format: "mlc",
+          source: "opfs",
+          launchPath: `/opfs/cemu/mlc01/usr/title/${hiName}/${loName}`,
+          gameUrl: null,
+          read: (rel) => opfsReadFile(loHandle, rel),
+          remove: async () => {
+            await hiHandle.removeEntry(loName, { recursive: true });
+          },
+        });
+      }
+    }
+  } catch {}
   return out;
 }
 
@@ -313,21 +444,31 @@ async function listHttpTitles(baseUrl) {
   const j = await httpListing(baseUrl);
   if (!j) return [];
   const folders = new Set();
+  const sysFolders = new Set();
   const wuaFiles = [];
+  const standaloneFiles = [];
   for (const f of j.files) {
     if (/\.wua$/i.test(f.path)) {
       wuaFiles.push(f);
       continue;
     }
-    const m =
-      f.path.match(/^([^/]+)\/meta\/meta\.xml$/i) ||
-      f.path.match(/^((?:[^/]+\/)?mlc01\/sys\/title\/00050010\/10040[012]00)\/meta\/meta\.xml$/i);
+    if (STANDALONE_ROM_RE.test(f.path) && !/\/code\//i.test(f.path)) {
+      standaloneFiles.push(f);
+      continue;
+    }
+    const sm = f.path.match(/^((?:[^/]+\/)?mlc01\/sys\/title\/[0-9a-f]{8}\/[0-9a-f]{8})\/meta\/meta\.xml$/i);
+    if (sm) {
+      sysFolders.add(sm[1]);
+      continue;
+    }
+    const m = f.path.match(/^([^/]+)\/meta\/meta\.xml$/i);
     if (m) folders.add(m[1]);
   }
-  const dirEntries = [...folders].map((folder) => ({
+  const makeHttpDir = (folder, isSystem) => ({
     folder,
     format: "dir",
     source: "http",
+    isSystem,
     launchPath: `/game/${folder}`,
     gameUrl: baseUrl,
     read: async (rel) => {
@@ -339,7 +480,20 @@ async function listHttpTitles(baseUrl) {
       }
     },
     remove: null,
-  }));
+  });
+  const dirEntries = [
+    ...[...folders].map((f) => makeHttpDir(f, false)),
+    ...[...sysFolders].map((f) => makeHttpDir(f, true)),
+    ...standaloneFiles.map((f) => makeStandaloneRomEntry({
+      name: f.path.split("/").pop(),
+      relPath: f.path,
+      source: "http",
+      launchPath: `/game/${f.path}`,
+      gameUrl: baseUrl,
+      fileSize: f.size,
+      remove: null,
+    })),
+  ];
 
   const wuaLists = await Promise.all(
     wuaFiles.map(async (f) => {
@@ -364,18 +518,40 @@ async function listHttpTitles(baseUrl) {
 
 // ---------- metadata ----------
 
+const CONSOLE_LANG_TAGS = ["ja", "en", "fr", "de", "it", "es", "zhs", "ko", "nl", "pt", "ru", "zht"];
+
+function getPreferredMetaLangSuffix() {
+  try {
+    const s = JSON.parse(localStorage.getItem("cemu.settings") || "{}");
+    const idx = Number(s.consoleLang ?? 1);
+    return CONSOLE_LANG_TAGS[idx] || "en";
+  } catch {
+    return "en";
+  }
+}
+
 function parseXml(buf, hexVersion = false) {
   if (!buf) return null;
   const doc = new DOMParser().parseFromString(new TextDecoder().decode(buf), "application/xml");
   const get = (tag) => (doc.getElementsByTagName(tag)[0]?.textContent || "").trim();
+  const lang = getPreferredMetaLangSuffix();
+  const name = (
+    get(`longname_${lang}`) ||
+    get(`shortname_${lang}`) ||
+    get("longname_en") ||
+    get("shortname_en") ||
+    get("longname_ja") ||
+    get("shortname_ja") ||
+    ""
+  ).replace(/\s*\n\s*/g, " ");
   return {
     titleId: get("title_id").toLowerCase(),
     version: parseInt(get("title_version"), hexVersion ? 16 : 10) || 0, // app.xml stores it as hexBinary
-    name: (get("longname_en") || get("shortname_en") || "").replace(/\s*\n\s*/g, " "),
+    name,
     region: parseInt(get("region"), 16) || 0,
     productCode: get("product_code"),
     companyCode: get("company_code"),
-    publisher: get("publisher_en"),
+    publisher: get(`publisher_${lang}`) || get("publisher_en") || get("publisher_ja"),
   };
 }
 
@@ -424,6 +600,9 @@ export async function buildLibrary({ httpBase = "/rom", includeHttp = true } = {
   if (includeHttp) entries.push(...(await listHttpTitles(httpBase)));
   const metas = await Promise.all(
     entries.map(async (e) => {
+      if (e.standalone && e.standaloneMeta) {
+        return { e, meta: { ...e.standaloneMeta }, kind: "00050000" };
+      }
       const [meta, app] = await Promise.all([
         e.read("meta/meta.xml").then(parseXml),
         e.read("code/app.xml").then((b) => parseXml(b, true)),
@@ -458,39 +637,49 @@ export async function buildLibrary({ httpBase = "/rom", includeHttp = true } = {
   }
 
   const pickPartner = (pool, base) => {
-    // Prefer update/DLC bundled in the exact same .wua file first
+    // 1. Prefer update/DLC bundled in the exact same .wua file
     const sameArchive = pool
       .filter((p) => p.e.launchPath === base.e.launchPath && p.low === base.low)
       .sort((a, b) => b.meta.version - a.meta.version);
     if (sameArchive.length) return sameArchive[0];
-    // Otherwise pair with highest-version update/DLC from the same source (OPFS or HTTP)
+    // 2. Otherwise highest-version update/DLC from the same source
     const sameSource = pool
       .filter((p) => p.e.source === base.e.source && p.low === base.low)
       .sort((a, b) => b.meta.version - a.meta.version);
-    return sameSource[0] || null;
+    if (sameSource.length) return sameSource[0];
+    // 3. Cross-source merge (e.g., Base in local/http + Update/DLC installed to OPFS MLC)
+    const anySource = pool
+      .filter((p) => p.low === base.low)
+      .sort((a, b) => b.meta.version - a.meta.version);
+    return anySource[0] || null;
   };
 
   const usedKeys = new Set();
   const list = bases.map((b, idx) => {
-    const baseKey = `${b.e.source}:${b.low}`;
+    const baseKey = `${b.e.source}:${b.high}:${b.low}`;
     const key = usedKeys.has(baseKey) ? `${baseKey}:${b.e.format || "dir"}:${idx}` : baseKey;
     usedKeys.add(key);
+    const upd = pickPartner(updates, b);
+    const dlc = pickPartner(dlcs, b);
     return {
       key,
       source: b.e.source,
       format: b.e.format || "dir",
+      isSystem: !!b.e.isSystem || b.high === "00050010" || b.high === "00050030",
       base: { e: b.e, meta: b.meta },
-      update: pickPartner(updates, b),
-      dlc: pickPartner(dlcs, b),
+      update: upd,
+      dlc,
     };
   });
 
   await Promise.all(list.map(async (g) => (g.icon = decodeTga(await g.base.e.read("meta/iconTex.tga")))));
   for (const g of list) {
     g.titleId = g.base.meta.titleId;
-    g.metaName = g.base.meta.name;
+    g.metaName = g.base.meta.name || g.base.e.folder;
     g.version = g.update ? g.update.meta.version : g.base.meta.version;
+    g.dlcVersion = g.dlc ? (g.dlc.meta.version || 0) : null;
   }
+  list._rawEntries = { bases, updates, dlcs };
   return list;
 }
 

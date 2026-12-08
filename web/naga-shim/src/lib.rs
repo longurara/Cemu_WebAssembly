@@ -54,10 +54,17 @@ fn split_sampler_type(t: &str) -> Option<(&'static str, &'static str)> {
         "sampler1DShadow" => ("texture2D", "samplerShadow"), // WGSL has no 1D depth textures, bound as 2D
         "sampler2DArrayShadow" => ("texture2DArray", "samplerShadow"),
         "samplerCubeShadow" => ("textureCube", "samplerShadow"),
+        "samplerCubeArrayShadow" => ("textureCubeArray", "samplerShadow"),
+        "isampler1D" => ("itexture1D", "sampler"),
+        "usampler1D" => ("utexture1D", "sampler"),
         "isampler2D" => ("itexture2D", "sampler"),
         "usampler2D" => ("utexture2D", "sampler"),
         "isampler2DArray" => ("itexture2DArray", "sampler"),
         "usampler2DArray" => ("utexture2DArray", "sampler"),
+        "isampler3D" => ("itexture3D", "sampler"),
+        "usampler3D" => ("utexture3D", "sampler"),
+        "isamplerCube" => ("itextureCube", "sampler"),
+        "usamplerCube" => ("utextureCube", "sampler"),
         _ => return None,
     })
 }
@@ -98,47 +105,132 @@ fn replace_idents(line: &str, map: &[(String, String)]) -> String {
 }
 
 /// parse "TEXTURE_LAYOUT(gl, set, binding) uniform <type> <name>;"
+/// or raw Vulkan GLSL "layout(set = S, binding = B) uniform <type> <name>;" / "layout(binding = B) uniform <type> <name>;"
 fn parse_texture_decl(t: &str) -> Option<(u32, u32, String, String)> {
-    let rest = t.strip_prefix("TEXTURE_LAYOUT(")?;
-    let close = rest.find(')')?;
-    let nums: Vec<u32> = rest[..close].split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    if nums.len() != 3 {
-        return None;
+    if let Some(rest) = t.strip_prefix("TEXTURE_LAYOUT(") {
+        let close = rest.find(')')?;
+        let nums: Vec<u32> = rest[..close].split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if nums.len() != 3 {
+            return None;
+        }
+        let mut toks = rest[close + 1..].split_whitespace();
+        if toks.next()? != "uniform" {
+            return None;
+        }
+        let ty = toks.next()?.to_string();
+        let name = toks.next()?.trim_end_matches(';').to_string();
+        return Some((nums[1], nums[2], ty, name));
     }
-    let mut toks = rest[close + 1..].split_whitespace();
-    if toks.next()? != "uniform" {
-        return None;
+    if let Some(rest) = t.strip_prefix("layout(").or_else(|| t.strip_prefix("layout (")) {
+        let close = rest.find(')')?;
+        let qualifiers = &rest[..close];
+        let mut set: u32 = 0;
+        let mut binding: Option<u32> = None;
+        for part in qualifiers.split(',') {
+            let p = part.trim();
+            if let Some(v) = p.strip_prefix("set") {
+                if let Some(eq) = v.trim_start().strip_prefix('=') {
+                    if let Ok(n) = eq.trim().parse::<u32>() {
+                        set = n;
+                    }
+                }
+            } else if let Some(v) = p.strip_prefix("binding") {
+                if let Some(eq) = v.trim_start().strip_prefix('=') {
+                    if let Ok(n) = eq.trim().parse::<u32>() {
+                        binding = Some(n);
+                    }
+                }
+            }
+        }
+        let binding = binding?;
+        let mut toks = rest[close + 1..].split_whitespace();
+        if toks.next()? != "uniform" {
+            return None;
+        }
+        let ty = toks.next()?.to_string();
+        if split_sampler_type(&ty).is_none() {
+            return None;
+        }
+        let name = toks.next()?.trim_end_matches(';').to_string();
+        return Some((set, binding, ty, name));
     }
-    let ty = toks.next()?.to_string();
-    let name = toks.next()?.trim_end_matches(';').to_string();
-    Some((nums[1], nums[2], ty, name))
+    None
 }
 
 /// naga's GLSL frontend has no textureGather. Emulate it per texture with four texelFetch calls
-/// (component 0 of the 2x2 bilinear footprint, in GLSL gather order).
+/// (supporting component 0 default, explicit component 0..3, integer samplers, and shadow ref compare).
 fn gather_helper(ty: &str, name: &str) -> String {
     let s = format!("{ty}({name}_t, {name}_s)");
     match ty {
         "sampler2D" => format!(
-            "vec4 cemu_gather_{name}(vec2 uv) {{\n\
+            "vec4 cemu_gather_{name}(vec2 uv, int comp) {{\n\
              ivec2 sz = textureSize({s}, 0);\n\
              ivec2 i = ivec2(floor(uv * vec2(sz) - 0.5));\n\
              ivec2 m = sz - ivec2(1);\n\
-             return vec4(texelFetch({s}, clamp(i + ivec2(0, 1), ivec2(0), m), 0).x,\n\
-             texelFetch({s}, clamp(i + ivec2(1, 1), ivec2(0), m), 0).x,\n\
-             texelFetch({s}, clamp(i + ivec2(1, 0), ivec2(0), m), 0).x,\n\
-             texelFetch({s}, clamp(i, ivec2(0), m), 0).x);\n}}\n"
+             vec4 t0 = texelFetch({s}, clamp(i + ivec2(0, 1), ivec2(0), m), 0);\n\
+             vec4 t1 = texelFetch({s}, clamp(i + ivec2(1, 1), ivec2(0), m), 0);\n\
+             vec4 t2 = texelFetch({s}, clamp(i + ivec2(1, 0), ivec2(0), m), 0);\n\
+             vec4 t3 = texelFetch({s}, clamp(i, ivec2(0), m), 0);\n\
+             if (comp == 1) return vec4(t0.y, t1.y, t2.y, t3.y);\n\
+             if (comp == 2) return vec4(t0.z, t1.z, t2.z, t3.z);\n\
+             if (comp == 3) return vec4(t0.w, t1.w, t2.w, t3.w);\n\
+             return vec4(t0.x, t1.x, t2.x, t3.x);\n}}\n\
+             vec4 cemu_gather_{name}(vec2 uv) {{ return cemu_gather_{name}(uv, 0); }}\n"
         ),
         "sampler2DArray" => format!(
-            "vec4 cemu_gather_{name}(vec3 uvl) {{\n\
+            "vec4 cemu_gather_{name}(vec3 uvl, int comp) {{\n\
              ivec2 sz = textureSize({s}, 0).xy;\n\
              ivec2 i = ivec2(floor(uvl.xy * vec2(sz) - 0.5));\n\
              ivec2 m = sz - ivec2(1);\n\
              int l = int(uvl.z + 0.5);\n\
-             return vec4(texelFetch({s}, ivec3(clamp(i + ivec2(0, 1), ivec2(0), m), l), 0).x,\n\
-             texelFetch({s}, ivec3(clamp(i + ivec2(1, 1), ivec2(0), m), l), 0).x,\n\
-             texelFetch({s}, ivec3(clamp(i + ivec2(1, 0), ivec2(0), m), l), 0).x,\n\
-             texelFetch({s}, ivec3(clamp(i, ivec2(0), m), l), 0).x);\n}}\n"
+             vec4 t0 = texelFetch({s}, ivec3(clamp(i + ivec2(0, 1), ivec2(0), m), l), 0);\n\
+             vec4 t1 = texelFetch({s}, ivec3(clamp(i + ivec2(1, 1), ivec2(0), m), l), 0);\n\
+             vec4 t2 = texelFetch({s}, ivec3(clamp(i + ivec2(1, 0), ivec2(0), m), l), 0);\n\
+             vec4 t3 = texelFetch({s}, ivec3(clamp(i, ivec2(0), m), l), 0);\n\
+             if (comp == 1) return vec4(t0.y, t1.y, t2.y, t3.y);\n\
+             if (comp == 2) return vec4(t0.z, t1.z, t2.z, t3.z);\n\
+             if (comp == 3) return vec4(t0.w, t1.w, t2.w, t3.w);\n\
+             return vec4(t0.x, t1.x, t2.x, t3.x);\n}}\n\
+             vec4 cemu_gather_{name}(vec3 uvl) {{ return cemu_gather_{name}(uvl, 0); }}\n"
+        ),
+        "isampler2D" => format!(
+            "ivec4 cemu_gather_{name}(vec2 uv, int comp) {{\n\
+             ivec2 sz = textureSize({s}, 0);\n\
+             ivec2 i = ivec2(floor(uv * vec2(sz) - 0.5));\n\
+             ivec2 m = sz - ivec2(1);\n\
+             ivec4 t0 = texelFetch({s}, clamp(i + ivec2(0, 1), ivec2(0), m), 0);\n\
+             ivec4 t1 = texelFetch({s}, clamp(i + ivec2(1, 1), ivec2(0), m), 0);\n\
+             ivec4 t2 = texelFetch({s}, clamp(i + ivec2(1, 0), ivec2(0), m), 0);\n\
+             ivec4 t3 = texelFetch({s}, clamp(i, ivec2(0), m), 0);\n\
+             if (comp == 1) return ivec4(t0.y, t1.y, t2.y, t3.y);\n\
+             if (comp == 2) return ivec4(t0.z, t1.z, t2.z, t3.z);\n\
+             if (comp == 3) return ivec4(t0.w, t1.w, t2.w, t3.w);\n\
+             return ivec4(t0.x, t1.x, t2.x, t3.x);\n}}\n\
+             ivec4 cemu_gather_{name}(vec2 uv) {{ return cemu_gather_{name}(uv, 0); }}\n"
+        ),
+        "usampler2D" => format!(
+            "uvec4 cemu_gather_{name}(vec2 uv, int comp) {{\n\
+             ivec2 sz = textureSize({s}, 0);\n\
+             ivec2 i = ivec2(floor(uv * vec2(sz) - 0.5));\n\
+             ivec2 m = sz - ivec2(1);\n\
+             uvec4 t0 = texelFetch({s}, clamp(i + ivec2(0, 1), ivec2(0), m), 0);\n\
+             uvec4 t1 = texelFetch({s}, clamp(i + ivec2(1, 1), ivec2(0), m), 0);\n\
+             uvec4 t2 = texelFetch({s}, clamp(i + ivec2(1, 0), ivec2(0), m), 0);\n\
+             uvec4 t3 = texelFetch({s}, clamp(i, ivec2(0), m), 0);\n\
+             if (comp == 1) return uvec4(t0.y, t1.y, t2.y, t3.y);\n\
+             if (comp == 2) return uvec4(t0.z, t1.z, t2.z, t3.z);\n\
+             if (comp == 3) return uvec4(t0.w, t1.w, t2.w, t3.w);\n\
+             return uvec4(t0.x, t1.x, t2.x, t3.x);\n}}\n\
+             uvec4 cemu_gather_{name}(vec2 uv) {{ return cemu_gather_{name}(uv, 0); }}\n"
+        ),
+        "sampler2DShadow" => format!(
+            "vec4 cemu_gather_{name}(vec2 uv, float refz) {{\n\
+             vec2 inv = 1.0 / vec2(textureSize({s}, 0));\n\
+             vec2 b = (floor(uv / inv - 0.5) + 0.5) * inv;\n\
+             return vec4(texture({s}, vec3(b + vec2(0.0, inv.y), refz)),\n\
+             texture({s}, vec3(b + inv, refz)),\n\
+             texture({s}, vec3(b + vec2(inv.x, 0.0), refz)),\n\
+             texture({s}, vec3(b, refz)));\n}}\n"
         ),
         _ => String::new(),
     }
