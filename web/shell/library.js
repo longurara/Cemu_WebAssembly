@@ -763,6 +763,16 @@ export async function importWuaFiles(fileList, onProgress) {
   const errors = [];
 
   for (const file of files) {
+    // Standalone images (.wud/.wux/.wuhb/.iso/.rpx/.elf) are copied as-is into /opfs/games/
+    // (the library scans that root for them); only .wua gets ZArchive validation.
+    if (STANDALONE_ROM_RE.test(file.name)) {
+      if (!file.size) {
+        errors.push({ name: file.name, reason: "empty" });
+        continue;
+      }
+      valid.push({ file, titles: [], standalone: true });
+      continue;
+    }
     if (!/\.wua$/i.test(file.name)) {
       errors.push({ name: file.name, reason: "ext" });
       continue;
@@ -784,7 +794,8 @@ export async function importWuaFiles(fileList, onProgress) {
     return { imported: [], skipped: [], errors, totalBytes: 0 };
   }
 
-  const wuaDir = await getDir(await getDir(await opfsRoot(), "games"), "wua");
+  const gamesDir = await getDir(await opfsRoot(), "games");
+  const wuaDir = await getDir(gamesDir, "wua");
   const total = valid.reduce((a, x) => a + x.file.size, 0);
   let done = 0;
   const t0 = performance.now();
@@ -799,8 +810,9 @@ export async function importWuaFiles(fileList, onProgress) {
 
   const imported = [];
   const skipped = [];
-  for (const { file, titles } of valid) {
-    if (await fileExistsWithSize(wuaDir, file.name, file.size)) {
+  for (const { file, titles, standalone } of valid) {
+    const destDir = standalone ? gamesDir : wuaDir;
+    if (await fileExistsWithSize(destDir, file.name, file.size)) {
       done += file.size;
       skipped.push(file.name);
       report(file.name, true);
@@ -808,17 +820,17 @@ export async function importWuaFiles(fileList, onProgress) {
     }
     let writable;
     try {
-      const fh = await wuaDir.getFileHandle(file.name, { create: true });
+      const fh = await destDir.getFileHandle(file.name, { create: true });
       writable = await fh.createWritable();
       await streamToWritable(file.stream(), writable, (n) => {
         done += n;
         report(file.name);
       });
-      imported.push({ name: file.name, size: file.size, titleCount: titles.length });
+      imported.push({ name: file.name, size: file.size, titleCount: standalone ? 1 : titles.length });
       report(file.name, true);
     } catch (err) {
       try {
-        await wuaDir.removeEntry(file.name);
+        await destDir.removeEntry(file.name);
       } catch {}
       errors.push({ name: file.name, reason: String(err?.message || err) });
     }
