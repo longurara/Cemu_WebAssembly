@@ -712,12 +712,79 @@ async function streamToWritable(readable, writable, onBytes) {
   }
 }
 
+// Copy a File into OPFS at `path` (array of names under the OPFS root). Runs in a worker with a
+// sync access handle so memory stays bounded (Safari crashes with main-thread createWritable on
+// large files); falls back to createWritable where workers/sync handles are unavailable.
+let copyWorker = null;
+let copyWorkerBroken = false;
+let copySeq = 0;
+const copyJobs = new Map();
+
+function getCopyWorker() {
+  if (copyWorkerBroken) return null;
+  if (copyWorker) return copyWorker;
+  try {
+    copyWorker = new Worker(new URL("./opfs_copy_worker.js", import.meta.url));
+  } catch {
+    copyWorkerBroken = true;
+    return null;
+  }
+  copyWorker.onmessage = (e) => {
+    const job = copyJobs.get(e.data.id);
+    if (!job) return;
+    if (e.data.type === "progress") job.onBytes(e.data.bytes);
+    else {
+      copyJobs.delete(e.data.id);
+      if (e.data.type === "done") job.resolve();
+      else job.reject(Object.assign(new Error(e.data.message), { unsupported: !!e.data.unsupported }));
+    }
+  };
+  copyWorker.onerror = (e) => {
+    copyWorkerBroken = true;
+    copyWorker = null;
+    const err = Object.assign(new Error(e.message || "copy worker failed"), { unsupported: true });
+    for (const job of copyJobs.values()) job.reject(err);
+    copyJobs.clear();
+  };
+  return copyWorker;
+}
+
+async function copyFileToOpfs(path, file, onBytes) {
+  const worker = getCopyWorker();
+  if (worker) {
+    let reported = 0;
+    try {
+      await new Promise((resolve, reject) => {
+        const id = ++copySeq;
+        copyJobs.set(id, {
+          resolve,
+          reject,
+          onBytes: (n) => {
+            reported += n;
+            onBytes?.(n);
+          },
+        });
+        worker.postMessage({ id, file, path });
+      });
+      return;
+    } catch (err) {
+      if (!err.unsupported) throw err;
+      copyWorkerBroken = true;
+      if (reported) onBytes?.(-reported);
+    }
+  }
+  let dir = await opfsRoot();
+  for (const p of path.slice(0, -1)) dir = await getDir(dir, p);
+  const writable = await (await dir.getFileHandle(path[path.length - 1], { create: true })).createWritable();
+  await streamToWritable(file.stream(), writable, onBytes);
+}
+
 export async function collectPicked(dirHandle, prefix = "", out = []) {
   for await (const [name, h] of dirHandle.entries()) {
     if (h.kind === "directory") await collectPicked(h, prefix + name + "/", out);
     else {
       const f = await h.getFile();
-      out.push({ path: prefix + name, size: f.size, open: async () => f.stream() });
+      out.push({ path: prefix + name, size: f.size, file: f, open: async () => f.stream() });
     }
   }
   return out;
@@ -743,11 +810,16 @@ export async function importFiles(groupName, files, onProgress) {
     for (const p of parts.slice(0, -1)) dir = await getDir(dir, p);
     const name = parts[parts.length - 1];
     if (!(await fileExistsWithSize(dir, name, f.size))) {
-      const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
-      await streamToWritable(await f.open(), w, (n) => {
+      const onBytes = (n) => {
         done += n;
         report(f.path);
-      });
+      };
+      if (f.file) {
+        await copyFileToOpfs(["games", groupName, ...parts], f.file, onBytes);
+      } else {
+        const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        await streamToWritable(await f.open(), w, onBytes);
+      }
     } else {
       done += f.size;
     }
@@ -818,11 +890,8 @@ export async function importWuaFiles(fileList, onProgress) {
       report(file.name, true);
       continue;
     }
-    let writable;
     try {
-      const fh = await destDir.getFileHandle(file.name, { create: true });
-      writable = await fh.createWritable();
-      await streamToWritable(file.stream(), writable, (n) => {
+      await copyFileToOpfs(standalone ? ["games", file.name] : ["games", "wua", file.name], file, (n) => {
         done += n;
         report(file.name);
       });
